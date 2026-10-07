@@ -78,6 +78,8 @@ func IsStatusOnlineOrTransient(vmStatus StatusType) bool {
 }
 
 func VboxManageOutput(ctx context.Context, exe string, args ...string) (string, error) {
+	prepareVBoxManageEnv()
+
 	var stdout, stderr bytes.Buffer
 	logrus.Debugf("Executing VBoxManageOutput: %#v", args)
 	cmd := exec.CommandContext(ctx, exe, args...)
