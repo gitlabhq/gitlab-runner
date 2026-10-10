@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -232,6 +233,35 @@ func TestCloseTerminalConn(t *testing.T) {
 
 	sess.closeTerminalConn(conn)
 	assert.Nil(t, sess.terminalConn)
+}
+
+type stubPooler struct{}
+
+func (stubPooler) Pool() proxy.Pool { return proxy.Pool{} }
+
+func TestProxyPoolConcurrentAccessIsRaceFree(t *testing.T) {
+	sess, err := NewSession(nil)
+	require.NoError(t, err)
+
+	validToken := "validToken"
+	sess.Token = validToken
+	sess.SetProxyPool(stubPooler{})
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			sess.SetProxyPool(stubPooler{})
+		}()
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, sess.Endpoint+"/proxy/svc/80/", nil)
+			req.Header.Add("Authorization", validToken)
+			sess.Handler().ServeHTTP(httptest.NewRecorder(), req)
+		}()
+	}
+	wg.Wait()
 }
 
 func TestProxy(t *testing.T) {
