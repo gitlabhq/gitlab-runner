@@ -34,6 +34,88 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/log/test"
 )
 
+func TestProcessRunner_ReleasesExecutorOnceBeforeFinalUpdate(t *testing.T) {
+	logrus.SetOutput(io.Discard)
+
+	expected := []string{"cleanup", "release", "final update"}
+
+	for name, releasePanics := range map[string]bool{"release succeeds": false, "release panics": true} {
+		t.Run(name, func(t *testing.T) {
+			cfg := common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{Executor: "release-before-final-update"},
+			}
+
+			var sequence []string
+			record := func(event string) func(mock.Arguments) {
+				return func(mock.Arguments) { sequence = append(sequence, event) }
+			}
+
+			trace := common.NewMockLightJobTrace(t)
+			trace.On("SetFailuresCollector", mock.Anything)
+			trace.On("IsStdout").Return(false)
+			trace.On("SetCancelFunc", mock.Anything)
+			trace.On("SetAbortFunc", mock.Anything)
+			trace.On("SetDebugModeEnabled", mock.Anything)
+			trace.On("SetSupportedFailureReasonMapper", mock.Anything).Maybe()
+
+			// Build.Run sends the final update first; traceOutcome repeats a terminal call afterwards.
+			finalUpdate := sync.OnceFunc(func() { sequence = append(sequence, "final update") })
+			recordFinalUpdate := func(mock.Arguments) { finalUpdate() }
+			trace.On("Success").Run(recordFinalUpdate).Return(nil).Maybe()
+			trace.On("Fail", mock.Anything, mock.Anything).Run(recordFinalUpdate).Return(nil).Maybe()
+
+			network := common.NewMockNetwork(t)
+			network.On("RequestJob", mock.Anything, mock.Anything, mock.Anything).Return(func(context.Context, common.RunnerConfig, *common.SessionInfo) (*spec.Job, bool) {
+				return &spec.Job{ID: 1, Steps: []spec.Step{{Name: "script", Script: spec.StepScript{"true"}}}}, true
+			}).Once()
+			network.On("UpdateJob", mock.Anything, mock.Anything, mock.Anything).Return(common.UpdateJobResult{State: common.UpdateSucceeded})
+			network.On("ProcessJob", mock.Anything, mock.Anything).Return(trace, nil).Once()
+
+			executor := common.NewMockExecutor(t)
+			executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			executor.On("Shell").Return(&common.ShellScriptInfo{Shell: "script-shell"})
+			executor.On("Run", mock.Anything).Return(nil)
+			executor.On("Finish", mock.Anything).Once()
+			executor.On("Cleanup").Run(record("cleanup")).Once()
+
+			data := new(struct{ id int })
+			provider := common.NewMockExecutorProvider(t)
+			provider.On("Acquire", mock.Anything).Return(data, nil).Once()
+			provider.On("Release", &cfg, data).Run(func(mock.Arguments) {
+				sequence = append(sequence, "release")
+				if releasePanics {
+					panic("release failed")
+				}
+			}).Once()
+			provider.On("GetFeatures", mock.Anything).Return(nil)
+			provider.On("Create").Return(executor)
+
+			cmd := RunCommand{
+				network:           network,
+				executorProviders: executors.NewProviderRegistry(map[string]common.ExecutorProvider{cfg.Executor: provider}),
+				buildsHelper:      newBuildsHelper(),
+				configfile: configfile.New("", configfile.WithExistingConfig(
+					&common.Config{User: "git"},
+				), configfile.WithSystemID(common.UnknownSystemID)),
+			}
+			cmd.buildsHelper.getRunnerCounter(&cfg).adaptiveConcurrencyLimit = 100
+
+			var err error
+			require.NotPanics(t, func() {
+				err = cmd.processRunner(0, &cfg, make(chan *common.RunnerConfig, 1))
+			})
+			if releasePanics {
+				require.ErrorContains(t, err, "release failed")
+				trace.AssertCalled(t, "Fail", mock.Anything, mock.Anything)
+			} else {
+				require.NoError(t, err)
+				trace.AssertNotCalled(t, "Fail", mock.Anything, mock.Anything)
+			}
+			assert.Equal(t, expected, sequence)
+		})
+	}
+}
+
 func TestProcessRunner_BuildLimit(t *testing.T) {
 	hook, cleanup := test.NewHook()
 	defer cleanup()

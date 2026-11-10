@@ -1273,9 +1273,13 @@ func (mr *RunCommand) processRunner(id int, runner *common.RunnerConfig, runners
 
 		return fmt.Errorf("failed to update executor: %w", err)
 	}
-	defer provider.Release(runner, executorData)
+	// The build releases the executor before its final job update, which can
+	// wait minutes for GitLab to accept it. The defer covers every other path.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { provider.Release(runner, executorData) }) }
+	defer release()
 
-	return mr.processBuildOnRunner(runner, runners, provider, executorData)
+	return mr.processBuildOnRunner(runner, runners, provider, executorData, release)
 }
 
 func (mr *RunCommand) processBuildOnRunner(
@@ -1283,6 +1287,7 @@ func (mr *RunCommand) processBuildOnRunner(
 	runners chan *common.RunnerConfig,
 	provider common.ExecutorProvider,
 	executorData common.ExecutorData,
+	release func(),
 ) error {
 	buildSession, sessionInfo, err := mr.createSession(provider)
 	if err != nil {
@@ -1307,6 +1312,7 @@ func (mr *RunCommand) processBuildOnRunner(
 	}
 	build.Session = buildSession
 	build.ArtifactUploader = mr.network.UploadRawArtifacts
+	build.ReleaseExecutorCapacity = release
 
 	trace.SetDebugModeEnabled(build.IsDebugModeEnabled())
 

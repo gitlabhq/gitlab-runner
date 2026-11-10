@@ -56,6 +56,74 @@ type mockSuspendableExecutor struct {
 	*MockSuspendableExecutor
 }
 
+func TestBuildReleasesExecutorCapacityBeforeFinalUpdate(t *testing.T) {
+	afterBuild := []string{"finish", "cleanup", "release", "final update"}
+
+	tests := map[string]struct {
+		prepareErr    error
+		runErr        error
+		releasePanics bool
+		expected      []string
+	}{
+		"job succeeds":   {expected: afterBuild},
+		"job fails":      {runErr: errors.New("build failed"), expected: afterBuild},
+		"release panics": {releasePanics: true, expected: afterBuild},
+		"prepare fails": {
+			prepareErr: &BuildError{Inner: errors.New("prepare failed")},
+			expected:   []string{"cleanup", "release", "final update"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			executor, provider := setupMockExecutorAndProvider(t)
+			var sequence []string
+			record := func(event string) func(mock.Arguments) {
+				return func(mock.Arguments) { sequence = append(sequence, event) }
+			}
+
+			executor.On("Prepare", mock.Anything).Return(tc.prepareErr).Once()
+			executor.On("Cleanup").Run(record("cleanup")).Once()
+			if tc.prepareErr == nil {
+				executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+				if tc.runErr != nil {
+					executor.On("Run", matchBuildStage("step_script")).Return(tc.runErr).Once()
+				}
+				executor.On("Run", mock.Anything).Return(nil)
+				executor.On("Finish", mock.Anything).Run(record("finish")).Once()
+			}
+
+			build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
+			build.ReleaseExecutorCapacity = func() {
+				sequence = append(sequence, "release")
+				if tc.releasePanics {
+					panic("release failed")
+				}
+			}
+
+			wantErr := tc.prepareErr != nil || tc.runErr != nil || tc.releasePanics
+			trace := NewMockLightJobTrace(t)
+			trace.On("IsStdout").Return(true)
+			trace.On("SetCancelFunc", mock.Anything)
+			trace.On("SetAbortFunc", mock.Anything).Once()
+			trace.On("SetSupportedFailureReasonMapper", mock.Anything).Maybe()
+			if wantErr {
+				trace.On("Fail", mock.Anything, mock.Anything).Run(record("final update")).Return(nil).Once()
+			} else {
+				trace.On("Success").Run(record("final update")).Return(nil).Once()
+			}
+
+			err := build.Run(t.Context(), &Config{}, trace)
+			if wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.expected, sequence)
+		})
+	}
+}
+
 func TestBuildPredefinedVariables(t *testing.T) {
 	for _, rootDir := range []string{"/root/dir1", "/root/dir2"} {
 		t.Run(rootDir, func(t *testing.T) {
