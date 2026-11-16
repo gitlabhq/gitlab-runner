@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1276,7 +1277,18 @@ func (mr *RunCommand) processRunner(id int, runner *common.RunnerConfig, runners
 	// The build releases the executor before its final job update, which can
 	// wait minutes for GitLab to accept it. The defer covers every other path.
 	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { provider.Release(runner, executorData) }) }
+	release := func() {
+		releaseOnce.Do(func() {
+			// A failed release must not change the result of the job.
+			defer func() {
+				if r := recover(); r != nil {
+					mr.log().WithFields(runnerFields).
+						Errorf("Panic while releasing executor: %v\n%s", r, debug.Stack())
+				}
+			}()
+			provider.Release(runner, executorData)
+		})
+	}
 	defer release()
 
 	return mr.processBuildOnRunner(runner, runners, provider, executorData, release)

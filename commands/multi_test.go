@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,18 +101,23 @@ func TestProcessRunner_ReleasesExecutorOnceBeforeFinalUpdate(t *testing.T) {
 			}
 			cmd.buildsHelper.getRunnerCounter(&cfg).adaptiveConcurrencyLimit = 100
 
+			hook, cleanup := test.NewHook()
+			defer cleanup()
+
 			var err error
 			require.NotPanics(t, func() {
 				err = cmd.processRunner(0, &cfg, make(chan *common.RunnerConfig, 1))
 			})
-			if releasePanics {
-				require.ErrorContains(t, err, "release failed")
-				trace.AssertCalled(t, "Fail", mock.Anything, mock.Anything)
-			} else {
-				require.NoError(t, err)
-				trace.AssertNotCalled(t, "Fail", mock.Anything, mock.Anything)
-			}
+
+			// A panicking release is logged and leaves the job result alone.
+			require.NoError(t, err)
+			trace.AssertNotCalled(t, "Fail", mock.Anything, mock.Anything)
 			assert.Equal(t, expected, sequence)
+
+			panicLogged := slices.ContainsFunc(hook.AllEntries(), func(entry *logrus.Entry) bool {
+				return entry.Level == logrus.ErrorLevel && strings.Contains(entry.Message, "release failed")
+			})
+			assert.Equal(t, releasePanics, panicLogged)
 		})
 	}
 }

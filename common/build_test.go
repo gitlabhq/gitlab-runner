@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -58,68 +59,105 @@ type mockSuspendableExecutor struct {
 
 func TestBuildReleasesExecutorCapacityBeforeFinalUpdate(t *testing.T) {
 	afterBuild := []string{"finish", "cleanup", "release", "final update"}
+	afterScript := slices.Concat([]string{"script returns"}, afterBuild)
 
 	tests := map[string]struct {
-		prepareErr    error
-		runErr        error
-		releasePanics bool
-		expected      []string
+		prepareErr error
+		runErr     error
+		// canceled and timedOut end the job while the script is running. The script
+		// returns once its context is done, unless scriptStuck keeps it running.
+		canceled    bool
+		timedOut    bool
+		scriptStuck bool
+		expected    []string
 	}{
-		"job succeeds":   {expected: afterBuild},
-		"job fails":      {runErr: errors.New("build failed"), expected: afterBuild},
-		"release panics": {releasePanics: true, expected: afterBuild},
+		"job succeeds": {expected: afterScript},
+		"job fails":    {runErr: errors.New("build failed"), expected: afterScript},
 		"prepare fails": {
 			prepareErr: &BuildError{Inner: errors.New("prepare failed")},
 			expected:   []string{"cleanup", "release", "final update"},
+		},
+		"job is canceled": {canceled: true, expected: afterScript},
+		"job times out":   {timedOut: true, expected: afterScript},
+		// Build.run gives up after WaitForBuildFinishTimeout and the script outlives the release.
+		"job times out and the script keeps running": {
+			timedOut:    true,
+			scriptStuck: true,
+			expected:    slices.Concat(afterBuild, []string{"script returns"}),
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			executor, provider := setupMockExecutorAndProvider(t)
-			var sequence []string
-			record := func(event string) func(mock.Arguments) {
-				return func(mock.Arguments) { sequence = append(sequence, event) }
-			}
-
-			executor.On("Prepare", mock.Anything).Return(tc.prepareErr).Once()
-			executor.On("Cleanup").Run(record("cleanup")).Once()
-			if tc.prepareErr == nil {
-				executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
-				if tc.runErr != nil {
-					executor.On("Run", matchBuildStage("step_script")).Return(tc.runErr).Once()
+			synctest.Test(t, func(t *testing.T) {
+				executor, provider := setupMockExecutorAndProvider(t)
+				var sequence []string
+				record := func(event string) func(mock.Arguments) {
+					return func(mock.Arguments) { sequence = append(sequence, event) }
 				}
-				executor.On("Run", mock.Anything).Return(nil)
-				executor.On("Finish", mock.Anything).Run(record("finish")).Once()
-			}
 
-			build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
-			build.ReleaseExecutorCapacity = func() {
-				sequence = append(sequence, "release")
-				if tc.releasePanics {
-					panic("release failed")
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				unblockScript := make(chan struct{})
+
+				executor.On("Prepare", mock.Anything).Return(tc.prepareErr).Once()
+				executor.On("Cleanup").Run(record("cleanup")).Once()
+				if tc.prepareErr == nil {
+					executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+					executor.On("Run", matchBuildStage("step_script")).Run(func(args mock.Arguments) {
+						if tc.canceled {
+							cancel()
+						}
+						if tc.canceled || tc.timedOut {
+							<-args.Get(0).(ExecutorCommand).Context.Done()
+						}
+						if tc.scriptStuck {
+							<-unblockScript
+						}
+						sequence = append(sequence, "script returns")
+					}).Return(tc.runErr).Once()
+					executor.On("Run", mock.Anything).Return(nil)
+					executor.On("Finish", mock.Anything).Run(record("finish")).Once()
 				}
-			}
 
-			wantErr := tc.prepareErr != nil || tc.runErr != nil || tc.releasePanics
-			trace := NewMockLightJobTrace(t)
-			trace.On("IsStdout").Return(true)
-			trace.On("SetCancelFunc", mock.Anything)
-			trace.On("SetAbortFunc", mock.Anything).Once()
-			trace.On("SetSupportedFailureReasonMapper", mock.Anything).Maybe()
-			if wantErr {
-				trace.On("Fail", mock.Anything, mock.Anything).Run(record("final update")).Return(nil).Once()
-			} else {
-				trace.On("Success").Run(record("final update")).Return(nil).Once()
-			}
+				build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
+				build.ReleaseExecutorCapacity = func() { sequence = append(sequence, "release") }
+				if tc.timedOut {
+					build.Job.RunnerInfo.Timeout = 1
+				}
 
-			err := build.Run(t.Context(), &Config{}, trace)
-			if wantErr {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
-			assert.Equal(t, tc.expected, sequence)
+				wantErr := tc.prepareErr != nil || tc.runErr != nil || tc.canceled || tc.timedOut
+				trace := NewMockLightJobTrace(t)
+				trace.On("IsStdout").Return(true)
+				trace.On("SetCancelFunc", mock.Anything)
+				trace.On("SetAbortFunc", mock.Anything).Once()
+				trace.On("SetSupportedFailureReasonMapper", mock.Anything).Maybe()
+				if wantErr {
+					trace.On("Fail", mock.Anything, mock.Anything).Run(record("final update")).Return(nil).Once()
+				} else {
+					trace.On("Success").Run(record("final update")).Return(nil).Once()
+				}
+
+				start := time.Now()
+				err := build.Run(ctx, &Config{}, trace)
+				if tc.scriptStuck {
+					assert.GreaterOrEqual(t, time.Since(start), WaitForBuildFinishTimeout)
+				}
+				switch {
+				case tc.canceled:
+					require.ErrorIs(t, err, &BuildError{FailureReason: JobCanceled})
+				case tc.timedOut:
+					require.ErrorIs(t, err, &BuildError{FailureReason: JobExecutionTimeout})
+				case wantErr:
+					require.Error(t, err)
+				default:
+					require.NoError(t, err)
+				}
+
+				close(unblockScript)
+				synctest.Wait()
+				assert.Equal(t, tc.expected, sequence)
+			})
 		})
 	}
 }

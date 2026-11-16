@@ -1598,7 +1598,7 @@ func (b *Build) Run(ctx context.Context, globalConfig *Config, trace JobTrace) (
 		}
 	}()
 
-	// Deferred here so it runs after the executor cleanup on every path, and a panic in it is recovered.
+	// Deferred here so it runs after the executor cleanup on every path.
 	defer func() {
 		if b.ReleaseExecutorCapacity != nil {
 			b.ReleaseExecutorCapacity()
