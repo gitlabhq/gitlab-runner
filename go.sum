@@ -575,8 +575,6 @@ gitlab.com/gitlab-org/golang-cli-helpers v0.0.0-20220124161940-198f30295e7e h1:A
 gitlab.com/gitlab-org/golang-cli-helpers v0.0.0-20220124161940-198f30295e7e/go.mod h1:pKFT8nwdU5KuJYosKMGgMATMrV4AP6p9jRu4HobZaBA=
 gitlab.com/gitlab-org/labkit/v2 v2.29.2 h1:Oso+AkWx801najtmZswTa1iWkAWgGLZSZZSGg5foWWI=
 gitlab.com/gitlab-org/labkit/v2 v2.29.2/go.mod h1:dtyHmyLfCa1w80lvAT3MBTiPNP0aZyQJ/LXInJ5WmiQ=
-gitlab.com/gitlab-org/moa v0.0.0-20260828100929-42caf3771ef0 h1:Uu3DLSxF3zroizM+5lNFbV4sQQDzVi/SHxj67WHT5eE=
-gitlab.com/gitlab-org/moa v0.0.0-20260828100929-42caf3771ef0/go.mod h1:024490ksS75/Bi9UoJTu59qY44JuFBAfi5bzGsLIhtY=
 gitlab.com/gitlab-org/moa v0.0.0-20261124123806-cbe3727a5e2c h1:ciDJSNBw1BVa5g+XSVxNzs1BSehI8EhSgc5Ss1anH/s=
 gitlab.com/gitlab-org/moa v0.0.0-20261124123806-cbe3727a5e2c/go.mod h1:024490ksS75/Bi9UoJTu59qY44JuFBAfi5bzGsLIhtY=
 gitlab.com/gitlab-org/step-runner v0.44.0 h1:ns3R10z0L1HBW8PLQFT5gDiTFyMnGpzDaltxehcjkM0=
