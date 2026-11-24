@@ -678,6 +678,42 @@ func TestBuild_CacheExtract(t *testing.T) {
 		}
 	})
 
+	t.Run("FF on -> alternate key is sanitized", func(t *testing.T) {
+		cases := []struct {
+			name             string
+			key              string
+			wantAlternateKey string
+		}{
+			{name: "traversal key stays in cache dir", key: "../../group-b/project-b/main", wantAlternateKey: "group-b/project-b/main"},
+			{name: "encoded separators", key: "some%2fuser%2Fkey", wantAlternateKey: "some/user/key"},
+			{name: "unsanitizable key has no alternate", key: "/", wantAlternateKey: ""},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				job := baseJob()
+				job.Cache = []spec.Cache{
+					{Key: tc.key, Paths: []string{"build/"}, Policy: spec.CachePolicyPullPush},
+				}
+				vars := newTestVars(t, nil, expandValues(map[string]string{tc.key: tc.key}))
+				ff := func(name string) bool { return name == featureflags.HashCacheKeys }
+
+				config := buildConfig(t, job, vars, WithFeatureFlagProvider(ff))
+
+				hashedKey := fmt.Sprintf("%x", sha256.Sum256([]byte(tc.key)))
+
+				require.Len(t, config.CacheExtract, 1)
+				require.Len(t, config.CacheExtract[0].Sources, 1)
+				assert.Equal(t, hashedKey, config.CacheExtract[0].Sources[0].Key)
+				assert.Equal(t, tc.wantAlternateKey, config.CacheExtract[0].Sources[0].AlternateKey)
+
+				require.Len(t, config.CacheArchive, 1)
+				assert.Equal(t, hashedKey, config.CacheArchive[0].Key)
+				assert.Equal(t, tc.wantAlternateKey, config.CacheArchive[0].AlternateKey)
+			})
+		}
+	})
+
 	t.Run("fallback keys", func(t *testing.T) {
 		job := baseJob()
 		job.Cache = []spec.Cache{
@@ -891,14 +927,26 @@ func TestBuild_CacheExtract(t *testing.T) {
 }
 
 func TestBuild_CacheExtract_ProtectedFallbackKey(t *testing.T) {
+	protectedHash := fmt.Sprintf("%x", sha256.Sum256([]byte("main-protected")))
+
 	tests := map[string]struct {
 		fallbackKey   string
 		expandedValue string // empty -> identity expansion
 		expectBlocked bool
 	}{
-		"blocked":           {fallbackKey: "some-key-protected", expectBlocked: true},
-		"blocked with dots": {fallbackKey: "some-key-protected. ", expectBlocked: true},
-		"allowed":           {fallbackKey: "some-key-safe", expectBlocked: false},
+		"blocked":            {fallbackKey: "some-key-protected", expectBlocked: true},
+		"blocked with dots":  {fallbackKey: "some-key-protected. ", expectBlocked: true},
+		"blocked uppercase":  {fallbackKey: "MAIN-PROTECTED", expectBlocked: true},
+		"blocked mixed case": {fallbackKey: "main-Protected. ", expectBlocked: true},
+		"allowed":            {fallbackKey: "some-key-safe", expectBlocked: false},
+		"blocked hashed object name": {
+			fallbackKey:   protectedHash,
+			expectBlocked: true,
+		},
+		"blocked sharded hashed object name": {
+			fallbackKey:   protectedHash[:2] + "/" + protectedHash,
+			expectBlocked: true,
+		},
 		"blocked via variable expansion": {
 			fallbackKey:   "$EVIL_VAR",
 			expandedValue: "some-key-protected",

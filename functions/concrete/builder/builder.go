@@ -290,10 +290,7 @@ func (b *builder) buildCacheSources(cache spec.Cache) ([]stages.CacheSource, []s
 		}
 
 		// Alternate key is the FF_HASH_CACHE_KEYS-opposite form so toggling the flag doesn't silently drop existing caches.
-		alternateResolved := primaryHuman
-		if !b.isFeatureFlagOn(featureflags.HashCacheKeys) {
-			alternateResolved = fmt.Sprintf("%x", sha256.Sum256([]byte(primaryHuman)))
-		}
+		alternateResolved := b.cacheAlternateKey(primaryHuman, primaryResolved)
 
 		var altDesc cacheprovider.Descriptor
 		var altKey string
@@ -325,9 +322,19 @@ func (b *builder) buildCacheSources(cache spec.Cache) ([]stages.CacheSource, []s
 		// Check against humanKey (post-expansion), not the raw value, to prevent bypass via CACHE_FALLBACK_KEY=$VAR.
 		_ = addSource(fk, func(humanKey string) bool {
 			const blockedSuffix = "-protected"
-			if strings.HasSuffix(strings.TrimRight(humanKey, ". "), blockedSuffix) {
+			// Local cache directories can be on a case-insensitive file system, where a key such as
+			// `MAIN-PROTECTED` resolves to the archive of `main-protected`.
+			if strings.HasSuffix(strings.ToLower(strings.TrimRight(humanKey, ". ")), blockedSuffix) {
 				warnings = append(warnings,
 					fmt.Sprintf("CACHE_FALLBACK_KEY %q not allowed to end in %q", humanKey, blockedSuffix),
+				)
+				return false
+			}
+			// Used unhashed, a key shaped like a hashed object name resolves to the cache of a protected key that
+			// hashes to it, which the suffix check cannot see.
+			if cachekey.IsHashedObjectName(humanKey) {
+				warnings = append(warnings,
+					fmt.Sprintf("CACHE_FALLBACK_KEY %q not allowed to have the shape of a hashed cache key", humanKey),
 				)
 				return false
 			}
@@ -364,10 +371,7 @@ func (b *builder) buildCacheArchive() ([]stages.CacheArchive, error) {
 		// AlternateKey is the FF-opposite local cache path so
 		// cache-archiver can rename the previous-FF archive into the
 		// current-FF path (commands/helpers/cache_archiver.go:251).
-		alternateResolved := humanKey
-		if !b.isFeatureFlagOn(featureflags.HashCacheKeys) {
-			alternateResolved = fmt.Sprintf("%x", sha256.Sum256([]byte(humanKey)))
-		}
+		alternateResolved := b.cacheAlternateKey(humanKey, resolvedKey)
 		if alternateResolved == resolvedKey {
 			alternateResolved = ""
 		}
@@ -605,6 +609,22 @@ func (b *builder) cacheKey(name string) (string, string, []string, error) {
 	}
 
 	return humanKey, resolvedKey, warnings, nil
+}
+
+// cacheAlternateKey returns the FF_HASH_CACHE_KEYS-opposite form of a cache key. With hashing enabled, humanKey
+// is unsanitized, so the alternate is the sanitized key (where runners with hashing disabled store the archive)
+// rather than humanKey itself, which could resolve outside the cache directory. If the key cannot be sanitized,
+// no unhashed archive can exist, and resolvedKey is returned so callers treat it as having no alternate.
+func (b *builder) cacheAlternateKey(humanKey, resolvedKey string) string {
+	if !b.isFeatureFlagOn(featureflags.HashCacheKeys) {
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(humanKey)))
+	}
+
+	sanitized, err := cachekey.Sanitize(humanKey)
+	if err != nil {
+		return resolvedKey
+	}
+	return sanitized
 }
 
 func (b *builder) isFeatureFlagOn(flag string) bool {
