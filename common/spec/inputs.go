@@ -287,8 +287,9 @@ func (i *Inputs) Expand(text string) (string, error) {
 	}
 
 	// Format only checks the budget. Charging the kept result is what makes
-	// the budget shared across every field of the job. Plain text is not
-	// charged: no expression produced it.
+	// the budget shared across every field of the job. A field with no
+	// expression is not charged. A field with an expression is charged in
+	// full, including the literal text around it.
 	if _, plainText := expr.(*ast.Literal); !plainText {
 		if err := i.budget.Charge(len(resultString)); err != nil {
 			i.metricsCollector.recordEvalError()
