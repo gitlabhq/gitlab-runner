@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli"
+	clihelpers "gitlab.com/gitlab-org/golang-cli-helpers"
 
 	"gitlab.com/gitlab-org/gitlab-runner/commands/internal/configfile"
 	"gitlab.com/gitlab-org/gitlab-runner/common"
@@ -67,7 +69,7 @@ func TestSingleRunnerShutdownTimeoutCoversFinalUpdates(t *testing.T) {
 	t.Cleanup(func() { logger.ExitFunc = exitFunc })
 
 	single := mockingExecutionStack(t, "test-final-update-timeout", 1, nil)
-	single.shutdownTimeout = 1
+	single.ShutdownTimeout = 1
 
 	for _, call := range single.network.(*common.MockNetwork).ExpectedCalls {
 		if call.Method != "WaitForFinalUpdates" {
@@ -84,6 +86,29 @@ func TestSingleRunnerShutdownTimeoutCoversFinalUpdates(t *testing.T) {
 	}
 
 	single.Execute(nil)
+}
+
+func TestRunSingleCommand_ShutdownTimeoutFlag(t *testing.T) {
+	tests := map[string]struct {
+		args     []string
+		expected time.Duration
+	}{
+		"not set":  {expected: common.DefaultShutdownTimeout},
+		"zero":     {args: []string{"--shutdown-timeout", "0"}, expected: common.DefaultShutdownTimeout},
+		"positive": {args: []string{"--shutdown-timeout", "10"}, expected: 10 * time.Second},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cmd := &RunSingleCommand{}
+			app := cli.NewApp()
+			app.Flags = clihelpers.GetFlagsFromStruct(cmd)
+			app.Action = func(*cli.Context) {}
+
+			require.NoError(t, app.Run(append([]string{"run-single"}, tc.args...)))
+			assert.Equal(t, tc.expected, cmd.getShutdownTimeout())
+		})
+	}
 }
 
 func TestConfigFile(t *testing.T) {

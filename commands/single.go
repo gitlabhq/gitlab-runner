@@ -30,7 +30,7 @@ type RunSingleCommand struct {
 
 	ConfigFile      string `short:"c" long:"config" env:"CONFIG_FILE" description:"Config file"`
 	RunnerName      string `short:"r" long:"runner" description:"Runner name from the config file to use instead of command-line arguments"`
-	shutdownTimeout int    `long:"shutdown-timeout" description:"Number of seconds after which the forceful shutdown operation will timeout and process will exit"`
+	ShutdownTimeout int    `long:"shutdown-timeout" description:"Number of seconds after which the forceful shutdown operation will timeout and process will exit"`
 }
 
 func waitForInterrupts(
@@ -267,8 +267,8 @@ func (r *RunSingleCommand) Execute(c *cli.Context) {
 }
 
 func (r *RunSingleCommand) getShutdownTimeout() time.Duration {
-	if r.shutdownTimeout > 0 {
-		return time.Duration(r.shutdownTimeout) * time.Second
+	if r.ShutdownTimeout > 0 {
+		return time.Duration(r.ShutdownTimeout) * time.Second
 	}
 
 	return common.DefaultShutdownTimeout
