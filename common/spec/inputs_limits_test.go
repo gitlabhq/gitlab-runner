@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gitlab.com/gitlab-org/moa/limits"
 )
 
 func inputsWithStringInput(t *testing.T, size int) Inputs {
@@ -45,6 +46,7 @@ func TestJobInputs_Expand_DeepNestingIsRejected(t *testing.T) {
 
 			var interpolationErr *InputInterpolationError
 			require.ErrorAs(t, err, &interpolationErr)
+			require.ErrorIs(t, err, limits.ErrDepthExceeded)
 		})
 	}
 }
@@ -65,7 +67,7 @@ func TestJobInputs_Expand_ContainerFlatteningIsBounded(t *testing.T) {
 
 	var interpolationErr *InputInterpolationError
 	require.ErrorAs(t, err, &interpolationErr)
-	assert.Contains(t, err.Error(), "output too large")
+	require.ErrorIs(t, err, limits.ErrOutputTooLarge)
 }
 
 func TestJobInputs_Expand_OutputBudgetIsSharedAcrossFields(t *testing.T) {
@@ -82,7 +84,7 @@ func TestJobInputs_Expand_OutputBudgetIsSharedAcrossFields(t *testing.T) {
 
 	var interpolationErr *InputInterpolationError
 	require.ErrorAs(t, err, &interpolationErr)
-	assert.Contains(t, err.Error(), "output too large")
+	require.ErrorIs(t, err, limits.ErrOutputTooLarge)
 }
 
 func TestJobInputs_Expand_BudgetIsPerJob(t *testing.T) {

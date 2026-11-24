@@ -49,6 +49,10 @@ func (e *InputInterpolationError) Error() string {
 	return fmt.Sprintf("failed to interpolate job inputs: %s", e.err.Error())
 }
 
+func (e *InputInterpolationError) Unwrap() error {
+	return e.err
+}
+
 const (
 	JobInputContentTypeNameString  JobInputContentTypeName = "string"
 	JobInputContentTypeNameNumber  JobInputContentTypeName = "number"
