@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/gitlab-org/gitlab-runner/cache/cacheconfig"
+	"gitlab.com/gitlab-org/gitlab-runner/cache/cachekey"
 	_ "gitlab.com/gitlab-org/gitlab-runner/cache/test"
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
@@ -2099,7 +2100,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 
 	type expectations struct {
 		cacheKeys []string
-		warning   []any
+		warnings  [][]any
 		notices   [][]any
 	}
 	type hashMode uint8
@@ -2108,6 +2109,9 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 		withoutHashing
 		withHashing
 	)
+
+	protectedHash := fmt.Sprintf("%x", sha256.Sum256([]byte("main-protected")))
+	shardedProtectedHash := protectedHash[:2] + "/" + protectedHash
 
 	tests := map[string]struct {
 		cacheType                string
@@ -2132,7 +2136,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withoutHashing: {
 					cacheKeys: []string{"test-cache-key", "hello....there"},
-					warning:   []any{"%s", `cache key "hello.%2e..there  " sanitized to "hello....there"`},
+					warnings:  [][]any{{"%s", `cache key "hello.%2e..there  " sanitized to "hello....there"`}},
 				},
 				withHashing: {
 					cacheKeys: []string{"test-cache-key", "hello.%2e..there  "},
@@ -2146,7 +2150,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withoutHashing: {
 					cacheKeys: []string{"test-cache-key", "looks/like/a/win/path"},
-					warning:   []any{"%s", `cache key "looks\\like\\a\\win\\path" sanitized to "looks/like/a/win/path"`},
+					warnings:  [][]any{{"%s", `cache key "looks\\like\\a\\win\\path" sanitized to "looks/like/a/win/path"`}},
 				},
 				withHashing: {
 					cacheKeys: []string{"test-cache-key", "looks\\like\\a\\win\\path"},
@@ -2170,7 +2174,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withoutHashing: {
 					cacheKeys: []string{"test-cache-key"},
-					warning:   []any{"%s", `cache key ".." could not be sanitized`},
+					warnings:  [][]any{{"%s", `cache key ".." could not be sanitized`}},
 					notices:   [][]any{{`Skipping cache extraction due to %v`, fmt.Errorf("empty cache key")}},
 				},
 				withHashing: {
@@ -2185,11 +2189,11 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withoutHashing: {
 					cacheKeys: []string{"test-cache-key"},
-					warning:   []any{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"}},
 				},
 				withHashing: {
 					cacheKeys: []string{"test-cache-key"},
-					warning:   []any{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"}},
 				},
 			},
 		},
@@ -2200,11 +2204,134 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withoutHashing: {
 					cacheKeys: []string{"test-cache-key"},
-					warning:   []any{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected.", "-protected"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected.", "-protected"}},
 				},
 				withHashing: {
 					cacheKeys: []string{"test-cache-key"},
-					warning:   []any{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected.", "-protected"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected.", "-protected"}},
+				},
+			},
+		},
+		"using reserved suffix in upper case": {
+			cacheType:                "test",
+			cacheKey:                 "test-cache-key",
+			cacheFallbackKeyVarValue: "MAIN-PROTECTED",
+			expectations: map[hashMode]expectations{
+				withOrWithoutHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "MAIN-PROTECTED", "-protected"}},
+				},
+			},
+		},
+		"using reserved suffix in mixed case with trailing dot": {
+			cacheType:                "test",
+			cacheKey:                 "test-cache-key",
+			cacheFallbackKeyVarValue: "main-Protected.",
+			expectations: map[hashMode]expectations{
+				withOrWithoutHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-Protected.", "-protected"}},
+				},
+			},
+		},
+		// With hashing, the raw key passes the checks and only its sanitized form, the unhashed alternate, is blocked.
+		"using reserved suffix with encoded trailing separator": {
+			cacheType:                "test",
+			cacheKey:                 "test-cache-key",
+			cacheFallbackKeyVarValue: "main-protected%2f",
+			expectations: map[hashMode]expectations{
+				withoutHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings: [][]any{
+						{"%s", `cache key "main-protected%2f" sanitized to "main-protected"`},
+						{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"},
+					},
+				},
+				withHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"}},
+				},
+			},
+		},
+		"using reserved suffix with trailing dot segment": {
+			cacheType:                "test",
+			cacheKey:                 "test-cache-key",
+			cacheFallbackKeyVarValue: "main-protected/.",
+			expectations: map[hashMode]expectations{
+				withoutHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings: [][]any{
+						{"%s", `cache key "main-protected/." sanitized to "main-protected"`},
+						{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"},
+					},
+				},
+				withHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"}},
+				},
+			},
+		},
+		"using reserved suffix with trailing backslash": {
+			cacheType:                "test",
+			cacheKey:                 "test-cache-key",
+			cacheFallbackKeyVarValue: `main-protected\`,
+			expectations: map[hashMode]expectations{
+				withoutHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings: [][]any{
+						{"%s", `cache key "main-protected\\" sanitized to "main-protected"`},
+						{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"},
+					},
+				},
+				withHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"}},
+				},
+			},
+		},
+		"using hashed object name with dot segment": {
+			cacheType:                "test",
+			cacheKey:                 "test-cache-key",
+			cacheFallbackKeyVarValue: "./" + protectedHash,
+			expectations: map[hashMode]expectations{
+				withoutHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings: [][]any{
+						{"%s", fmt.Sprintf("cache key %q sanitized to %q", "./"+protectedHash, protectedHash)},
+						{"CACHE_FALLBACK_KEY %q not allowed to have the shape of a hashed cache key", protectedHash},
+					},
+				},
+				withHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings: [][]any{
+						{"CACHE_FALLBACK_KEY %q not allowed to have the shape of a hashed cache key", protectedHash},
+					},
+				},
+			},
+		},
+		"using hashed object name": {
+			cacheType:                "test",
+			cacheKey:                 "test-cache-key",
+			cacheFallbackKeyVarValue: protectedHash,
+			expectations: map[hashMode]expectations{
+				withOrWithoutHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings: [][]any{{
+						"CACHE_FALLBACK_KEY %q not allowed to have the shape of a hashed cache key", protectedHash,
+					}},
+				},
+			},
+		},
+		"using sharded hashed object name": {
+			cacheType:                "test",
+			cacheKey:                 "test-cache-key",
+			cacheFallbackKeyVarValue: shardedProtectedHash,
+			expectations: map[hashMode]expectations{
+				withOrWithoutHashing: {
+					cacheKeys: []string{"test-cache-key"},
+					warnings: [][]any{{
+						"CACHE_FALLBACK_KEY %q not allowed to have the shape of a hashed cache key", shardedProtectedHash,
+					}},
 				},
 			},
 		},
@@ -2231,7 +2358,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withoutHashing: {
 					cacheKeys: []string{"some-job-name/some-ref-name"},
-					warning:   []any{"%s", `cache key "." could not be sanitized`},
+					warnings:  [][]any{{"%s", `cache key "." could not be sanitized`}},
 					notices:   [][]any{{`Skipping cache extraction due to %v`, fmt.Errorf("empty cache key")}},
 				},
 				withHashing: {
@@ -2256,7 +2383,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withOrWithoutHashing: {
 					cacheKeys: []string{"test-cache-key"},
-					warning:   []any{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"},
+					warnings:  [][]any{{"CACHE_FALLBACK_KEY %q not allowed to end in %q", "main-protected", "-protected"}},
 				},
 			},
 		},
@@ -2283,7 +2410,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withoutHashing: {
 					cacheKeys: []string{"some-job-name/some-ref-name"},
-					warning:   []any{"%s", `cache key " /  " could not be sanitized`},
+					warnings:  [][]any{{"%s", `cache key " /  " could not be sanitized`}},
 					notices:   [][]any{{`Skipping cache extraction due to %v`, fmt.Errorf("empty cache key")}},
 				},
 				withHashing: {
@@ -2306,7 +2433,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 			expectations: map[hashMode]expectations{
 				withoutHashing: {
 					cacheKeys: []string{`0_project/dependencies-7ab1ff8ddd4179468d07100f16b6f19f91b645a8-non_protected`},
-					warning:   []any{"%s", `cache key "0_project/foo/../dependencies-7ab1ff8ddd4179468d07100f16b6f19f91b645a8-non_protected" sanitized to "0_project/dependencies-7ab1ff8ddd4179468d07100f16b6f19f91b645a8-non_protected"`},
+					warnings:  [][]any{{"%s", `cache key "0_project/foo/../dependencies-7ab1ff8ddd4179468d07100f16b6f19f91b645a8-non_protected" sanitized to "0_project/dependencies-7ab1ff8ddd4179468d07100f16b6f19f91b645a8-non_protected"`}},
 				},
 				withHashing: {
 					cacheKeys: []string{`0_project/foo/../dependencies-7ab1ff8ddd4179468d07100f16b6f19f91b645a8-non_protected`},
@@ -2384,14 +2511,15 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 
 					for _, expectedCacheKey := range expectations.cacheKeys {
 						expectedHashedCacheKey := hashed(expectedCacheKey)
-						expectedAlternateCacheKey := getCacheKeyHasher(!hashCacheKeys)(expectedCacheKey)
-
 						mockWriter.On("Noticef", "Checking cache for %s...", expectedCacheKey).Once()
 
-						// Only add alternate URL when alternate key is valid (mirrors GetAdapter path traversal check).
-						// Use mock.AnythingOfType for the URL value since exact encoding is adapter-dependent.
-						alternateObjectPath := path.Join("project/1000", expectedAlternateCacheKey)
-						alternateURLValid := strings.HasPrefix(alternateObjectPath, "project/1000/")
+						// With hashing, the alternate is the sanitized key, and there is none if the key cannot be
+						// sanitized. Use mock.AnythingOfType for the URL value since exact encoding is adapter-dependent.
+						alternateURLValid := true
+						if hashCacheKeys {
+							_, err := cachekey.Sanitize(expectedCacheKey)
+							alternateURLValid = err == nil
+						}
 
 						if tc.cacheType == "test" {
 							extractArgs := []any{
@@ -2433,7 +2561,7 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 						}
 					}
 
-					if w := expectations.warning; len(w) > 0 {
+					for _, w := range expectations.warnings {
 						mockWriter.On("Warningf", w...).Once()
 					}
 					for _, e := range expectations.notices {
@@ -2979,6 +3107,8 @@ func TestAbstractShell_archiveCache_keySanitation(t *testing.T) {
 		sanitationWarning string
 		cacheKey          string
 		notice            []any
+		// alternateFile, when set, is the expected --alternate-file instead of the one derived from cacheKey.
+		alternateFile string
 	}
 	type hashMode uint8
 	const (
@@ -3034,6 +3164,19 @@ func TestAbstractShell_archiveCache_keySanitation(t *testing.T) {
 				},
 				withHashing: {
 					cacheKey: `this/../key/will/be\sanitized\  `,
+				},
+			},
+		},
+		"cache key traversing out of the cache directory": {
+			rawCacheKey: "../../group-b/project-b/main",
+			expectations: map[hashMode]expectations{
+				withoutHashing: {
+					cacheKey:          "group-b/project-b/main",
+					sanitationWarning: `cache key "../../group-b/project-b/main" sanitized to "group-b/project-b/main"`,
+				},
+				withHashing: {
+					cacheKey:      "../../group-b/project-b/main",
+					alternateFile: filepath.Join("../cacheDir", "group-b/project-b/main", "cache.zip"),
 				},
 			},
 		},
@@ -3111,6 +3254,16 @@ func TestAbstractShell_archiveCache_keySanitation(t *testing.T) {
 						expectedAlternateFile := filepath.Join(
 							"../cacheDir", alternateHasher(expectations.cacheKey), "cache.zip",
 						)
+						if hashCacheKeys {
+							// With hashing, the alternate is the sanitized key, or the primary if it cannot be sanitized.
+							expectedAlternateFile = expectedLocalFile
+							if sanitized, err := cachekey.Sanitize(expectations.cacheKey); err == nil {
+								expectedAlternateFile = filepath.Join("../cacheDir", sanitized, "cache.zip")
+							}
+						}
+						if expectations.alternateFile != "" {
+							expectedAlternateFile = expectations.alternateFile
+						}
 
 						w.On("IfCmd", "some-runner-command", "--version").Once()
 						w.On("Noticef", "Creating cache %s...", expectations.cacheKey).Once()
@@ -4676,6 +4829,78 @@ func TestNewCacheConfig(t *testing.T) {
 				},
 			},
 		},
+		"hashed, alternate of traversal key stays in cache dir": {
+			cacheDir: "/some/cache/dir",
+			buildDir: "/some/build/dir",
+			userKey:  "../../group-b/project-b/main",
+			ffs: map[string]bool{
+				featureflags.HashCacheKeys: true,
+			},
+			expectedCacheConfig: map[string]cacheConfig{
+				fallback: {
+					HumanKey:             "../../group-b/project-b/main",
+					HashedKey:            "98e65c9e096e82785cf3cfe09c00c0f4e0930fabe042436dc507af1f9d8168cb",
+					ArchiveFile:          "../../cache/dir/98e65c9e096e82785cf3cfe09c00c0f4e0930fabe042436dc507af1f9d8168cb/cache.zip",
+					AlternateArchiveFile: "../../cache/dir/group-b/project-b/main/cache.zip",
+					AlternateKey:         "group-b/project-b/main",
+				},
+				windows: {
+					HumanKey:             "../../group-b/project-b/main",
+					HashedKey:            "98e65c9e096e82785cf3cfe09c00c0f4e0930fabe042436dc507af1f9d8168cb",
+					ArchiveFile:          "..\\..\\cache\\dir\\98e65c9e096e82785cf3cfe09c00c0f4e0930fabe042436dc507af1f9d8168cb\\cache.zip",
+					AlternateArchiveFile: "..\\..\\cache\\dir\\group-b\\project-b\\main\\cache.zip",
+					AlternateKey:         "group-b/project-b/main",
+				},
+			},
+		},
+		"hashed, alternate uses sanitized key": {
+			cacheDir: "/some/cache/dir",
+			buildDir: "/some/build/dir",
+			userKey:  "some%2fuser%2Fkey",
+			ffs: map[string]bool{
+				featureflags.HashCacheKeys: true,
+			},
+			expectedCacheConfig: map[string]cacheConfig{
+				fallback: {
+					HumanKey:             "some%2fuser%2Fkey",
+					HashedKey:            "321825c6157b0336c20326d44f150724f520933be34516c602f3af52adafc01b",
+					ArchiveFile:          "../../cache/dir/321825c6157b0336c20326d44f150724f520933be34516c602f3af52adafc01b/cache.zip",
+					AlternateArchiveFile: "../../cache/dir/some/user/key/cache.zip",
+					AlternateKey:         "some/user/key",
+				},
+				windows: {
+					HumanKey:             "some%2fuser%2Fkey",
+					HashedKey:            "321825c6157b0336c20326d44f150724f520933be34516c602f3af52adafc01b",
+					ArchiveFile:          "..\\..\\cache\\dir\\321825c6157b0336c20326d44f150724f520933be34516c602f3af52adafc01b\\cache.zip",
+					AlternateArchiveFile: "..\\..\\cache\\dir\\some\\user\\key\\cache.zip",
+					AlternateKey:         "some/user/key",
+				},
+			},
+		},
+		"hashed, unsanitizable key falls back to primary as alternate": {
+			cacheDir: "/some/cache/dir",
+			buildDir: "/some/build/dir",
+			userKey:  "/",
+			ffs: map[string]bool{
+				featureflags.HashCacheKeys: true,
+			},
+			expectedCacheConfig: map[string]cacheConfig{
+				fallback: {
+					HumanKey:             "/",
+					HashedKey:            "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+					ArchiveFile:          "../../cache/dir/8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1/cache.zip",
+					AlternateArchiveFile: "../../cache/dir/8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1/cache.zip",
+					AlternateKey:         "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+				},
+				windows: {
+					HumanKey:             "/",
+					HashedKey:            "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+					ArchiveFile:          "..\\..\\cache\\dir\\8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1\\cache.zip",
+					AlternateArchiveFile: "..\\..\\cache\\dir\\8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1\\cache.zip",
+					AlternateKey:         "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+				},
+			},
+		},
 	}
 
 	for name, test := range tests {
@@ -4716,6 +4941,161 @@ func TestNewCacheConfig(t *testing.T) {
 			)
 
 			assert.Equal(t, expectedCacheConfig, *actualCacheConfig)
+		})
+	}
+}
+
+func TestNewCacheConfig_KeyChecksApplyToAlternateKey(t *testing.T) {
+	blockProtected := func(key string) bool {
+		return !strings.HasSuffix(strings.TrimRight(key, ". "), "-protected")
+	}
+
+	tests := map[string]struct {
+		key         string
+		wantBlocked bool
+	}{
+		"plain key":                  {key: "main"},
+		"reserved suffix":            {key: "main-protected", wantBlocked: true},
+		"encoded trailing separator": {key: "main-protected%2f", wantBlocked: true},
+		"trailing separator":         {key: "main-protected/", wantBlocked: true},
+		"trailing backslash":         {key: `main-protected\`, wantBlocked: true},
+		"trailing dot segment":       {key: "main-protected/.", wantBlocked: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			build := &common.Build{
+				Runner: &common.RunnerConfig{
+					RunnerSettings: common.RunnerSettings{
+						FeatureFlags: map[string]bool{featureflags.HashCacheKeys: true},
+					},
+				},
+				CacheDir: "/some/cache/dir",
+				BuildDir: "/some/build/dir",
+			}
+
+			cc, _, err := newCacheConfig(build, tc.key, blockProtected)
+			require.NoError(t, err)
+			if tc.wantBlocked {
+				assert.Nil(t, cc)
+				return
+			}
+			assert.NotNil(t, cc)
+		})
+	}
+}
+
+func TestNewCacheConfig_HashedObjectNameInAlternateKey(t *testing.T) {
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte("main-protected")))
+
+	// With hashing enabled, the raw key is used only hashed, but its sanitized form becomes the unhashed alternate.
+	// These raw keys are not shaped like a hashed object name, but their sanitized forms are.
+	tests := map[string]string{
+		"encoded separator": hash[:2] + "%2f" + hash,
+		"backslash":         hash[:2] + `\` + hash,
+		"dot segment":       "./" + hash,
+		"traversal":         "x/../" + hash[:2] + "/" + hash,
+		"trailing slash":    hash + "/",
+	}
+
+	for name, key := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.False(t, cachekey.IsHashedObjectName(key), "raw key must not match for this test to be meaningful")
+
+			build := &common.Build{
+				Runner: &common.RunnerConfig{
+					RunnerSettings: common.RunnerSettings{
+						FeatureFlags: map[string]bool{featureflags.HashCacheKeys: true},
+					},
+				},
+				CacheDir: "/some/cache/dir",
+				BuildDir: "/some/build/dir",
+			}
+
+			notHashedObjectName := func(key string) bool { return !cachekey.IsHashedObjectName(key) }
+			cc, _, err := newCacheConfig(build, key, notHashedObjectName)
+			require.NoError(t, err)
+			assert.Nil(t, cc)
+		})
+	}
+}
+
+func TestNewCacheConfig_TrimmedTraversalKeepsCheckedKey(t *testing.T) {
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte("main-protected")))
+	blockProtected := func(key string) bool {
+		return !strings.HasSuffix(strings.TrimRight(key, ". "), "-protected") && !cachekey.IsHashedObjectName(key)
+	}
+
+	// Trimming trailing whitespace used to run after traversals were resolved, so these keys passed the checks with
+	// a live ".." and then resolved to the protected cache when joined onto the cache directory. Now the checked key
+	// is the one used as a path.
+	tests := map[string]struct {
+		key          string
+		wantUnhashed string
+	}{
+		"trailing space":           {key: "main-protected/x/.. ", wantUnhashed: "main-protected/x"},
+		"trailing space and slash": {key: "main-protected/x/..  /", wantUnhashed: "main-protected/x"},
+		"trailing tab after dot":   {key: "main-protected/x/.\t", wantUnhashed: "main-protected/x"},
+		"sharded hashed object":    {key: hash[:2] + "/" + hash + "/x/.. ", wantUnhashed: hash[:2] + "/" + hash + "/x"},
+	}
+
+	for name, tc := range tests {
+		for _, hashEnabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/hash=%t", name, hashEnabled), func(t *testing.T) {
+				build := &common.Build{
+					Runner: &common.RunnerConfig{
+						RunnerSettings: common.RunnerSettings{
+							FeatureFlags: map[string]bool{
+								featureflags.HashCacheKeys:             hashEnabled,
+								featureflags.UsePowershellPathResolver: true,
+							},
+						},
+					},
+					CacheDir: "/some/cache/dir",
+					BuildDir: "/some/build/dir",
+				}
+
+				cc, _, err := newCacheConfig(build, tc.key, blockProtected)
+				require.NoError(t, err)
+				require.NotNil(t, cc)
+
+				unhashedArchive := cc.AlternateArchiveFile
+				if !hashEnabled {
+					unhashedArchive = cc.ArchiveFile
+				}
+				assert.Equal(t, path.Join(build.CacheDir, tc.wantUnhashed, "cache.zip"), unhashedArchive)
+			})
+		}
+	}
+}
+
+func TestGetArchivePath_OutsideCacheDir(t *testing.T) {
+	build := &common.Build{
+		Runner:   &common.RunnerConfig{},
+		CacheDir: "/cache/group-a/project-a",
+		BuildDir: "/builds/group-a/project-a",
+	}
+
+	tests := map[string]struct {
+		key     string
+		wantErr bool
+	}{
+		"plain key":               {key: "abc123"},
+		"nested key":              {key: "group-b/project-b/main"},
+		"dot dot prefix in name":  {key: "..foo"},
+		"traversal to sibling":    {key: "../../group-b/project-b/main", wantErr: true},
+		"traversal to parent":     {key: "../..", wantErr: true},
+		"traversal after segment": {key: "foo/../../bar", wantErr: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := getArchivePath(build, tc.key)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }
