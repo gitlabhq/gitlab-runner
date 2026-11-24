@@ -97,3 +97,19 @@ func TestJobInputs_Expand_BudgetIsPerJob(t *testing.T) {
 		}
 	}
 }
+
+func TestJobInputs_Expand_PlainTextIsNotCharged(t *testing.T) {
+	t.Parallel()
+
+	inputs := inputsWithStringInput(t, 3<<20)
+	plain := strings.Repeat("a", 1<<20)
+
+	for range 9 {
+		expanded, err := inputs.Expand(plain)
+		require.NoError(t, err)
+		assert.Len(t, expanded, len(plain))
+	}
+
+	_, err := inputs.Expand(`${{ job.inputs.big + "x" }}`)
+	require.NoError(t, err)
+}

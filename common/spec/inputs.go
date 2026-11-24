@@ -19,8 +19,8 @@ type Inputs struct {
 	inputs           []expression.Input
 	evaluator        *expression.Evaluator
 	metricsCollector *JobInputsMetricsCollector
-	// budget bounds the total rendered output across every field of a job, so
-	// that a container result cannot be flattened into an out-of-memory crash.
+	// budget bounds the total output of expressions across every field of a
+	// job, so that many expressions cannot add up to an out-of-memory crash.
 	budget limits.Budget
 }
 
@@ -287,10 +287,13 @@ func (i *Inputs) Expand(text string) (string, error) {
 	}
 
 	// Format only checks the budget. Charging the kept result is what makes
-	// the budget shared across every field of the job.
-	if err := i.budget.Charge(len(resultString)); err != nil {
-		i.metricsCollector.recordEvalError()
-		return "", &InputInterpolationError{err: err}
+	// the budget shared across every field of the job. Plain text is not
+	// charged: no expression produced it.
+	if _, plainText := expr.(*ast.Literal); !plainText {
+		if err := i.budget.Charge(len(resultString)); err != nil {
+			i.metricsCollector.recordEvalError()
+			return "", &InputInterpolationError{err: err}
+		}
 	}
 
 	if _, walkErr := expr.Walk(&interpolationDetector{}); errors.Is(walkErr, errInterpolationFound) {
