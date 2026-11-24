@@ -116,14 +116,37 @@ type cacheConfig struct {
 }
 
 // cacheAlternateKey returns the "other" archive key relative to the current FF_HASH_CACHE_KEYS setting.
-// When hashing is enabled, the alternate is the unhashed (human-readable) key.
+// When hashing is enabled, the alternate is the sanitized (human-readable) key, which is where runners with
+// hashing disabled store the archive. humanKey is unsanitized in that case, so it must not be used as a path
+// as-is. If the key cannot be sanitized, no unhashed archive can exist, and the primary hashed key is returned.
 // When hashing is disabled, the alternate is the SHA256-hashed key.
 func cacheAlternateKey(humanKey string, hashEnabled bool) string {
 	sha256Key := fmt.Sprintf("%x", sha256.Sum256([]byte(humanKey)))
 	if hashEnabled {
-		return humanKey
+		sanitized, err := cachekey.Sanitize(humanKey)
+		if err != nil {
+			return sha256Key
+		}
+		return sanitized
 	}
 	return sha256Key
+}
+
+// getArchivePath returns the local archive path for a cache key. It rejects keys that resolve outside the cache
+// directory.
+func getArchivePath(build *common.Build, key string) (string, error) {
+	var err error
+	file := path.Join(build.CacheDir, key, "cache.zip")
+	if !strings.HasPrefix(file, path.Clean(build.CacheDir)+"/") {
+		return "", fmt.Errorf("computed cache path outside of cache directory")
+	}
+	if !build.IsFeatureFlagOn(featureflags.UsePowershellPathResolver) {
+		file, err = filepath.Rel(build.BuildDir, file)
+		if err != nil {
+			return "", fmt.Errorf("inability to make the cache file path relative to the build directory (is the build directory absolute?)")
+		}
+	}
+	return file, err
 }
 
 // newCacheConfig creates a cacheConfig for a provided build and userKey.
@@ -158,8 +181,20 @@ func newCacheConfig(build *common.Build, userKey string, keyChecks ...func(strin
 		warning = fmt.Sprintf("cache key %q sanitized to %q", rawKey, humanKey)
 	}
 
+	// alternateKey is always the "other" naming scheme relative to the current FF setting:
+	// - FF ON:  primary=hashed, alternate=unhashed → enables upgrade of old unhashed artifacts
+	// - FF OFF: primary=unhashed, alternate=hashed → enables downgrade of old hashed artifacts
+	hashEnabled := build.IsFeatureFlagOn(featureflags.HashCacheKeys)
+	hashedKey := hasher(humanKey)
+	alternateKey := cacheAlternateKey(humanKey, hashEnabled)
+
+	// With hashing enabled, humanKey is unsanitized but the alternate key is its sanitized form, which can differ in
+	// what a check looks at (e.g. a suffix), so both must pass. Without hashing, or when the key has no alternate
+	// form, the alternate is a hash and is not checked.
+	checkAlternate := hashEnabled && alternateKey != hashedKey
+
 	for _, check := range keyChecks {
-		if !check(humanKey) {
+		if !check(humanKey) || (checkAlternate && !check(alternateKey)) {
 			// if a key check does not succeed, we drop out immediately
 			return nil, warning, nil
 		}
@@ -169,30 +204,12 @@ func newCacheConfig(build *common.Build, userKey string, keyChecks ...func(strin
 		return nil, warning, fmt.Errorf("empty cache key")
 	}
 
-	hashedKey := hasher(humanKey)
-
-	getArchivePath := func(key string) (string, error) {
-		var err error
-		file := path.Join(build.CacheDir, key, "cache.zip")
-		if !build.IsFeatureFlagOn(featureflags.UsePowershellPathResolver) {
-			file, err = filepath.Rel(build.BuildDir, file)
-			if err != nil {
-				return "", fmt.Errorf("inability to make the cache file path relative to the build directory (is the build directory absolute?)")
-			}
-		}
-		return file, err
-	}
-
-	archiveFile, err := getArchivePath(hashedKey)
+	archiveFile, err := getArchivePath(build, hashedKey)
 	if err != nil {
 		return nil, warning, err
 	}
 
-	// alternateKey is always the "other" naming scheme relative to the current FF setting:
-	// - FF ON:  primary=hashed, alternate=unhashed → enables upgrade of old unhashed artifacts
-	// - FF OFF: primary=unhashed, alternate=hashed → enables downgrade of old hashed artifacts
-	alternateKey := cacheAlternateKey(humanKey, build.IsFeatureFlagOn(featureflags.HashCacheKeys))
-	alternateArchiveFile, err := getArchivePath(alternateKey)
+	alternateArchiveFile, err := getArchivePath(build, alternateKey)
 	if err != nil {
 		return nil, warning, err
 	}
@@ -320,10 +337,18 @@ func (b *AbstractShell) extractCacheOrFallbackCachesWrapper(
 	// the fallback key from CACHE_FALLBACK_KEY
 	blockProtectedFallback := func(key string) bool {
 		const blockedSuffix = "-protected"
-		trimmedKey := strings.TrimRight(key, ". ")
+		// Local cache directories can be on a case-insensitive file system, where a key such as `MAIN-PROTECTED`
+		// resolves to the archive of `main-protected`.
+		trimmedKey := strings.ToLower(strings.TrimRight(key, ". "))
 		allowed := !strings.HasSuffix(trimmedKey, blockedSuffix)
 		if !allowed {
 			w.Warningf("CACHE_FALLBACK_KEY %q not allowed to end in %q", key, blockedSuffix)
+		}
+		// Used unhashed, a key shaped like a hashed object name resolves to the cache of a protected key that hashes to
+		// it, which the suffix check cannot see.
+		if allowed && cachekey.IsHashedObjectName(key) {
+			w.Warningf("CACHE_FALLBACK_KEY %q not allowed to have the shape of a hashed cache key", key)
+			allowed = false
 		}
 		return allowed
 	}
@@ -367,11 +392,14 @@ func (b *AbstractShell) addExtractCacheCommand(
 		defer w.RmFile(cacheEnvFilename)
 	}
 
-	alternateURLArgs, alternateErr := getAlternateCacheDownloadURL(ctx, info.Build, cacheConfig.AlternateKey)
-	if alternateErr != nil {
-		w.Warningf("Failed to obtain alternate URL for cache %s: %v", cacheConfig.HumanKey, alternateErr)
-	} else {
-		args = append(args, alternateURLArgs...)
+	// The alternate key equals the primary key when the key has no alternate form.
+	if cacheConfig.AlternateKey != cacheConfig.HashedKey {
+		alternateURLArgs, alternateErr := getAlternateCacheDownloadURL(ctx, info.Build, cacheConfig.AlternateKey)
+		if alternateErr != nil {
+			w.Warningf("Failed to obtain alternate URL for cache %s: %v", cacheConfig.HumanKey, alternateErr)
+		} else {
+			args = append(args, alternateURLArgs...)
+		}
 	}
 
 	w.IfCmdWithOutput(info.RunnerCommand, args...)
