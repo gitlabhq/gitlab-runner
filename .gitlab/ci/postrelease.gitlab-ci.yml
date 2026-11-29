@@ -43,6 +43,8 @@
         UPSTREAM_CI_COMMIT_REF: $CI_COMMIT_REF_NAME
 
 trigger UBI images build:
+  inherit:
+    variables: false
   extends:
     - .trigger-downstream-pipeline-ref
   needs:
@@ -60,6 +62,8 @@ trigger UBI images build:
     project: gitlab-org/ci-cd/gitlab-runner-ubi-images
 
 trigger runner-incept tests:
+  inherit:
+    variables: false
   extends:
     - .trigger-downstream-pipeline-ref
     # make sure the needs jobs here match the ones in the downstream pipeline, or jobs in the downstream pipeline will
@@ -99,6 +103,8 @@ package test variables:
     - echo "export RUNNER_TO_BRANCH=\"unstable\"" >> package_test_vars.env
 
 trigger runner package tests:
+  inherit:
+    variables: false
   extends:
     - .trigger-downstream-pipeline-ref
     - .rules:release:bleeding-edge
