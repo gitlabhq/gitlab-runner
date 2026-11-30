@@ -422,7 +422,8 @@ This issue occurs when GitLab Runner workers get stuck in long polling requests 
 which prevents other jobs from being processed promptly. These issues range from performance
 bottlenecks to complete deadlocks, depending on the configuration. The issue is related to the
 GitLab CI/CD long polling feature controlled by the GitLab Workhorse `apiCiLongPollingDuration`
-setting (default: 50s).
+setting. Long polling is effectively turned off by default, so this issue occurs only when
+an administrator sets a longer duration, such as `50s`.
 
 **Solution:**
 

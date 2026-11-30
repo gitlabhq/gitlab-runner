@@ -59,6 +59,29 @@ The limit is different for autoscaling runners (like Docker Machine and Kubernet
 For more information about how `concurrency` , `limit`, and `request_concurrency` interact to control job flow,
 see the [KB article on GitLab Runner concurrency tuning](https://support.gitlab.com/hc/en-us/articles/21324350882076-GitLab-Runner-Concurrency-Tuning-Understanding-request-concurrency).
 
+### How jobs are assigned to runners
+
+When a runner requests a job, GitLab chooses which pending job to send:
+
+- Instance runners use a fair usage queue. GitLab sends the job from the project that has the
+  fewest jobs running on instance runners. A project that creates many jobs at once can wait
+  while jobs from other projects start first. For more information, see
+  [how instance runners pick jobs](https://docs.gitlab.com/ci/runners/runners_scope/#how-instance-runners-pick-jobs).
+- Group and project runners use a first in, first out queue. For more information, see
+  [group runners](https://docs.gitlab.com/ci/runners/runners_scope/#group-runners) and
+  [project runners](https://docs.gitlab.com/ci/runners/runners_scope/#project-runners).
+
+How often a runner requests jobs also affects when jobs start:
+
+- `check_interval` controls how often the runner requests jobs. For more information, see
+  [how `check_interval` works](../configuration/advanced-configuration.md#how-check_interval-works).
+- With [long polling](https://docs.gitlab.com/ci/runners/long_polling/), GitLab holds a job request
+  until a job is ready, for up to the `apiCiLongPollingDuration` set in GitLab Workhorse.
+  Long polling is effectively turned off by default, because the default duration is
+  50 nanoseconds. If an administrator sets a longer duration, such as `50s`, workers in some
+  runner configurations wait in these requests and delay other jobs. For these configurations, see
+  [long polling issues](../configuration/advanced-configuration.md#long-polling-issues).
+
 ### Basic configuration: one runner manager, one runner
 
 For the most basic configuration, you install the GitLab Runner software on a supported compute architecture and operating system.

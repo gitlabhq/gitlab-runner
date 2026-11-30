@@ -59,13 +59,15 @@ These settings are global. They apply to all runners.
 #### Long polling issues
 
 GitLab Runner can experience long polling issues in several configuration scenarios when GitLab
-long polling is turned on through GitLab Workhorse. These range from performance bottlenecks to severe processing delays, depending on the configuration. GitLab Runner workers can get stuck in long polling requests for extended periods (matches the GitLab Workhorse configuration `-apiCiLongPollingDuration`, which defaults to 50 seconds), preventing other jobs from being processed promptly.
+long polling is turned on through GitLab Workhorse. These range from performance bottlenecks to severe processing delays, depending on the configuration. GitLab Runner workers can get stuck in long polling requests for up to the duration set in the GitLab Workhorse `-apiCiLongPollingDuration` configuration, preventing other jobs from being processed promptly.
 
 This issue is related to GitLab CI/CD long polling feature, which is controlled by
 the GitLab Workhorse `-apiCiLongPollingDuration` setting. When turned on, job requests
 can block for up to the configured duration while they wait for jobs to become available.
 
-The default GitLab Workhorse long polling configuration value is 50 seconds (turned on by default in recent GitLab versions).
+Long polling is effectively turned off by default. The GitLab Workhorse default for
+`-apiCiLongPollingDuration` is 50 nanoseconds, so job requests are effectively never held.
+These issues apply only when an administrator sets a longer duration, such as `50s`.
 
 The following are some configuration examples:
 
