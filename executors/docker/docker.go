@@ -2012,7 +2012,7 @@ func (e *executor) setupDefaultExecutorOptions(os string) {
 }
 
 func (e *executor) prepareHelperImage() (helperimage.Info, error) {
-	return helperimage.Get(common.AppVersion.Version, helperimage.Config{
+	cfg := helperimage.Config{
 		OSType:        e.info.OSType,
 		Architecture:  e.info.Architecture,
 		KernelVersion: e.info.KernelVersion,
@@ -2020,7 +2020,12 @@ func (e *executor) prepareHelperImage() (helperimage.Info, error) {
 		Flavor:        e.ExpandValue(e.Config.Docker.HelperImageFlavor),
 		ProxyExec:     e.Config.IsProxyExec(),
 		Concrete:      e.Build.IsFeatureFlagOn(featureflags.UseConcrete),
-	})
+	}
+	if warning := helperimage.FlavorWarning(cfg, e.ExpandValue(e.Config.Docker.HelperImage) != ""); warning != "" {
+		e.BuildLogger.Warningln(warning)
+	}
+
+	return helperimage.Get(common.AppVersion.Version, cfg)
 }
 
 func (e *executor) prepareBuildsDir(options common.ExecutorPrepareOptions) error {
