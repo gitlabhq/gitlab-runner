@@ -64,7 +64,7 @@ MAGE = $(localBin)/mage
 
 GOLANGLINT ?= golangci-lint
 # Labkit validate-log-fields version
-LABKIT_VALIDATE_VERSION     := v2.26.1
+LABKIT_VALIDATE_VERSION     := v2.80.0
 
 GENERATED_FILES_TOOLS = $(MOCKERY) $(PROTOC) $(PROTOC_GEN_GO) $(PROTOC_GEN_GO_GRPC)
 DEVELOPMENT_TOOLS = $(MOCKERY) $(MAGE)

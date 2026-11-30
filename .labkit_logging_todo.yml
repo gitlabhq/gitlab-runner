@@ -1,13 +1,25 @@
 # LabKit Logging Field Standardization TODO
 # AUTO-GENERATED FILE. DO NOT EDIT MANUALLY.
 #
-# This file tracks deprecated logging fields that need to be migrated to
-# standard fields defined in gitlab.com/gitlab-org/labkit/v2/fields.
-# Each offense represents a file using a deprecated field name.
+# This file tracks log call sites that hardcode a deprecated field name
+# defined in gitlab.com/gitlab-org/labkit/v2/fields.
+# Each offense represents a file hardcoding a deprecated field name.
 #
 # How to fix:
-#   Replace the string literal with the constant from the fields package.
-#   e.g. log.WithField("source_ip", ...) → log.WithField(fields.RemoteIP, ...)
+#   Do not rename the field. Route it through your service's field mapping,
+#   keeping the deprecated name as the input, so the emitted name follows the
+#   logging_field_schema_version and logging_field_dual_emit_target settings:
+#
+#       attrs = mapping.AppendDeprecated(attrs, "source_ip", slog.StringValue(ip))
+#
+#   fields.ServiceMapping operates on []slog.Attr. Services using logrus, or their
+#   own logging package, wrap it in a local helper of the same shape; call that
+#   wrapper instead.
+#
+#   Use a fields package constant directly only at new call sites that have never
+#   emitted the deprecated name.
+#
+#   Guide: https://gitlab.com/gitlab-org/labkit/-/blob/master/v2/doc/LOGGING_FIELD_VARIANTS.md
 #
 # Adding offenses when an immediate fix is not possible:
 #   go get gitlab.com/gitlab-org/labkit/v2/cmd/validate-log-fields
@@ -19,27 +31,15 @@
 
 ---
 offenses:
-    - callsite: commands/multi.go
-      deprecated_field: organization_id
-      standard_field: fields.GitLabOrganizationID
     - callsite: common/build.go
-      deprecated_field: error
-      standard_field: fields.ErrorMessage
+      deprecated_field: gitlab_user_id
+      standard_field: fields.GitLabUserID
     - callsite: common/build.go
-      deprecated_field: organization_id
-      standard_field: fields.GitLabOrganizationID
-    - callsite: executors/docker/docker.go
-      deprecated_field: error
-      standard_field: fields.ErrorMessage
+      deprecated_field: pipeline_id
+      standard_field: fields.GitLabPipelineID
     - callsite: executors/docker/machine/details.go
       deprecated_field: reason
       standard_field: fields.LogMessage
     - callsite: executors/docker/machine/provider.go
-      deprecated_field: duration
-      standard_field: fields.DurationS
-    - callsite: executors/kubernetes/autoscaler/pause_pod_manager.go
-      deprecated_field: component
-      standard_field: fields.ServiceName
-    - callsite: network/retry_requester.go
       deprecated_field: duration
       standard_field: fields.DurationS
