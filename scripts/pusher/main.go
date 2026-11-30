@@ -7,13 +7,13 @@
 //
 // For example:
 //
-//	"alpine3.21-x86_64": [
-//	    "alpine3.21-x86_64-%",
+//	"alpine-latest-x86_64": [
+//	    "alpine-latest-x86_64-%",
 //	    "x86_64-%"
 //	],
 //
-// This says the archive identified by alpine3.21-x86_64 should be pushed to the
-// container registry with tags alpine3.21-x86_64-% and x86_64-%. The % is used
+// This says the archive identified by alpine-latest-x86_64 should be pushed to the
+// container registry with tags alpine-latest-x86_64-% and x86_64-%. The % is used
 // as a wildcard to be replaced at runtime with a tag fragment (passed as a
 // command line parameter) shared across all images being pushed. In the CI/CD
 // pipeline, these fragments are used to insert "bleeding", "latest", or the

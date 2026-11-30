@@ -2,27 +2,6 @@
     "dir": "../../out/helper-images/",
     "export": "../../out/release_artifacts/",
     "default": {
-        "alpine3.21-arm64": [
-            "alpine3.21-arm64-%"
-        ],
-        "alpine3.21-arm": [
-            "alpine3.21-arm-%"
-        ],
-        "alpine3.21-ppc64le": [
-            "alpine3.21-ppc64le-%"
-        ],
-        "alpine3.21-riscv64": [
-            "alpine3.21-riscv64-%"
-        ],
-        "alpine3.21-s390x": [
-            "alpine3.21-s390x-%"
-        ],
-        "alpine3.21-x86_64-pwsh": [
-            "alpine3.21-x86_64-%-pwsh"
-        ],
-        "alpine3.21-x86_64": [
-            "alpine3.21-x86_64-%"
-        ],
         "alpine-edge-arm64": [
             "alpine-edge-arm64-%"
         ],
