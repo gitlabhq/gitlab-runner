@@ -98,9 +98,12 @@ Do not treat pre-existing infrastructure-dependent failures as blockers.
 ## Commit and branch conventions
 
 - Branch name: `fix/issue-{IID}-short-kebab-description`
-- Commit message: `fix: Imperative description (closes #{IID})`. The word after
+- Commit message: `fix: Imperative description (closes <issue URL>)`. The word after
   the `fix:` prefix must be capitalized; Danger fails the MR on a lowercase
   subject (`fix: use ...` fails, `fix: Use ...` passes).
+- In commit messages, reference issues and merge requests by full URL (for example,
+  `https://gitlab.com/gitlab-org/gitlab-runner/-/issues/123`), never `#123`,
+  `!123`, or `group/project#123`. Danger fails the merge request on short references.
 - MR description must explain root cause and the fix, not just what changed
 
 ## Merge request conventions
