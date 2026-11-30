@@ -83,6 +83,10 @@ After making changes, always run these in order before pushing. All must pass:
 - `go test -race ./... -count=1 -timeout 30m` — fix any failures your changes introduced; `-race` adds ~10× overhead so the timeout must be generous
 - `make lint` — runs golangci-lint from `PATH` (mise locally, the runner-linters image in CI and Duo sessions); `GOLANGLINT_VERSION` in `.gitlab/ci/_common.gitlab-ci.yml` sets the version and `mise.toml` must match
 - If you change the Go version, run `scripts/check-go-version-consistency`.
+- For changes under `docs/`, run `make lint-docs`. It runs vale, markdownlint-cli2, rumdl, and lychee,
+  with versions pinned in `mise.toml`. If a tool is not installed, the script skips it, prints
+  `✔ Linting passed`, and exits `0`. Check the output for "is missing" lines and install those tools
+  (for example, with `mise install`).
 
 Do not log `CI_JOB_TOKEN`, API tokens, or any secret value to stdout. If you need to
 diagnose an authentication failure, log the HTTP status code and response body only.
