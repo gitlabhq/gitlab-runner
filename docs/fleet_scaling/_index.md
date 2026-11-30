@@ -247,7 +247,7 @@ To view those metrics on a runner, execute the command as noted in [available me
 | `gitlab_runner_autoscaling_machine_creation_duration_seconds`  | Histogram of machine creation time, partitioned by `target_zone`, `target_region`, `target_project`, and `target_machine_type`. |
 | `gitlab_runner_autoscaling_machine_failed_creation_duration_seconds` | Histogram of failed machine creation time, with the same labels as `gitlab_runner_autoscaling_machine_creation_duration_seconds`. |
 | `gitlab_runner_autoscaling_machine_creation_phase_duration_seconds` | Histogram of machine creation time for each Docker Machine phase. Requires the `FF_DOCKER_MACHINE_JSON_OUTPUT` feature flag. For more information, see [the `[machine]` section](../configuration/advanced-configuration.md#the-machine-section). |
-| `gitlab_runner_autoscaling_machine_states`                     | The number of machines per state in this provider. |
+| `gitlab_runner_autoscaling_machine_states`                     | The number of machines per state in this provider, partitioned by `state`, `target_zone`, `target_region`, `target_project`, and `target_machine_type`. For the possible `state` values, see [Docker Machine states](#docker-machine-states). |
 | `gitlab_runner_autoscaling_max_growth_rate`                    | The maximum number of machines that can be in the creation state at once (0 = unlimited). During [warm-up](../configuration/advanced-configuration.md#warm-up), it is raised to the warm-up target until the first machine creation failure, so dashboards see a step on every rollout and a drop back if the cloud provider runs short. |
 | `gitlab_runner_autoscaling_warmup`                             | `1` while the runner is in [warm-up](../configuration/advanced-configuration.md#warm-up), `0` otherwise. This metric and the two following gauges are reported only for runners with warm-up enabled. |
 | `gitlab_runner_autoscaling_warmup_ready_seconds`               | Seconds from the start of warm-up until the pool reached the ready threshold. Absent until it does. |
@@ -286,6 +286,20 @@ To view those metrics on a runner, execute the command as noted in [available me
 > series must aggregate first, for example
 > `histogram_quantile(0.95, sum by (le) (rate(gitlab_runner_autoscaling_machine_creation_duration_seconds_bucket[5m])))`.
 > Machines whose Docker Machine state could not be read have empty label values.
+
+### Docker Machine states
+
+The `state` label of the `gitlab_runner_autoscaling_machine_states` metric can have the following values.
+For each combination of target labels, the metric reports every state, including states that have no machines.
+
+| State               | Description |
+|---------------------|-------------|
+| `creating`          | The machine is being created. |
+| `idle`              | The machine is created and is not running a job. It can be acquired for the next job. |
+| `acquired`          | The machine is acquired for a job, but the job has not started on it yet. |
+| `used`              | The machine is running a job. |
+| `removing`          | The machine is being removed. |
+| `stuck-on-removing` | The machine is being removed, and the removal has failed at least three times. The runner keeps retrying until the removal succeeds or the runner reaches the maximum number of removal attempts. |
 
 ### Grafana dashboard configuration tips
 
