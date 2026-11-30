@@ -81,11 +81,44 @@ For a list of available metrics that do not include Go-specific processes, see [
 ## `pprof` HTTP endpoints
 
 The internal state of the GitLab Runner process through metrics is valuable,
-but in some cases you must examine the Running process in real time.
-That's why we've introduced the `pprof` HTTP endpoints.
+but in some cases you must examine the running process in real time.
 
-`pprof` endpoints are available through an embedded HTTP server on `/debug/pprof/`
-path.
+The `pprof` endpoints are available at `/debug/pprof/` on the same HTTP server as the `/metrics`
+endpoint. To turn them on, [configure the metrics HTTP server](#configuration-of-the-metrics-http-server).
+
+> [!warning]
+> The `pprof` endpoints have no authentication. Anyone who can reach the metrics server can read
+> the runner's command line and collect profiles, which use CPU while they run.
+> Do not expose the metrics server outside a trusted network.
+
+The following endpoints are available:
+
+| Endpoint                    | Description |
+|-----------------------------|-------------|
+| `/debug/pprof/`             | Lists the available profiles and the number of entries in each profile. |
+| `/debug/pprof/allocs`       | A sampling of all past memory allocations. |
+| `/debug/pprof/block`        | Stack traces that led to blocking on synchronization primitives. |
+| `/debug/pprof/cmdline`      | The command line of the GitLab Runner process. |
+| `/debug/pprof/goroutine`    | Stack traces of all current goroutines. |
+| `/debug/pprof/heap`         | A sampling of memory allocations of live objects. |
+| `/debug/pprof/mutex`        | Stack traces of goroutines that hold contended locks. |
+| `/debug/pprof/profile`      | CPU profile. Set the duration with the `seconds` query parameter. Default is 30 seconds. |
+| `/debug/pprof/symbol`       | Maps program counters to function names. |
+| `/debug/pprof/threadcreate` | Stack traces that led to the creation of new operating system threads. |
+| `/debug/pprof/trace`        | Execution trace of the GitLab Runner process. Set the duration with the `seconds` query parameter. Default is 1 second. |
+
+GitLab Runner does not turn on block or mutex profiling, so the `block` and `mutex` profiles are empty.
+
+For the `allocs`, `block`, `goroutine`, `heap`, `mutex`, and `threadcreate` profiles,
+add `?debug=1` to the URL to get the profile as text instead of the binary format.
+For `goroutine`, use `?debug=2` to get full stack traces, which helps when the runner stops responding.
+
+For example, if Go is installed, to collect a 30-second CPU profile from a runner that listens on
+`localhost:9252` and open it in the `pprof` tool, run:
+
+```shell
+go tool pprof "http://localhost:9252/debug/pprof/profile?seconds=30"
+```
 
 You can read more about using `pprof` in its [documentation](https://pkg.go.dev/net/http/pprof).
 
