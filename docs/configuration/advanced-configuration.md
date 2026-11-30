@@ -909,7 +909,7 @@ The following settings define the Docker container parameters. These settings ar
 | `gpus`                             |                                                  | GPU devices for Docker container. Uses the same format as the `docker` CLI. View details in the [Docker documentation](https://docs.docker.com/engine/containers/resource_constraints/#gpu). Requires [configuration to enable GPUs](gpus.md#docker-executor). |
 | `group_add`                        | `["docker"]`                                     | Add additional groups for the container process to run. |
 | `helper_image`                     |                                                  | (Advanced) [The default helper image](#helper-image) used to clone repositories and upload artifacts. |
-| `helper_image_flavor`              |                                                  | Sets the helper image flavor (`alpine`, `alpine3.21`, `alpine-latest`, `ubi-fips` or `ubuntu`). Defaults to `alpine`. The `alpine` flavor uses the same version as `alpine-latest`. |
+| `helper_image_flavor`              |                                                  | Sets the helper image flavor (`alpine`, `alpine-latest`, `ubi-fips` or `ubuntu`). Defaults to `alpine`. The `alpine` flavor uses the same version as `alpine-latest`. |
 | `helper_image_autoset_arch_and_os` |                                                  | Uses the underlying OS to set the Helper Image architecture and OS. |
 | `host`                             |                                                  | Custom Docker endpoint. Default is `DOCKER_HOST` environment or `unix:///var/run/docker.sock`. |
 | `hostname`                         |                                                  | Custom hostname for the Docker container. |
@@ -2634,7 +2634,7 @@ The helper image is available for amd64, arm, arm64, s390x, ppc64le, and riscv64
 a `gitlab-runner-helper` binary, which is a special compilation of GitLab Runner binary. It contains only a subset
 of available commands, and Git, Git LFS, and SSL certificates store.
 
-The helper image has a few flavors: `alpine`, `alpine3.21`, `alpine-latest`, `ubi-fips` and `ubuntu`.
+The helper image has these flavors: `alpine`, `alpine-latest`, `ubi-fips` and `ubuntu`.
 The `alpine` image is the default due to its small footprint.
 Using `helper_image_flavor = "ubuntu"` selects the `ubuntu` flavor of the helper image.
 
@@ -2643,6 +2643,9 @@ In GitLab Runner 18.4 and later, it's an alias for `alpine-latest`.
 
 The `alpine-latest` flavor uses `alpine:latest` as its base image, and will naturally increment versions as new upstream
 versions are released.
+
+GitLab Runner 19.7 and later do not publish `alpine3.21` images, because Alpine 3.21 reached end of life on November 1, 2026.
+If you set `helper_image_flavor = "alpine3.21"`, jobs fail because the helper image does not exist, and the job log shows a warning. Set `helper_image_flavor` to `alpine-latest` instead.
 
 When GitLab Runner is installed from the `DEB` or `RPM` packages, images for the supported architectures are installed on the host.
 If Docker Engine can't find the specified image version, the runner automatically downloads it before running the job. Both the
@@ -2687,28 +2690,28 @@ For the list of available images, see [Windows helper images](../executors/docke
 
 {{< /history >}}
 
-Images are built with multiple versions of Alpine Linux. You can use a newer version of Alpine, but at the same time use older versions as well.
+The `alpine` images use the latest Alpine Linux version.
 
 For the helper image, change the `helper_image_flavor` or read the [Helper image](#helper-image) section.
 
-For the GitLab Runner image, follow the same logic, where `alpine`, `alpine3.19`, `alpine3.21`, or `alpine-latest`
-is used as a prefix in the image, before the version:
+For the GitLab Runner image, use `alpine` as a prefix in the image tag, before the version:
 
 ```shell
-docker pull gitlab/gitlab-runner:alpine3.19-v16.1.0
+docker pull gitlab/gitlab-runner:alpine-v19.7.0
 ```
+
+GitLab Runner 19.7 and later do not publish `alpine3.21` runner images, so the `gitlab/gitlab-runner:alpine3.21`
+tag no longer gets updates. If you use that tag, use `gitlab/gitlab-runner:alpine` instead.
 
 ### Alpine `pwsh` images
 
-As of GitLab Runner 16.1 and later, the pinned Alpine flavors (`alpine3.18`, `alpine3.19`, and
-`alpine3.21`) have a `pwsh` variant. In GitLab Runner 17.8 and later, the `alpine-latest` flavor also
-has a `pwsh` variant. These images install the PowerShell `linux-musl` build on top of the Alpine base
-image, so they support any Alpine version.
+In GitLab Runner 17.8 and later, the `alpine-latest` flavor has a `pwsh` variant.
+This image installs the PowerShell `linux-musl` build on top of the Alpine base image.
 
 Example:
 
 ```shell
-docker pull registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:alpine3.21-x86_64-v17.7.0-pwsh
+docker pull registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:alpine-latest-x86_64-v19.7.0-pwsh
 ```
 
 ### Helper image registry
