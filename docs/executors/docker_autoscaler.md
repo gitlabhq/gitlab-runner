@@ -60,6 +60,32 @@ provider's autoscaling resource. When multiple systems attempt to manage the sam
 resource, they might issue conflicting scaling commands, resulting in unpredictable behavior, job
 failures, and potentially higher costs.
 
+### Configure an AWS Auto Scaling group
+
+The Docker Autoscaler manages all scaling for an AWS Auto Scaling group.
+Configure the group with these settings:
+
+| Setting | Value | Reason |
+|---------|-------|-------------|
+| Desired capacity and minimum capacity | `0` | The runner sets the desired capacity. A minimum above `0` keeps instances running that the runner can't remove. |
+| Maximum capacity | `max_instances` in `[runners.autoscaler]`, or higher | The group must allow as many instances as the runner can request. |
+| Scaling policy | None | A scaling policy changes the desired capacity that the runner sets. When this happens, the AWS fleeting plugin logs an `out-of-sync capacity` error. |
+| Instance scale-in protection | Turned on | Without scale-in protection, AWS can terminate any instance when the desired capacity is lowered, including an instance that is running a job. The job then fails with an [`ssh tunnel: EOF` error](#error-error-during-connect-ssh-tunnel-eof-). |
+| `AZRebalance` process | Suspended | AWS can terminate instances to even out the number of instances across Availability Zones. The runner does not request these terminations, and jobs can fail with an [`unable to acquire instance: context deadline exceeded` error](#error-preparation-failed-unable-to-acquire-instance-context-deadline-exceeded). |
+
+If scale-in protection is turned off, the AWS fleeting plugin logs the error
+`new instances are not protected from scale in and should be` when it starts.
+
+The runner manager also needs an IAM policy with the
+[recommended permissions](https://gitlab.com/gitlab-org/fleeting/plugins/aws#recommended-iam-policy).
+When `use_static_credentials` in `[runners.autoscaler.connector_config]` is `false`, which is the default:
+
+- For Linux and macOS instances, the plugin uses `ec2-instance-connect:SendSSHPublicKey`
+  to send an SSH public key to each instance through EC2 Instance Connect.
+- For Windows instances, the plugin uses `ec2:GetPasswordData` to get the password that AWS provisions.
+  You must also set `key_path` in `[runners.autoscaler.connector_config]` to the RSA private key
+  of the EC2 key pair that the instances use. The plugin uses this key to decrypt the password.
+
 ### Example: AWS autoscaling for 1 job per instance
 
 Prerequisites:
@@ -69,7 +95,7 @@ Prerequisites:
   > [!note]
   > The AMI does not require GitLab Runner to be installed. The instances launched using the AMI must not register themselves as runners in GitLab.
 
-- An AWS autoscaling group. The runner directly manages all scaling behavior. For the scaling policy, use `none` and turn on instance scale-in protection. If you have configured multiple availability zones, turn off the `AZRebalance` process.
+- An AWS Auto Scaling group. For the required settings, see [configure an AWS Auto Scaling group](#configure-an-aws-auto-scaling-group).
 - An IAM policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/aws#recommended-iam-policy).
 
 This configuration supports:
@@ -369,7 +395,7 @@ jobs fail with the following error:
 ERROR: Job failed (system failure): error during connect: Post "http://internal.tunnel.invalid/v1.43/containers/xyz/wait?condition=not-running": ssh tunnel: EOF ()
 ```
 
-And the GitLab Runner logs show an `instance unexpectedly removed` error
+The GitLab Runner logs also show an `instance unexpectedly removed` error
 for the instance ID assigned to the job:
 
 ```plaintext
@@ -379,6 +405,9 @@ ERROR: instance unexpectedly removed    instance=<instance_id> max-use-count=999
 To resolve this error, check the events related to the instance
 on your cloud provider platform. For example, on AWS, check the
 CloudTrail event history for the event source `ec2.amazonaws.com`.
+If the instance was terminated by a scale-in event, turn on
+[instance scale-in protection](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-instance-protection.html)
+for the Auto Scaling group.
 
 ### `ERROR: Preparation failed: unable to acquire instance: context deadline exceeded`
 
