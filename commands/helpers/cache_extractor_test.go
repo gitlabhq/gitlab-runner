@@ -1234,7 +1234,13 @@ var goCloudRangeDrivers = map[string]func(t *testing.T, endpoint string) (string
 				}
 				return container.NewClientWithNoCredential(containerURL, nil)
 			},
-			ServiceURLOptions: azureblob.ServiceURLOptions{AccountName: "account", StorageDomain: u.Host, Protocol: "http"},
+			// gocloud.dev allows http only in local emulator mode.
+			ServiceURLOptions: azureblob.ServiceURLOptions{
+				AccountName:     "account",
+				StorageDomain:   u.Host,
+				Protocol:        "http",
+				IsLocalEmulator: true,
+			},
 		})
 		return "azblob://container/" + cacheExtractorArchive, mux
 	},
