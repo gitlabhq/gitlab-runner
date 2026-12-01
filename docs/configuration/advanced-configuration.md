@@ -1353,7 +1353,7 @@ The following parameters define the SSH connection.
 | `port`                             | Port. Default is `22`. |
 | `user`                             | Username.   |
 | `password`                         | Password.   |
-| `identity_file`                    | File path to SSH private key (`id_rsa`, `id_dsa`, or `id_edcsa`). The file must be stored unencrypted. |
+| `identity_file`                    | File path to SSH private key (`id_rsa`, `id_ecdsa`, or `id_ed25519`). DSA keys (`id_dsa`) and SSH servers that offer only an `ssh-dss` host key are no longer supported. The file must be stored unencrypted. |
 | `disable_strict_host_key_checking` | If `true`, the runner does not check the host key of the remote server. Default is `false`. For more information, see [configure strict host key checking](../executors/ssh.md#configure-strict-host-key-checking). |
 | `known_hosts_file`                 | Path to the `known_hosts` file that the runner uses to check the host key of the remote server. Default is `.ssh/known_hosts` in the home directory of the user that runs GitLab Runner. |
 

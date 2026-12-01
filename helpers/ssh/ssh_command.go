@@ -2,6 +2,7 @@ package ssh
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -49,13 +50,41 @@ func (e *ExitError) ExitCode() int {
 	return 0
 }
 
+// isDSAKeyError reports whether buf holds a DSA private key, which x/crypto/ssh cannot parse.
+func isDSAKeyError(buf []byte, err error) bool {
+	if err == nil {
+		return false
+	}
+	block, _ := pem.Decode(buf)
+	if block == nil {
+		return false
+	}
+	switch block.Type {
+	case "DSA PRIVATE KEY":
+		return true
+	case "OPENSSH PRIVATE KEY":
+		// "ssh-dss" is the algorithm name for DSA keys in OpenSSH private key format.
+		return strings.Contains(string(block.Bytes), "ssh-dss")
+	case "PRIVATE KEY":
+		// OID of DSA in the PKCS#8 AlgorithmIdentifier.
+		return strings.Contains(err.Error(), "1.2.840.10040.4.1")
+	}
+	return false
+}
+
 func (s *Client) getSSHKey(identityFile string) (key ssh.Signer, err error) {
 	buf, err := os.ReadFile(identityFile)
 	if err != nil {
 		return nil, err
 	}
 	key, err = ssh.ParsePrivateKey(buf)
-	return key, err
+	if err != nil {
+		if isDSAKeyError(buf, err) {
+			return nil, fmt.Errorf("parsing SSH key: DSA keys are no longer supported; use RSA, ECDSA, or Ed25519: %w", err)
+		}
+		return nil, err
+	}
+	return key, nil
 }
 
 func (s *Client) getSSHAuthMethods() ([]ssh.AuthMethod, error) {
