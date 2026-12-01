@@ -3,12 +3,14 @@
 package kubernetes
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"testing"
 
 	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	api "k8s.io/api/core/v1"
@@ -16,6 +18,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 )
 
@@ -887,6 +890,136 @@ func TestOverwritesAllowedPatternMatching(t *testing.T) {
 			}
 		})
 	}
+}
+
+type bufferTrace struct {
+	bytes.Buffer
+}
+
+func (*bufferTrace) IsStdout() bool {
+	return false
+}
+
+func TestOverwritesLogging(t *testing.T) {
+	tests := []struct {
+		name      string
+		config    common.KubernetesConfig
+		variable  spec.Variable
+		level     logrus.Level
+		jobLog    string
+		msg       string
+		fields    logrus.Fields
+		notLogged string
+	}{
+		{
+			name: "resource",
+			config: common.KubernetesConfig{
+				PodMemoryRequest:                    "8Gi",
+				PodMemoryRequestOverwriteMaxAllowed: "32Gi",
+			},
+			variable: spec.Variable{Key: PodMemoryRequestOverwriteVariableValue, Value: "16Gi"},
+			level:    logrus.InfoLevel,
+			jobLog:   helpers.ANSI_BOLD_GREEN,
+			msg:      `"PodMemoryRequest" overwritten with "16Gi"`,
+			fields: logrus.Fields{
+				"overwrite_field":   "PodMemoryRequest",
+				"overwrite_value":   "16Gi",
+				"overwrite_default": "8Gi",
+				"overwrite_max":     "32Gi",
+			},
+		},
+		{
+			name:     "regex controlled field",
+			config:   common.KubernetesConfig{NamespaceOverwriteAllowed: "^ci-.*$"},
+			variable: spec.Variable{Key: NamespaceOverwriteVariableName, Value: "ci-review"},
+			level:    logrus.InfoLevel,
+			jobLog:   helpers.ANSI_BOLD_GREEN,
+			msg:      `"Namespace" overwritten with "ci-review"`,
+			fields:   logrus.Fields{"overwrite_field": "Namespace", "overwrite_value": "ci-review"},
+		},
+		{
+			name:      "bearer token",
+			config:    common.KubernetesConfig{BearerTokenOverwriteAllowed: true},
+			variable:  spec.Variable{Key: BearerTokenOverwriteVariableValue, Value: "token-value"},
+			level:     logrus.InfoLevel,
+			jobLog:    helpers.ANSI_BOLD_GREEN,
+			msg:       `"BearerToken" overwritten with "XXXXXXXX..."`,
+			fields:    logrus.Fields{"overwrite_field": "BearerToken", "overwrite_value": "XXXXXXXX..."},
+			notLogged: "token-value",
+		},
+		{
+			name:     "resource variable without a maximum",
+			config:   common.KubernetesConfig{PodCPURequest: "1"},
+			variable: spec.Variable{Key: PodCPURequestOverwriteVariableValue, Value: "500m"},
+			level:    logrus.WarnLevel,
+			jobLog:   helpers.ANSI_YELLOW + "WARNING: ",
+			msg:      `"PodCPURequest" overwrite ignored: the runner sets no maximum for it`,
+			fields:   logrus.Fields{"overwrite_field": "PodCPURequest", "overwrite_value": "500m"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			trace := &bufferTrace{}
+			runnerLogger, hook := logrustest.NewNullLogger()
+			logger := buildlogger.New(trace, logrus.NewEntry(runnerLogger), buildlogger.Options{})
+
+			_, err := createOverwrites(&tc.config, spec.Variables{tc.variable}, false, logger)
+			require.NoError(t, err)
+			require.NoError(t, logger.Close())
+
+			assert.Equal(t, tc.jobLog+tc.msg+helpers.ANSI_RESET+"\n", trace.String())
+
+			require.Len(t, hook.AllEntries(), 1)
+			entry := hook.LastEntry()
+			assert.Equal(t, tc.level, entry.Level)
+			assert.Equal(t, tc.msg, entry.Message)
+			assert.Equal(t, tc.fields, entry.Data)
+
+			if tc.notLogged != "" {
+				assert.NotContains(t, trace.String(), tc.notLogged)
+			}
+		})
+	}
+}
+
+func TestOverwritesLogging_mapOverwrite(t *testing.T) {
+	trace := &bufferTrace{}
+	runnerLogger, hook := logrustest.NewNullLogger()
+	logger := buildlogger.New(trace, logrus.NewEntry(runnerLogger), buildlogger.Options{})
+
+	_, err := createOverwrites(
+		&common.KubernetesConfig{PodAnnotationsOverwriteAllowed: ".*"},
+		spec.Variables{{Key: PodAnnotationsOverwriteVariablePrefix + "1", Value: "team=runner"}},
+		false,
+		logger,
+	)
+	require.NoError(t, err)
+	require.NoError(t, logger.Close())
+
+	assert.Equal(
+		t,
+		helpers.ANSI_CLEAR+`"PodAnnotations" "team" overwritten with "runner"`+helpers.ANSI_RESET+"\n",
+		trace.String(),
+	)
+	assert.Empty(t, hook.AllEntries())
+}
+
+func TestOverwritesLogging_serviceName(t *testing.T) {
+	runnerLogger, hook := logrustest.NewNullLogger()
+	logger := buildlogger.New(&bufferTrace{}, logrus.NewEntry(runnerLogger), buildlogger.Options{})
+
+	err := new(overwrites).evaluateExplicitServiceResourceOverwrite(
+		&common.KubernetesConfig{ServiceMemoryLimitOverwriteMaxAllowed: "1Gi"},
+		"db",
+		spec.Variables{{Key: ServiceMemoryLimitOverwriteVariableValue, Value: "512Mi"}},
+		logger,
+	)
+	require.NoError(t, err)
+
+	require.Len(t, hook.AllEntries(), 1)
+	assert.Equal(t, "db", hook.LastEntry().Data["overwrite_service"])
+	assert.Equal(t, "ServiceMemoryLimit", hook.LastEntry().Data["overwrite_field"])
 }
 
 func Test_overwriteRegexCheck_anchorMatchesWrappedExpression(t *testing.T) {

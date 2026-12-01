@@ -27,6 +27,10 @@ func NewTee(logFn func(args ...any), entry *logrus.Entry, disable bool) Tee {
 }
 
 func (t *Tee) WithFields(fields logrus.Fields) Tee {
+	if t.entry == nil {
+		return *t
+	}
+
 	return Tee{
 		logFn: t.logFn,
 		entry: t.entry.WithFields(fields),
