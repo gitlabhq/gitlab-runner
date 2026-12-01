@@ -6,6 +6,11 @@ variable "RUNNER_IMAGES_VERSION" {
   default = "0.0.0"
 }
 
+# Alpine 3.21 is end of life: base images 0.0.66 and later do not build it.
+variable "ALPINE_3_21_IMAGES_VERSION" {
+  default = "0.0.65"
+}
+
 variable "LOCAL_ARCH" {
   default = "amd64"
 }
@@ -50,7 +55,7 @@ target "alpine" {
   }
 
   args = {
-    BASE_IMAGE = "${RUNNER_IMAGES_REGISTRY}/runner-helper:${RUNNER_IMAGES_VERSION}-alpine-${v.version}"
+    BASE_IMAGE = "${RUNNER_IMAGES_REGISTRY}/runner-helper:${v.version == "3.21" ? ALPINE_3_21_IMAGES_VERSION : RUNNER_IMAGES_VERSION}-alpine-${v.version}"
   }
 
   platforms = ["linux/${v.arch}"]
@@ -68,7 +73,7 @@ target "alpine-pwsh" {
 
   platforms = ["linux/amd64"]
   args = {
-    BASE_IMAGE = "${RUNNER_IMAGES_REGISTRY}/runner-helper:${RUNNER_IMAGES_VERSION}-alpine-${version}-pwsh"
+    BASE_IMAGE = "${RUNNER_IMAGES_REGISTRY}/runner-helper:${version == "3.21" ? ALPINE_3_21_IMAGES_VERSION : RUNNER_IMAGES_VERSION}-alpine-${version}-pwsh"
   }
   output = ["type=oci,dest=./../../out/helper-images/alpine${version == "latest" || version == "edge" ? "-${version}" : version}-x86_64-pwsh.tar,tar=true"]
 }
