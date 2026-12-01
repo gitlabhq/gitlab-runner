@@ -173,6 +173,12 @@ type Build struct {
 	// Unique ID for all running builds on this runner and this project
 	ProjectRunnerID int `json:"project_runner_id"`
 
+	// storageSlot replaces ProjectRunnerID in the names of volumes and shared
+	// directories. The goroutine that prepares the executor sets it at the start of
+	// each Prepare attempt, before StartBuild.
+	storageSlot    int
+	hasStorageSlot bool
+
 	// CurrentStage(), CurrentState() and CurrentExecutorStage() are called
 	// from the metrics go routine whilst a build is in-flight, so access
 	// to these variables requires a lock.
@@ -422,11 +428,28 @@ func (b *Build) ProjectRealUniqueName() string {
 		b.Runner.GetToken(),
 		b.Runner.GetSystemID(),
 		b.JobInfo.ProjectID,
-		b.ProjectRunnerID,
+		b.storageID(),
 	)
 
 	sum := sha256.Sum256([]byte(data))
 	return "runner-" + hex.EncodeToString(sum[:byteLen])
+}
+
+// UseSlotForStorage makes the names of volumes and shared directories depend on
+// the instance slot of the build, not on ProjectRunnerID. A slot is unique on
+// its instance and the same for every job that runs in it, so those jobs share
+// the same volumes and directories. ProjectRunnerID and CI_CONCURRENT_PROJECT_ID
+// do not change.
+func (b *Build) UseSlotForStorage(slot int) {
+	b.storageSlot = slot
+	b.hasStorageSlot = true
+}
+
+func (b *Build) storageID() int {
+	if b.hasStorageSlot {
+		return b.storageSlot
+	}
+	return b.ProjectRunnerID
 }
 
 func (b *Build) GetNetworkName() string {
@@ -466,7 +489,7 @@ func (b *Build) ProjectUniqueDir(sharedDir bool) string {
 	if sharedDir {
 		dir = path.Join(
 			b.Runner.ShortDescription(),
-			fmt.Sprintf("%d", b.ProjectRunnerID),
+			fmt.Sprintf("%d", b.storageID()),
 			dir,
 		)
 	}

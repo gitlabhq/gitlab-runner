@@ -278,6 +278,26 @@ func acquisitionKey(b *common.Build) string {
 	return ""
 }
 
+// acquisitionSlotter is implemented by the autoscaler's acquisitionRef. The
+// slot is unique per instance and stable across jobs, unlike the build's
+// fleet-wide project runner ID.
+type acquisitionSlotter interface {
+	AcquisitionSlot() int
+}
+
+// useAcquisitionSlot names volumes and the shared builds directory after the
+// instance slot, so every job that runs in that slot uses the same ones.
+func useAcquisitionSlot(b *common.Build) {
+	slotter, ok := b.ExecutorData.(acquisitionSlotter)
+	if !ok {
+		return
+	}
+
+	if slot := slotter.AcquisitionSlot(); slot >= 0 {
+		b.UseSlotForStorage(slot)
+	}
+}
+
 func (e *executor) expandAndGetDockerImage(
 	imageName string,
 	allowedImages []string,
@@ -1909,6 +1929,8 @@ func (e *executor) Prepare(options common.ExecutorPrepareOptions) error {
 	e.expiresAt = options.Config.RuntimeEnvironmentExpiresAt(time.Now())
 
 	e.AbstractExecutor.PrepareConfiguration(options)
+
+	useAcquisitionSlot(e.Build)
 
 	var err error
 	e.logConfig, err = options.Config.Docker.GetLogConfig()
