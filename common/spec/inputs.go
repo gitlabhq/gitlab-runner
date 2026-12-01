@@ -21,6 +21,8 @@ type Inputs struct {
 	metricsCollector *JobInputsMetricsCollector
 	// budget bounds the total output of expressions across every field of a
 	// job, so that many expressions cannot add up to an out-of-memory crash.
+	// A copy of Inputs gets its own budget, so do not copy it once expansion
+	// starts.
 	budget limits.Budget
 }
 

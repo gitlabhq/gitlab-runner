@@ -4381,6 +4381,51 @@ func TestNetworkConfigLegacyMacAddressWarning(t *testing.T) {
 	})
 }
 
+func TestPrepareHelperImage_FlavorWarning(t *testing.T) {
+	const flavorWarning = "The alpine3.21 helper image flavor is no longer published"
+
+	tests := map[string]struct {
+		info        system.Info
+		helperImage string
+		wantWarning bool
+	}{
+		"linux warns": {
+			info:        system.Info{OSType: helperimage.OSTypeLinux, Architecture: "amd64"},
+			wantWarning: true,
+		},
+		"windows does not warn": {
+			info: system.Info{
+				OSType:        helperimage.OSTypeWindows,
+				KernelVersion: "10.0 26100 (26100.1.amd64fre.ge_release.240331-1435)",
+			},
+		},
+		"helper_image does not warn": {
+			info:        system.Info{OSType: helperimage.OSTypeLinux, Architecture: "amd64"},
+			helperImage: "registry.example.com/helper:custom",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			e := &executor{}
+			e.Build = &common.Build{}
+			e.info = tc.info
+			e.Config.Docker = &common.DockerConfig{HelperImageFlavor: "alpine3.21", HelperImage: tc.helperImage}
+			e.BuildLogger = buildlogger.New(&common.Trace{Writer: &buf}, logrus.NewEntry(logrus.New()), buildlogger.Options{})
+
+			_, err := e.prepareHelperImage()
+			require.NoError(t, err)
+
+			if tc.wantWarning {
+				assert.Contains(t, buf.String(), flavorWarning)
+			} else {
+				assert.NotContains(t, buf.String(), flavorWarning)
+			}
+		})
+	}
+}
+
 // TestPlatformForImage guards against https://gitlab.com/gitlab-org/gitlab-runner/-/issues/38514:
 // a requested platform being silently dropped when the image tag resolves to
 // a different one.
