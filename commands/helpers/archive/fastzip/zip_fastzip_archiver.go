@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strconv"
 
 	"github.com/klauspost/compress/zstd"
@@ -76,7 +77,7 @@ func (a *archiver) Archive(ctx context.Context, files map[string]os.FileInfo) er
 	}
 	defer os.RemoveAll(tmpDir)
 
-	opts, err := getArchiverOptionsFromEnvironment()
+	opts, err := getArchiverOptionsFromEnvironment(a.w)
 	if err != nil {
 		return err
 	}
@@ -112,17 +113,13 @@ func (a *archiver) Archive(ctx context.Context, files map[string]os.FileInfo) er
 	return err
 }
 
-func getArchiverOptionsFromEnvironment() ([]fastzip.ArchiverOption, error) {
-	var opts []fastzip.ArchiverOption
-
-	if val := os.Getenv(archiverConcurrency); val != "" {
-		concurrency, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("fastzip archiver concurrency: %w", err)
-		}
-
-		opts = append(opts, fastzip.WithArchiverConcurrency(int(concurrency)))
+func getArchiverOptionsFromEnvironment(w io.Writer) ([]fastzip.ArchiverOption, error) {
+	concurrency, err := getArchiverConcurrencyFromEnvironment(w)
+	if err != nil {
+		return nil, err
 	}
+
+	opts := []fastzip.ArchiverOption{fastzip.WithArchiverConcurrency(concurrency)}
 
 	if val := os.Getenv(archiverBufferSize); val != "" {
 		bufferSize, err := strconv.ParseInt(val, 10, 64)
@@ -134,4 +131,31 @@ func getArchiverOptionsFromEnvironment() ([]fastzip.ArchiverOption, error) {
 	}
 
 	return opts, nil
+}
+
+func getArchiverConcurrencyFromEnvironment(w io.Writer) (int, error) {
+	val := os.Getenv(archiverConcurrency)
+	if val == "" {
+		return defaultArchiverConcurrency(w), nil
+	}
+
+	concurrency, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("fastzip archiver concurrency: %w", err)
+	}
+
+	return int(concurrency), nil
+}
+
+// defaultArchiverConcurrency keeps fastzip's per-CPU default only for regular
+// files. Above 1, fastzip stages each file before writing it, so a streamed
+// output, such as the artifact upload, stalls while a large file compresses.
+func defaultArchiverConcurrency(w io.Writer) int {
+	if f, ok := w.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {
+			return runtime.GOMAXPROCS(0)
+		}
+	}
+
+	return 1
 }
