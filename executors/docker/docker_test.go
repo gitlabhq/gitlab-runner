@@ -1133,6 +1133,117 @@ func TestDockerCreateHostConfigForServiceWithInvalidDNS(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid DNS server address")
 }
 
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40193
+func TestDockerCreateHostConfigWithInvalidSettings(t *testing.T) {
+	tests := map[string]struct {
+		config        common.DockerConfig
+		service       bool
+		expectedError string
+	}{
+		"memory": {
+			config:        common.DockerConfig{Memory: "1x"},
+			expectedError: "parsing docker memory",
+		},
+		"memory_swap": {
+			config:        common.DockerConfig{MemorySwap: "one-gig"},
+			expectedError: "parsing docker memory_swap",
+		},
+		"memory_reservation": {
+			config:        common.DockerConfig{MemoryReservation: "1x"},
+			expectedError: "parsing docker memory_reservation",
+		},
+		"cpus": {
+			config:        common.DockerConfig{CPUS: "abc"},
+			expectedError: "failed to parse abc",
+		},
+		"isolation": {
+			config:        common.DockerConfig{Isolation: "foo"},
+			expectedError: `the isolation value "foo" is not valid`,
+		},
+		"ulimit": {
+			config:        common.DockerConfig{Ulimit: map[string]string{"nofile": "abc"}},
+			expectedError: "invalid soft limit value",
+		},
+		"security_opt": {
+			config:        common.DockerConfig{SecurityOpt: []string{"seccomp=/nonexistent.json"}},
+			expectedError: "processing security options",
+		},
+		"service_memory": {
+			config:        common.DockerConfig{ServiceMemory: "1x"},
+			service:       true,
+			expectedError: "parsing docker service_memory",
+		},
+		"service_memory_swap": {
+			config:        common.DockerConfig{ServiceMemorySwap: "one-gig"},
+			service:       true,
+			expectedError: "parsing docker service_memory_swap",
+		},
+		"service_memory_reservation": {
+			config:        common.DockerConfig{ServiceMemoryReservation: "1x"},
+			service:       true,
+			expectedError: "parsing docker service_memory_reservation",
+		},
+		"service_cpus": {
+			config:        common.DockerConfig{ServiceCPUS: "abc"},
+			service:       true,
+			expectedError: "service nano cpus",
+		},
+		"service isolation": {
+			config:        common.DockerConfig{Isolation: "foo"},
+			service:       true,
+			expectedError: `the isolation value "foo" is not valid`,
+		},
+		"services_security_opt": {
+			config:        common.DockerConfig{ServicesSecurityOpt: []string{"seccomp=/nonexistent.json"}},
+			service:       true,
+			expectedError: "processing services security options",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+			}
+			_, executor := createExecutorForTestDockerConfiguration(t, &tt.config, cce)
+
+			var err error
+			if tt.service {
+				_, err = executor.createHostConfigForService(false, nil, nil)
+			} else {
+				_, err = executor.createHostConfig(false, false)
+			}
+
+			var buildErr *common.BuildError
+			require.ErrorAs(t, err, &buildErr, "expected error to be a *common.BuildError")
+			assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+			assert.ErrorContains(t, buildErr.Inner, tt.expectedError)
+		})
+	}
+}
+
+func TestDockerPrepareWithInvalidMemory(t *testing.T) {
+	e := &executor{}
+	build := &common.Build{
+		Runner: &common.RunnerConfig{
+			RunnerSettings: common.RunnerSettings{
+				Docker: &common.DockerConfig{ServiceMemory: "1x"},
+			},
+		},
+	}
+
+	err := e.Prepare(common.ExecutorPrepareOptions{
+		Context:     t.Context(),
+		Build:       build,
+		BuildLogger: buildlogger.New(&common.Trace{Writer: io.Discard}, logrus.WithField("test", t.Name()), buildlogger.Options{}),
+		Config:      build.Runner,
+	})
+
+	var buildErr *common.BuildError
+	require.ErrorAs(t, err, &buildErr)
+	assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+	assert.ErrorContains(t, err, "parsing docker service_memory")
+}
+
 func TestDockerNetworkConfigWithInvalidMAC(t *testing.T) {
 	dockerConfig := &common.DockerConfig{
 		MacAddress: "not-a-mac",

@@ -696,7 +696,7 @@ func (e *executor) processSecurityOpt(securityOpts []string) ([]string, error) {
 func (e *executor) createHostConfigForService(imageIsPrivileged bool, devices []container.DeviceMapping, deviceRequests []container.DeviceRequest) (*container.HostConfig, error) {
 	nanoCPUs, err := e.Config.Docker.GetServiceNanoCPUs()
 	if err != nil {
-		return nil, fmt.Errorf("service nano cpus: %w", err)
+		return nil, &common.BuildError{Inner: fmt.Errorf("service nano cpus: %w", err), FailureReason: common.ConfigurationError}
 	}
 
 	privileged := e.Config.Docker.Privileged
@@ -707,8 +707,11 @@ func (e *executor) createHostConfigForService(imageIsPrivileged bool, devices []
 
 	isolation := container.Isolation(e.Config.Docker.Isolation)
 	if !isolation.IsValid() {
-		return nil, fmt.Errorf("the isolation value %q is not valid. "+
-			"the valid values are: 'process', 'hyperv', 'default' and an empty string", isolation)
+		return nil, &common.BuildError{
+			Inner: fmt.Errorf("the isolation value %q is not valid. "+
+				"the valid values are: 'process', 'hyperv', 'default' and an empty string", isolation),
+			FailureReason: common.ConfigurationError,
+		}
 	}
 
 	var useInit *bool
@@ -720,7 +723,7 @@ func (e *executor) createHostConfigForService(imageIsPrivileged bool, devices []
 	// Process security options to handle seccomp profile paths
 	servicesSecurityOpt, err := e.processSecurityOpt(e.Config.Docker.ServicesSecurityOpt)
 	if err != nil {
-		return nil, fmt.Errorf("processing services security options: %w", err)
+		return nil, &common.BuildError{Inner: fmt.Errorf("processing services security options: %w", err), FailureReason: common.ConfigurationError}
 	}
 
 	dns, err := dnsServerAddrs(e.Config.Docker.DNS)
@@ -728,11 +731,20 @@ func (e *executor) createHostConfigForService(imageIsPrivileged bool, devices []
 		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
+	memory, err := memoryResources(
+		e.Config.Docker.GetServiceMemory,
+		e.Config.Docker.GetServiceMemorySwap,
+		e.Config.Docker.GetServiceMemoryReservation,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	return &container.HostConfig{
 		Resources: container.Resources{
-			Memory:            e.Config.Docker.GetServiceMemory(),
-			MemorySwap:        e.Config.Docker.GetServiceMemorySwap(),
-			MemoryReservation: e.Config.Docker.GetServiceMemoryReservation(),
+			Memory:            memory.Memory,
+			MemorySwap:        memory.MemorySwap,
+			MemoryReservation: memory.MemoryReservation,
 			CgroupParent:      e.getServiceCgroupParent(),
 			CpusetCpus:        e.Config.Docker.ServiceCPUSetCPUs,
 			CPUShares:         e.Config.Docker.ServiceCPUShares,
@@ -1276,21 +1288,48 @@ func (e *executor) getServiceCgroupParent() string {
 	return e.Config.Docker.ServiceCgroupParent
 }
 
+// memoryResources parses a container's memory, memory_swap and memory_reservation
+// settings. An invalid value is a configuration error that fails only the job.
+func memoryResources(memory, swap, reservation func() (int64, error)) (container.Resources, error) {
+	var (
+		r   container.Resources
+		err error
+	)
+
+	for _, f := range []struct {
+		dst *int64
+		get func() (int64, error)
+	}{
+		{&r.Memory, memory},
+		{&r.MemorySwap, swap},
+		{&r.MemoryReservation, reservation},
+	} {
+		if *f.dst, err = f.get(); err != nil {
+			return container.Resources{}, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
+		}
+	}
+
+	return r, nil
+}
+
 func (e *executor) createHostConfig(isBuildContainer, imageIsPrivileged bool) (*container.HostConfig, error) {
 	nanoCPUs, err := e.Config.Docker.GetNanoCPUs()
 	if err != nil {
-		return nil, err
+		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
 	isolation := container.Isolation(e.Config.Docker.Isolation)
 	if !isolation.IsValid() {
-		return nil, fmt.Errorf("the isolation value %q is not valid. "+
-			"the valid values are: 'process', 'hyperv', 'default' and an empty string", isolation)
+		return nil, &common.BuildError{
+			Inner: fmt.Errorf("the isolation value %q is not valid. "+
+				"the valid values are: 'process', 'hyperv', 'default' and an empty string", isolation),
+			FailureReason: common.ConfigurationError,
+		}
 	}
 
 	ulimits, err := e.Config.Docker.GetUlimits()
 	if err != nil {
-		return nil, err
+		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
 	var (
@@ -1308,7 +1347,7 @@ func (e *executor) createHostConfig(isBuildContainer, imageIsPrivileged bool) (*
 	// Process security options to handle seccomp profile paths
 	securityOpt, err := e.processSecurityOpt(e.Config.Docker.SecurityOpt)
 	if err != nil {
-		return nil, fmt.Errorf("processing security options: %w", err)
+		return nil, &common.BuildError{Inner: fmt.Errorf("processing security options: %w", err), FailureReason: common.ConfigurationError}
 	}
 
 	dns, err := dnsServerAddrs(e.Config.Docker.DNS)
@@ -1316,11 +1355,20 @@ func (e *executor) createHostConfig(isBuildContainer, imageIsPrivileged bool) (*
 		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
+	memory, err := memoryResources(
+		e.Config.Docker.GetMemory,
+		e.Config.Docker.GetMemorySwap,
+		e.Config.Docker.GetMemoryReservation,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	return &container.HostConfig{
 		Resources: container.Resources{
-			Memory:            e.Config.Docker.GetMemory(),
-			MemorySwap:        e.Config.Docker.GetMemorySwap(),
-			MemoryReservation: e.Config.Docker.GetMemoryReservation(),
+			Memory:            memory.Memory,
+			MemorySwap:        memory.MemorySwap,
+			MemoryReservation: memory.MemoryReservation,
 			CgroupParent:      e.getCgroupParent(),
 			CpusetCpus:        e.Config.Docker.CPUSetCPUs,
 			CpusetMems:        e.Config.Docker.CPUSetMems,
@@ -1939,6 +1987,10 @@ func (e *executor) Prepare(options common.ExecutorPrepareOptions) error {
 			Inner:         fmt.Errorf("creating docker log configuration: %w", err),
 			FailureReason: common.ConfigurationError,
 		}
+	}
+
+	if err := options.Config.Docker.ValidateMemory(); err != nil {
+		return &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
 	// The guards read only the build and config, so they run before Connect:
