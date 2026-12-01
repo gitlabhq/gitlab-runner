@@ -182,7 +182,8 @@ stable gitlab release:
 
 # One Slack message per pipeline when any pulp job fails. Covers main, vX.Y.Z-rcN tags and
 # N-N-stable on the canonical project, and vX.Y.Z tags on both projects. Excludes feature/* and
-# security fork N-N-stable. Needs PULP_ALERT_SLACK_WEBHOOK_URL.
+# security fork N-N-stable. Needs PULP_ALERT_SLACK_WEBHOOK_URL. PULP_ALERT_GITLAB_TOKEN, a project
+# access token with the read_api scope, adds the finished task counts to the message.
 notify pulp failure:
   stage: postrelease
   extends:
