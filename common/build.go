@@ -206,6 +206,10 @@ type Build struct {
 	Referees         []referees.Referee
 	ArtifactUploader func(config JobCredentials, bodyProvider ContentProvider, options ArtifactsOptions) (UploadState, string, error)
 
+	// ReleaseExecutorCapacity, when set, is called once the executor is no
+	// longer needed, before the final job update is sent.
+	ReleaseExecutorCapacity func()
+
 	urlHelper *url_helpers.GitAuthHelper
 
 	OnBuildStageStartFn            OnBuildStageFn
@@ -1630,6 +1634,13 @@ func (b *Build) Run(ctx context.Context, globalConfig *Config, trace JobTrace) (
 			err = &BuildError{FailureReason: RunnerSystemFailure, Inner: fmt.Errorf("panic: %s", r)}
 
 			b.Log().WithError(err).Error(string(debug.Stack()))
+		}
+	}()
+
+	// Deferred here so it runs after the executor cleanup on every path.
+	defer func() {
+		if b.ReleaseExecutorCapacity != nil {
+			b.ReleaseExecutorCapacity()
 		}
 	}()
 
