@@ -6,6 +6,11 @@ variable "RUNNER_IMAGES_VERSION" {
   default = "0.0.0"
 }
 
+# Alpine 3.21 is end of life: base images 0.0.66 and later do not build it.
+variable "ALPINE_3_21_IMAGES_VERSION" {
+  default = "0.0.65"
+}
+
 variable "LOCAL_ARCH" {
   default = "amd64"
 }
@@ -67,7 +72,7 @@ target "alpine" {
   }
 
   args = {
-    BASE_IMAGE = "${RUNNER_IMAGES_REGISTRY}/runner:${RUNNER_IMAGES_VERSION}-alpine-${version}"
+    BASE_IMAGE = "${RUNNER_IMAGES_REGISTRY}/runner:${version == "3.21" ? ALPINE_3_21_IMAGES_VERSION : RUNNER_IMAGES_VERSION}-alpine-${version}"
   }
 
   platforms = alpine-platforms[version]
