@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sirupsen/logrus"
 	api "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -360,6 +361,8 @@ func (o *overwrites) evaluateExplicitServiceResourceOverwrite(
 	serviceVariables spec.Variables,
 	logger buildlogger.Logger,
 ) (err error) {
+	logger = *logger.WithFields(logrus.Fields{"overwrite_service": serviceName})
+
 	cpuRequest := serviceVariables.Value(ServiceCPURequestOverwriteVariableValue)
 	memoryRequest := serviceVariables.Value(ServiceMemoryRequestOverwriteVariableValue)
 	ephemeralStorageRequest := serviceVariables.Value(ServiceEphemeralStorageRequestOverwriteVariableValue)
@@ -685,7 +688,9 @@ func (o *overwrites) evaluateOverwrite(
 		logValue = "XXXXXXXX..."
 	}
 
-	logger.Println(fmt.Sprintf("%q overwritten with %q", fieldName, logValue))
+	logger.
+		WithFields(logrus.Fields{"overwrite_field": fieldName, "overwrite_value": logValue}).
+		Infoln(fmt.Sprintf("%q overwritten with %q", fieldName, logValue))
 
 	return overwriteValue, nil
 }
@@ -839,6 +844,11 @@ func (o *overwrites) evaluateMaxResourceOverwrite(
 ) (string, error) {
 	if maxResource == "" {
 		logger.Debugln("setting allowing overrides for", fieldName, "is empty, disabling override.")
+		if overwriteValue != "" {
+			logger.
+				WithFields(logrus.Fields{"overwrite_field": fieldName, "overwrite_value": overwriteValue}).
+				Warningln(fmt.Sprintf("%q overwrite ignored: the runner sets no maximum for it", fieldName))
+		}
 		return value, nil
 	}
 
@@ -866,7 +876,14 @@ func (o *overwrites) evaluateMaxResourceOverwrite(
 		}
 	}
 
-	logger.Println(fmt.Sprintf("%q overwritten with %q", fieldName, overwriteValue))
+	logger.
+		WithFields(logrus.Fields{
+			"overwrite_field":   fieldName,
+			"overwrite_value":   overwriteValue,
+			"overwrite_default": value,
+			"overwrite_max":     maxResource,
+		}).
+		Infoln(fmt.Sprintf("%q overwritten with %q", fieldName, overwriteValue))
 
 	return overwriteValue, nil
 }
