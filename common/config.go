@@ -1960,41 +1960,74 @@ func (c *DockerConfig) GetServiceNanoCPUs() (int64, error) {
 	return c.computeNanoCPUs(c.ServiceCPUS)
 }
 
-func (c *DockerConfig) getMemoryBytes(size string, fieldName string) int64 {
+func (c *DockerConfig) getMemoryBytes(size string, fieldName string) (int64, error) {
 	if size == "" {
-		return 0
+		return 0, nil
 	}
 
 	bytes, err := units.RAMInBytes(size)
 	if err != nil {
-		logrus.Fatalf("Error parsing docker %s: %s", fieldName, err)
+		return 0, fmt.Errorf("parsing docker %s: %w", fieldName, err)
 	}
 
-	return bytes
+	// RAMInBytes doesn't detect overflow: it wraps negative on amd64 and saturates on arm64.
+	if bytes < 0 || bytes == math.MaxInt64 {
+		return 0, fmt.Errorf("parsing docker %s: size %q is too large", fieldName, size)
+	}
+
+	return bytes, nil
 }
 
-func (c *DockerConfig) GetMemory() int64 {
+func (c *DockerConfig) getMemorySwapBytes(size string, fieldName string) (int64, error) {
+	// Docker treats -1 as unlimited swap.
+	if size == "-1" {
+		return -1, nil
+	}
+
+	return c.getMemoryBytes(size, fieldName)
+}
+
+func (c *DockerConfig) GetMemory() (int64, error) {
 	return c.getMemoryBytes(c.Memory, "memory")
 }
 
-func (c *DockerConfig) GetMemorySwap() int64 {
-	return c.getMemoryBytes(c.MemorySwap, "memory_swap")
+func (c *DockerConfig) GetMemorySwap() (int64, error) {
+	return c.getMemorySwapBytes(c.MemorySwap, "memory_swap")
 }
 
-func (c *DockerConfig) GetMemoryReservation() int64 {
+func (c *DockerConfig) GetMemoryReservation() (int64, error) {
 	return c.getMemoryBytes(c.MemoryReservation, "memory_reservation")
 }
 
-func (c *DockerConfig) GetServiceMemory() int64 {
+func (c *DockerConfig) GetServiceMemory() (int64, error) {
 	return c.getMemoryBytes(c.ServiceMemory, "service_memory")
 }
 
-func (c *DockerConfig) GetServiceMemorySwap() int64 {
-	return c.getMemoryBytes(c.ServiceMemorySwap, "service_memory_swap")
+func (c *DockerConfig) GetServiceMemorySwap() (int64, error) {
+	return c.getMemorySwapBytes(c.ServiceMemorySwap, "service_memory_swap")
 }
 
-func (c *DockerConfig) GetServiceMemoryReservation() int64 {
+func (c *DockerConfig) GetServiceMemoryReservation() (int64, error) {
 	return c.getMemoryBytes(c.ServiceMemoryReservation, "service_memory_reservation")
+}
+
+// ValidateMemory parses all memory settings so an invalid value is reported
+// before any container is created.
+func (c *DockerConfig) ValidateMemory() error {
+	for _, get := range []func() (int64, error){
+		c.GetMemory,
+		c.GetMemorySwap,
+		c.GetMemoryReservation,
+		c.GetServiceMemory,
+		c.GetServiceMemorySwap,
+		c.GetServiceMemoryReservation,
+	} {
+		if _, err := get(); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (c *DockerConfig) GetOomKillDisable() *bool {
@@ -3203,6 +3236,7 @@ func (c *RunnerConfig) Validate() error {
 		"machine creation breaker":          c.validateMachineCreationBreaker,
 		"allowed_docker_credential_helpers": c.validateAllowedDockerCredentialHelpers,
 		"runtime_environment_ttl":           c.validateRuntimeEnvironmentTTL,
+		"docker memory":                     c.validateDockerMemory,
 	} {
 		err := v()
 		if err != nil {
@@ -3215,6 +3249,14 @@ func (c *RunnerConfig) Validate() error {
 
 func (c *RunnerConfig) validateLabels() error {
 	return c.Labels.validatePatterns()
+}
+
+func (c *RunnerConfig) validateDockerMemory() error {
+	if c.Docker == nil {
+		return nil
+	}
+
+	return c.Docker.ValidateMemory()
 }
 
 func (c *RunnerConfig) validateAllowedDockerCredentialHelpers() error {

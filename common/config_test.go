@@ -4666,6 +4666,48 @@ func TestRunnerConfig_ValidateAllowedDockerCredentialHelpers(t *testing.T) {
 	}
 }
 
+func TestRunnerConfig_ValidateDockerMemory(t *testing.T) {
+	tests := map[string]struct {
+		docker       *DockerConfig
+		errorMessage string
+	}{
+		"no docker config": {},
+		"valid":            {docker: &DockerConfig{Memory: "1g", MemorySwap: "2g", MemoryReservation: "512m"}},
+		"unlimited swap":   {docker: &DockerConfig{MemorySwap: "-1", ServiceMemorySwap: "-1"}},
+		"negative memory":  {docker: &DockerConfig{Memory: "-1"}, errorMessage: "parsing docker memory"},
+		"invalid service":  {docker: &DockerConfig{ServiceMemoryReservation: "1x"}, errorMessage: "parsing docker service_memory_reservation"},
+		"overflow":         {docker: &DockerConfig{Memory: "99999999999g"}, errorMessage: `parsing docker memory: size "99999999999g" is too large`},
+		"overflow at 2^63": {docker: &DockerConfig{ServiceMemorySwap: "8192p"}, errorMessage: "is too large"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			config := &RunnerConfig{RunnerSettings: RunnerSettings{Docker: tc.docker}}
+
+			err := config.Validate()
+
+			if tc.errorMessage != "" {
+				assert.ErrorContains(t, err, "validating docker memory: ")
+				assert.ErrorContains(t, err, tc.errorMessage)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestDockerConfig_GetMemorySwapUnlimited(t *testing.T) {
+	c := &DockerConfig{MemorySwap: "-1", ServiceMemorySwap: "-1"}
+
+	swap, err := c.GetMemorySwap()
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), swap)
+
+	swap, err = c.GetServiceMemorySwap()
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), swap)
+}
+
 func TestParseVariable(t *testing.T) {
 	v, err := parseVariable("key=value=value2")
 	assert.NoError(t, err)
