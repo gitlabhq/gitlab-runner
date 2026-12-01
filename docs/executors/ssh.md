@@ -49,8 +49,9 @@ To use the SSH executor, specify `executor = "ssh"` in the
 
 You can use `password` or `identity_file` or both to authenticate against the
 server. GitLab Runner doesn't implicitly read `identity_file` from
-`/home/user/.ssh/id_(rsa|dsa|ecdsa)`. The `identity_file` needs to be
-explicitly specified.
+`/home/user/.ssh/id_(rsa|ecdsa|ed25519)`. The `identity_file` needs to be
+explicitly specified. DSA keys (`id_dsa`) and SSH servers that offer only an
+`ssh-dss` host key are no longer supported.
 
 The project's source is checked out to:
 `~/builds/<short-token>/<concurrent-id>/<namespace>/<project-name>`.
