@@ -849,3 +849,6 @@ func TestBuildErrorFromContextCause(t *testing.T) {
 		})
 	}
 }
+
+// The docker executor finds the slot of a build through this method name.
+var _ interface{ AcquisitionSlot() int } = (*acquisitionRef)(nil)

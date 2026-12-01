@@ -700,6 +700,8 @@ The `volumes` directive supports the following types of storage:
   - `<project-id>`: The ID of the GitLab project
   - `<concurrency-id>`: The index of the runner from the list of all runners that run a build for the same project concurrently (accessible through the
     `CI_CONCURRENT_PROJECT_ID` [pre-defined variable](https://docs.gitlab.com/ci/variables/predefined_variables/)).
+    With the [Docker Autoscaler executor](docker_autoscaler.md#persistent-storage-for-each-slot), the concurrency ID is the slot number on the instance.
+    The `CI_CONCURRENT_PROJECT_ID` variable can have a different value.
   - `<md5-of-path>`: The MD5 sum of the path within the container
   - `<runner-id-hash>`: The hash for the following data:
     - Runner's token
@@ -729,6 +731,8 @@ If you make the `/builds` directory a host-bound storage, your builds are stored
 - `<short-token>` is a shortened version of the Runner's token (first 8 letters).
 - `<concurrent-id>` is the index of the runner from the list of all runners that run a build for the same project concurrently (accessible through the
   `CI_CONCURRENT_PROJECT_ID` [pre-defined variable](https://docs.gitlab.com/ci/variables/predefined_variables/)).
+  With the [Docker Autoscaler executor](docker_autoscaler.md#persistent-storage-for-each-slot), the concurrent ID is the slot number on the instance.
+  The `CI_CONCURRENT_PROJECT_ID` variable can have a different value.
 
 ## PID mode
 

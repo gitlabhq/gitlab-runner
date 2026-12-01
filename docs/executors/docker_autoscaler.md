@@ -335,6 +335,35 @@ The runner does not remove them after the TTL.
 For the same feature on other executors, see the [instance executor](instance.md#suspend-and-resume-job-environments)
 and the [Kubernetes executor](kubernetes/_index.md#suspend-and-resume-job-environments).
 
+## Persistent storage for each slot
+
+{{< history >}}
+
+- [Changed](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8011) in GitLab Runner 19.7
+  to name volumes and the builds directory after the instance slot.
+
+{{< /history >}}
+
+Each instance has one slot for each job it can run at the same time.
+[`capacity_per_instance`](../configuration/advanced-configuration.md#the-runnersautoscaler-section)
+sets the number of slots on each instance. Slots start at 0.
+[Slot-based cgroups](../configuration/slot_based_cgroups.md) use the same slots.
+
+The Docker Autoscaler executor uses the slot number as the concurrent ID. The concurrent ID is part
+of the names of [cache volumes](docker.md#persistent-storage) and of the
+[builds directory](docker.md#persistent-storage-for-builds). The `CI_CONCURRENT_PROJECT_ID`
+variable keeps its value. Its value is unique among the jobs of one project that run at the same
+time on the runner, so it can differ from the slot number.
+
+A job reuses the cache volumes of the previous job for the same project that ran in the same slot
+on the same instance. Jobs that run at the same time on one instance use different slots, so they
+do not share a volume. When `capacity_per_instance` is greater than 1, a job reuses only the
+volumes of its own slot. A job that runs in a different slot than the previous job of the project
+does not reuse that job's cache.
+
+Volumes that earlier versions of GitLab Runner created stay on the instance until the autoscaler
+removes the instance.
+
 ## Slot-based cgroup support
 
 The Docker Autoscaler executor supports slot-based cgroups for improved resource isolation between concurrent jobs. Cgroup paths are automatically applied to Docker containers using the `--cgroup-parent` flag.
