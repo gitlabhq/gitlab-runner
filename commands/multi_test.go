@@ -139,6 +139,95 @@ func TestProcessRunner_BuildLimit(t *testing.T) {
 	assert.Equal(t, 1, limitMetCount)
 }
 
+func TestProcessRunner_RequestConcurrency(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := common.RunnerConfig{
+			Limit:              2,
+			RequestConcurrency: 1,
+			RunnerSettings:     common.RunnerSettings{Executor: "request-concurrency-test"},
+		}
+
+		allowResponse := make(chan struct{})
+		finishJob := make(chan struct{})
+		respond := sync.OnceFunc(func() { close(allowResponse) })
+		finish := sync.OnceFunc(func() { close(finishJob) })
+		jobStarted := make(chan struct{})
+
+		trace := common.NewMockLightJobTrace(t)
+		trace.On("SetFailuresCollector", mock.Anything)
+		trace.On("IsStdout").Return(false)
+		trace.On("SetCancelFunc", mock.Anything)
+		trace.On("SetAbortFunc", mock.Anything)
+		trace.On("SetDebugModeEnabled", mock.Anything)
+		trace.On("Success").Return(nil)
+
+		network := common.NewMockNetwork(t)
+		network.On("RequestJob", mock.Anything, mock.Anything, mock.Anything).
+			Run(func(mock.Arguments) { <-allowResponse }).
+			Return(&spec.Job{
+				ID: 1,
+				Steps: []spec.Step{
+					{Name: "script", Script: spec.StepScript{"echo hello"}, Timeout: 15},
+				},
+			}, true).Once()
+		network.On("RequestJob", mock.Anything, mock.Anything, mock.Anything).
+			Return(nil, true).Maybe()
+		network.On("ProcessJob", mock.Anything, mock.Anything).Return(trace, nil)
+		network.On("UpdateJob", mock.Anything, mock.Anything, mock.Anything).
+			Return(common.UpdateJobResult{State: common.UpdateSucceeded})
+
+		executor := common.NewMockExecutor(t)
+		executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		executor.On("Shell").Return(&common.ShellScriptInfo{Shell: "script-shell"})
+		executor.On("Finish", mock.Anything).Maybe()
+		executor.On("Cleanup").Maybe()
+		blockJob := sync.OnceFunc(func() {
+			close(jobStarted)
+			<-finishJob
+		})
+		executor.On("Run", mock.Anything).Run(func(mock.Arguments) { blockJob() }).Return(nil)
+
+		provider := common.NewMockExecutorProvider(t)
+		provider.On("Acquire", mock.Anything).Return(nil, nil)
+		provider.On("Release", mock.Anything, mock.Anything).Return(nil).Maybe()
+		provider.On("GetFeatures", mock.Anything).Return(nil)
+		provider.On("Create").Return(executor)
+
+		cmd := RunCommand{
+			network:           network,
+			executorProviders: executors.NewProviderRegistry(map[string]common.ExecutorProvider{cfg.Executor: provider}),
+			buildsHelper:      newBuildsHelper(),
+			configfile: configfile.New("", configfile.WithExistingConfig(
+				&common.Config{User: "git"},
+			), configfile.WithSystemID(common.UnknownSystemID)),
+		}
+		runners := make(chan *common.RunnerConfig)
+		defer respond()
+		defer finish()
+		firstWorker := make(chan error, 1)
+		go func() { firstWorker <- cmd.processRunner(0, &cfg, runners) }()
+
+		synctest.Wait()
+		require.True(t, network.AssertNumberOfCalls(t, "RequestJob", 1))
+		require.NoError(t, cmd.processRunner(1, &cfg, runners))
+		require.True(t, network.AssertNumberOfCalls(t, "RequestJob", 1),
+			"the second worker must wait for the first job request to finish")
+
+		respond()
+		synctest.Wait()
+		select {
+		case <-jobStarted:
+		default:
+			t.Fatal("the first worker did not reach the executor")
+		}
+
+		require.NoError(t, cmd.processRunner(1, &cfg, runners))
+		network.AssertNumberOfCalls(t, "RequestJob", 2)
+		finish()
+		require.NoError(t, <-firstWorker)
+	})
+}
+
 func TestFeedRunner_EmptyToken(t *testing.T) {
 	tests := map[string]struct {
 		token string
