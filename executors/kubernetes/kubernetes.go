@@ -583,6 +583,10 @@ func (s *executor) prepareHelperImage() (helperimage.Info, error) {
 		}
 	}
 
+	if warning := helperimage.FlavorWarning(config, s.ExpandValue(s.Config.Kubernetes.HelperImage) != ""); warning != "" {
+		s.BuildLogger.Warningln(warning)
+	}
+
 	return helperimage.Get(common.AppVersion.Version, config)
 }
 
