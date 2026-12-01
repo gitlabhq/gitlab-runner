@@ -3,11 +3,15 @@
 package helpers
 
 import (
+	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gocloud.dev/blob/azureblob"
 )
 
 func TestLoadEnvFile(t *testing.T) {
@@ -71,4 +75,72 @@ func TestLoadEnvFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadEnvFileAllowsAzureStorageDomain(t *testing.T) {
+	tests := map[string]struct {
+		envFile    string
+		processEnv string
+		wantURL    string
+	}{
+		"no domain": {
+			envFile: "AZURE_STORAGE_ACCOUNT=account\n",
+			wantURL: "https://account.blob.core.windows.net",
+		},
+		"empty domain": {
+			envFile: "AZURE_STORAGE_ACCOUNT=account\nAZURE_STORAGE_DOMAIN=\n",
+			wantURL: "https://account.blob.core.windows.net",
+		},
+		"domain on the driver's list": {
+			envFile: "AZURE_STORAGE_ACCOUNT=account\nAZURE_STORAGE_DOMAIN=blob.core.chinacloudapi.cn\n",
+			wantURL: "https://account.blob.core.chinacloudapi.cn",
+		},
+		"custom domain from the env file": {
+			envFile: "AZURE_STORAGE_ACCOUNT=account\nAZURE_STORAGE_DOMAIN=z01.blob.storage.azure.net\n",
+			wantURL: "https://account.z01.blob.storage.azure.net",
+		},
+		"custom domain in upper case": {
+			envFile: "AZURE_STORAGE_ACCOUNT=account\nAZURE_STORAGE_DOMAIN=Blob.Local.AzureStack.External\n",
+			wantURL: "https://account.blob.local.azurestack.external",
+		},
+		"custom domain from the environment without an env file": {
+			processEnv: "blob.local.azurestack.external",
+			wantURL:    "https://account.blob.local.azurestack.external",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			allowed := maps.Clone(azureblob.AllowedStorageDomains)
+			t.Cleanup(func() { azureblob.AllowedStorageDomains = allowed })
+
+			t.Setenv("AZURE_STORAGE_ACCOUNT", "account")
+			t.Setenv("AZURE_STORAGE_DOMAIN", tc.processEnv)
+
+			envFile := ""
+			if tc.envFile != "" {
+				envFile = filepath.Join(t.TempDir(), "cache.env")
+				require.NoError(t, os.WriteFile(envFile, []byte(tc.envFile), 0o600))
+			}
+
+			require.NoError(t, loadEnvFile(envFile))
+
+			svcURL, err := azureblob.NewServiceURL(azureblob.NewDefaultServiceURLOptions())
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantURL, string(svcURL))
+		})
+	}
+}
+
+// Other domains stay blocked.
+func TestLoadEnvFileKeepsAzureURLDomainOverridesLimited(t *testing.T) {
+	allowed := maps.Clone(azureblob.AllowedStorageDomains)
+	t.Cleanup(func() { azureblob.AllowedStorageDomains = allowed })
+
+	t.Setenv("AZURE_STORAGE_ACCOUNT", "account")
+	t.Setenv("AZURE_STORAGE_DOMAIN", "z01.blob.storage.azure.net")
+	require.NoError(t, loadEnvFile(""))
+
+	_, err := azureblob.NewServiceURL(&azureblob.ServiceURLOptions{AccountName: "account", StorageDomain: "attacker.example.com"})
+	assert.EqualError(t, err, `domain "attacker.example.com" not allowed`)
 }
