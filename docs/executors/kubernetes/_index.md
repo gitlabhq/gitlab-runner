@@ -2178,6 +2178,8 @@ Jobs that suspend or resume:
 - Never use a shared build directory, so other jobs cannot change a suspended environment.
 - Run only the entrypoint set with `image:entrypoint` when `FF_KUBERNETES_HONOR_ENTRYPOINT` is on.
   For more information, see [container entrypoint known issues](#container-entrypoint-known-issues).
+- Skip a service image's `ENTRYPOINT` when the service sets only `command`.
+  See [troubleshooting](troubleshooting.md#service-image-entrypoint-skipped-during-suspend-and-resume).
 
 For the same feature on other executors, see the [instance executor](../instance.md#suspend-and-resume-job-environments)
 and the [Docker Autoscaler executor](../docker_autoscaler.md#suspend-and-resume-job-environments).

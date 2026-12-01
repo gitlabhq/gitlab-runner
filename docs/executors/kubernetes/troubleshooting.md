@@ -444,3 +444,23 @@ Depending on the Kubernetes runtime, the error could either be reported or silen
 For example, GKE does report the error.
 
 Services are implemented using `hostAlias` in Kubernetes executor, which is not supported in Windows containers.
+
+## Service image entrypoint skipped during suspend and resume
+
+When you use [suspend and resume](_index.md#suspend-and-resume-job-environments),
+GitLab Runner wraps a service that sets `entrypoint` or `command` so its file-system changes
+persist across suspend and resume. The wrapper passes `command` as arguments to the service's
+configured `entrypoint`. If you set only `command`, the wrapper runs it directly and skips the
+image's default entrypoint.
+
+[Issue 39602](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39602) tracks a fix for this limitation.
+
+To keep the default entrypoint, set it explicitly in the job's service configuration. For example:
+
+```yaml
+services:
+  - name: postgres:15
+    alias: db
+    entrypoint: ["docker-entrypoint.sh"]
+    command: ["postgres", "-c", "max_connections=200"]
+```
