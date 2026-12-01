@@ -86,10 +86,13 @@ func (p *PodWatcher) Start() error {
 func (p *PodWatcher) UpdatePodName(podName string) {
 	p.podName.Store(podName)
 
-	// A buffered error belongs to the previous pod.
+	p.dropBufferedError("dropping the error of the previous pod")
+}
+
+func (p *PodWatcher) dropBufferedError(msg string) {
 	select {
 	case err := <-p.errors:
-		p.logger.Debugln(fmt.Sprintf("dropping the error of the previous pod: %s", err))
+		p.logger.Debugln(fmt.Sprintf("%s: %s", msg, err))
 	default:
 	}
 }
@@ -109,6 +112,8 @@ func (p *PodWatcher) Errors() <-chan error {
 func (p *PodWatcher) onPodChange(pod *v1.Pod) {
 	podErr := checkTerminalPodErrors(pod)
 	if podErr == nil {
+		// The kubelet retries a failed pull or container start, so an unread error can be outdated.
+		p.dropBufferedError("dropping an error the pod recovered from")
 		return
 	}
 

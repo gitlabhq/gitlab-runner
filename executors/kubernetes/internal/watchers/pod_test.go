@@ -5,6 +5,7 @@ package watchers
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -244,6 +245,63 @@ func TestPodWatcherUpdatePodNameDropsBufferedError(t *testing.T) {
 	}
 }
 
+func TestPodWatcherDropsErrorOfRecoveredPod(t *testing.T) {
+	tests := map[string]struct {
+		update         *v1.Pod
+		expectedLog    string
+		expectedErrMsg string
+	}{
+		"second pull succeeded": {
+			update:      withContainerRunning(defaultPod()),
+			expectedLog: "dropping an error the pod recovered from",
+		},
+		"second pull failed": {
+			update:         withContainerWaiting(defaultPod(), "back-off", "ImagePullBackOff"),
+			expectedLog:    "pod error not consumed in time",
+			expectedErrMsg: "image pull failed: some-msg",
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				fakeKubeClient, waitForWatchStart := newFakeKubeClientWithSyncedWatch("pods")
+				fakeLogger := newMockLogger(t)
+				fakeLogger.On("Debugln", mock.MatchedBy(func(msg string) bool {
+					return strings.HasPrefix(msg, test.expectedLog)
+				})).Once()
+
+				podWatcher := NewPodWatcher(ctx, fakeLogger, fakeKubeClient, defaultNamespace, defaultLabels, 0)
+				require.NoError(t, podWatcher.Start(), "starting pod watcher")
+				defer podWatcher.Stop()
+				waitForWatchStart(t)
+				podWatcher.UpdatePodName(defaultName)
+
+				pods := fakeKubeClient.CoreV1().Pods(defaultNamespace)
+				_, err := pods.Create(ctx, withContainerWaiting(defaultPod(), "some-msg", "ErrImagePull"), metav1.CreateOptions{})
+				require.NoError(t, err, "creating pod")
+
+				// Nobody reads the errors while the executor waits for the pod to start.
+				time.Sleep(emitErrorTimeout * 100)
+
+				_, err = pods.Update(ctx, test.update, metav1.UpdateOptions{})
+				require.NoError(t, err, "updating pod")
+				time.Sleep(emitErrorTimeout * 100)
+
+				podErr := waitForError(podWatcher.Errors())
+				if test.expectedErrMsg == "" {
+					assert.NoError(t, podErr)
+					return
+				}
+				assert.ErrorContains(t, podErr, test.expectedErrMsg)
+			})
+		})
+	}
+}
+
 func TestPodWatcherWrongObject(t *testing.T) {
 	tests := map[string]struct {
 		object               any
@@ -381,6 +439,18 @@ func withContainerWaiting(pod *v1.Pod, msg, reason string) *v1.Pod {
 				Reason:  reason,
 				Message: msg,
 			},
+		},
+	})
+	return p
+}
+
+func withContainerRunning(pod *v1.Pod) *v1.Pod {
+	p := pod.DeepCopy()
+	p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, v1.ContainerStatus{
+		Name:  "some-container",
+		Ready: true,
+		State: v1.ContainerState{
+			Running: &v1.ContainerStateRunning{},
 		},
 	})
 	return p
