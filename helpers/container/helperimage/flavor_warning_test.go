@@ -28,6 +28,10 @@ func TestFlavorWarning(t *testing.T) {
 			cfg:         Config{OSType: OSTypeWindows, Flavor: "alpine3.21"},
 			wantWarning: false,
 		},
+		"alpine3.21 on FreeBSD": {
+			cfg:         Config{OSType: OSTypeFreeBSD, Flavor: "alpine3.21"},
+			wantWarning: true,
+		},
 	}
 
 	for name, tc := range tests {

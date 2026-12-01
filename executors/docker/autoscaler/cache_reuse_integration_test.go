@@ -79,6 +79,7 @@ func newBuildsDirEnv(t *testing.T) *cacheReuseEnv {
 
 // volumes returns the names of the volumes that jobs of this test created.
 func (e *cacheReuseEnv) volumes(client docker.Client) []string {
+	e.t.Helper()
 	found := map[string]struct{}{}
 
 	if e.destination != "" {
@@ -119,6 +120,7 @@ func (e *cacheReuseEnv) volumes(client docker.Client) []string {
 }
 
 func (e *cacheReuseEnv) listVolumes() []string {
+	e.t.Helper()
 	client, err := docker.New(docker.Credentials{})
 	require.NoError(e.t, err)
 	defer client.Close()
@@ -171,6 +173,7 @@ func (e *cacheReuseEnv) run(jobID int64, projectRunnerID int, script string) (st
 // project run on other instances and hold the lower numbers, so the project
 // runner ID of a job in this slot is different on most runs.
 func (e *cacheReuseEnv) runSequence(firstJobID int64, script string) (hits, misses int) {
+	e.t.Helper()
 	projectRunnerIDs := []int{3, 0, 2, 1, 3, 0}
 
 	for i, id := range projectRunnerIDs {

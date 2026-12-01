@@ -4123,6 +4123,81 @@ func TestPrepare_HelperImageFallbackWarning(t *testing.T) {
 	}
 }
 
+func TestPrepare_HelperImageFlavorWarning(t *testing.T) {
+	const flavorWarning = "The alpine3.21 helper image flavor is no longer published"
+
+	tests := map[string]struct {
+		helperImage      string
+		nodeSelector     map[string]string
+		overwriteAllowed string
+		variables        []spec.Variable
+		wantWarning      bool
+	}{
+		"linux warns": {
+			wantWarning: true,
+		},
+		"windows node selector does not warn": {
+			nodeSelector: map[string]string{
+				api.LabelArchStable:           "amd64",
+				api.LabelOSStable:             "windows",
+				nodeSelectorWindowsBuildLabel: "10.0.17763",
+			},
+		},
+		"windows node selector overwrite does not warn": {
+			overwriteAllowed: ".*",
+			variables: []spec.Variable{
+				{Key: NodeSelectorOverwriteVariablePrefix + "OS", Value: api.LabelOSStable + "=windows"},
+				{Key: NodeSelectorOverwriteVariablePrefix + "BUILD", Value: nodeSelectorWindowsBuildLabel + "=10.0.17763"},
+			},
+		},
+		"helper_image does not warn": {
+			helperImage: "registry.example.com/helper:custom",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Host:                         "test-server",
+						HelperImage:                  tc.helperImage,
+						HelperImageFlavor:            "alpine3.21",
+						NodeSelector:                 tc.nodeSelector,
+						NodeSelectorOverwriteAllowed: tc.overwriteAllowed,
+					},
+				},
+			}
+			build := &common.Build{
+				Job:    spec.Job{Image: spec.Image{Name: "test-image"}, Variables: tc.variables},
+				Runner: cfg,
+			}
+
+			e := newExecutor()
+			e.newPodWatcher = func(c podWatcherConfig) podWatcher {
+				w := newMockPodWatcher(t)
+				w.On("Start").Return(nil).Maybe()
+				return w
+			}
+
+			var logs bytes.Buffer
+			err := e.Prepare(common.ExecutorPrepareOptions{
+				Config:      cfg,
+				Build:       build,
+				Context:     t.Context(),
+				BuildLogger: buildlogger.New(&common.Trace{Writer: &logs}, logrus.WithFields(logrus.Fields{}), buildlogger.Options{}),
+			})
+
+			require.NoError(t, err)
+			if tc.wantWarning {
+				assert.Contains(t, logs.String(), flavorWarning)
+			} else {
+				assert.NotContains(t, logs.String(), flavorWarning)
+			}
+		})
+	}
+}
+
 func TestSetupDefaultExecutorOptions(t *testing.T) {
 	tests := map[string]func(*testing.T, *executor){
 		"windows": func(t *testing.T, e *executor) {

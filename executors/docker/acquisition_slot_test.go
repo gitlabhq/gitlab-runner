@@ -80,15 +80,20 @@ func TestUseAcquisitionSlot_StableNames(t *testing.T) {
 	first := newSlotTestBuild(3, fakeSlotData{slot: 0})
 	second := newSlotTestBuild(11, fakeSlotData{slot: 0})
 	otherSlot := newSlotTestBuild(3, fakeSlotData{slot: 1})
+	otherProject := newSlotTestBuild(3, fakeSlotData{slot: 0})
+	otherProject.JobInfo.ProjectID = 43
 
 	useAcquisitionSlot(first)
 	useAcquisitionSlot(second)
 	useAcquisitionSlot(otherSlot)
+	useAcquisitionSlot(otherProject)
 
 	assert.Equal(t, first.ProjectRealUniqueName(), second.ProjectRealUniqueName())
 	assert.Equal(t, first.ProjectUniqueDir(true), second.ProjectUniqueDir(true))
 	assert.NotEqual(t, first.ProjectRealUniqueName(), otherSlot.ProjectRealUniqueName())
 	assert.NotEqual(t, first.ProjectUniqueDir(true), otherSlot.ProjectUniqueDir(true))
+	assert.NotEqual(t, first.ProjectRealUniqueName(), otherProject.ProjectRealUniqueName())
+	assert.NotEqual(t, first.ProjectUniqueDir(true), otherProject.ProjectUniqueDir(true))
 }
 
 func TestUseAcquisitionSlot_BuildDir(t *testing.T) {
