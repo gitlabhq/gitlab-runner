@@ -173,6 +173,7 @@ const (
 	UploadFailed
 	UploadServiceUnavailable
 	UploadRedirected
+	UploadConflict
 )
 
 const (

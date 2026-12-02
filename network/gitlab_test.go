@@ -2670,6 +2670,14 @@ func checkTestArtifactsUploadHandlerContent(w http.ResponseWriter, r *http.Reque
 			statusCode: http.StatusBadRequest,
 			body:       `not JSON response`,
 		},
+		"already-exists": {
+			statusCode: http.StatusBadRequest,
+			body:       `{"message": "another artifact of the same type already exists"}`,
+		},
+		"conflict": {
+			statusCode: http.StatusConflict,
+			body:       `{"message": "another artifact of the same type already exists"}`,
+		},
 	}
 
 	testCase, ok := cases[body]
@@ -2927,6 +2935,34 @@ func TestArtifactsUpload(t *testing.T) {
 					i += 1
 				}
 				isLogMessage(t, logs.entries[i], "Uploading artifacts to coordinator... 400 Bad Request", logrus.WarnLevel)
+			},
+		},
+		// GitLab without 409 support reports any duplicate as 400 and cannot tell a retry
+		// from a conflict, so the runner keeps the default retry for it.
+		"already-exists": {
+			content:             []byte("already-exists"),
+			config:              defaultConfig,
+			expectedUploadState: UploadFailed,
+			verifyLogs: func(t *testing.T, logResponseDetail bool, logs *logHook) {
+				i := 0
+				if logResponseDetail {
+					isResponseBodyLog(t, logs.entries[i])
+					i += 1
+				}
+				isLogMessage(t, logs.entries[i], "Uploading artifacts to coordinator... POST .*: 400 Bad Request \\(another artifact of the same type already exists\\)", logrus.WarnLevel)
+			},
+		},
+		"conflict": {
+			content:             []byte("conflict"),
+			config:              defaultConfig,
+			expectedUploadState: UploadConflict,
+			verifyLogs: func(t *testing.T, logResponseDetail bool, logs *logHook) {
+				i := 0
+				if logResponseDetail {
+					isResponseBodyLog(t, logs.entries[i])
+					i += 1
+				}
+				isLogMessage(t, logs.entries[i], "Uploading artifacts to coordinator... POST .*: 409 Conflict \\(another artifact of the same type already exists\\)", logrus.ErrorLevel)
 			},
 		},
 		// redirects are handled transparently with the use of http.Request's GetBody()
