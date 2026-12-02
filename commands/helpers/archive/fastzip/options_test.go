@@ -4,8 +4,10 @@ package fastzip
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,7 +20,7 @@ func TestOptionFromEnvValidation(t *testing.T) {
 		for _, option := range []string{archiverBufferSize, archiverConcurrency} {
 			defer tempEnvOption(option, "invalid")()
 
-			_, err := getArchiverOptionsFromEnvironment()
+			_, err := getArchiverOptionsFromEnvironment(io.Discard)
 			assert.Error(t, err)
 		}
 	})
@@ -50,6 +52,46 @@ func TestArchiverOptionFromEnv(t *testing.T) {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tc.err)
 			})
+		})
+	}
+}
+
+func TestArchiverConcurrencyFromEnv(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "archive.zip"))
+	require.NoError(t, err)
+	defer file.Close()
+
+	pr, pw, err := os.Pipe()
+	require.NoError(t, err)
+	defer pr.Close()
+	defer pw.Close()
+
+	tests := map[string]struct {
+		w        io.Writer
+		value    string
+		expected int
+		err      string
+	}{
+		"regular file uses CPU count": {w: file, expected: runtime.GOMAXPROCS(0)},
+		"os pipe defaults to 1":       {w: pw, expected: 1},
+		"io pipe defaults to 1":       {w: &io.PipeWriter{}, expected: 1},
+		"explicit value for stream":   {w: pw, value: "4", expected: 4},
+		"explicit value for file":     {w: file, value: "4", expected: 4},
+		"invalid value":               {w: pw, value: "invalid", err: "fastzip archiver concurrency"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(archiverConcurrency, tc.value)
+
+			concurrency, err := getArchiverConcurrencyFromEnvironment(tc.w)
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, concurrency)
 		})
 	}
 }
