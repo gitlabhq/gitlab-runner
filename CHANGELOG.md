@@ -1,3 +1,25 @@
+## v19.6.2 (2026-12-02)
+
+### Security fixes
+
+- Keep alternate cache archive paths inside the cache directory [!8081](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8081)
+- Limit the output of job input expressions to 8 MiB per job for 19.6 [!8006](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8006)
+
+### Bug fixes
+
+- Default fastzip archiver concurrency to 1 for streamed output for 19.6 [!8056](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8056)
+
+### Maintenance
+
+- Skip the docs:check Hugo build job on release tags [!8067](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8067)
+- Update base images to 0.0.68 for 19.6 [!8062](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8062)
+- Warn when a job uses the alpine3.21 helper image flavor [!8004](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8004)
+- Update base images to 0.0.65 for 19.6 [!7988](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7988)
+- Update step-runner to v0.46.0 with expression output limits for 19.6 [!7994](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7994)
+- Update golang.org/x/crypto to the openpgp carve-out commit for 19.6 [!7977](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7977)
+- Update base images to 0.0.67 for 19.6 [!8047](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8047)
+- Revert golang.org/x/crypto to 0.58.0 on 19.6 to keep DSA key support [!7947](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7947)
+
 ## v19.6.1 (2026-11-24)
 
 ### Security fixes
