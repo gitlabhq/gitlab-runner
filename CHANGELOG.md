@@ -1,3 +1,22 @@
+## v19.3.7 (2026-12-02)
+
+### Security fixes
+
+- Limit the output of job input expressions to 8 MiB per job for 19.3 [!8009](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8009)
+
+### Maintenance
+
+- Skip the docs:check Hugo build job on release tags [!8070](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8070)
+- Warn when a job uses the alpine3.21 helper image flavor [!8001](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8001)
+- Update base images to 0.0.65 for 19.3 [!7991](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7991)
+- Update Go, base images and Go modules for 19.3 with security fixes [!7911](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7911)
+- Update RUNNER_IMAGES_VERSION to 0.0.62 for 19.3 [!7851](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7851)
+- Update Go modules and base images for 19.3 with security fixes [!7832](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7832)
+- Update base images to 0.0.67 for 19.3 [!8044](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8044)
+- Update step-runner from v0.44.0 to v0.46.0 with expression output limits for 19.3 [!7997](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7997)
+- Update golang.org/x/crypto to the openpgp carve-out commit for 19.3 [!7979](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7979)
+- Backport: Publish deb packages to Pulp (19.3) [!7802](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7802) (Giannis Kepas @gkepas)
+
 ## v19.3.6 (2026-11-05)
 
 ### Bug fixes
