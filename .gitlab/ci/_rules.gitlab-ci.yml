@@ -204,10 +204,6 @@
       changes: *docs-all-patterns
     - <<: *if-runner-or-security-runner-feature-ref
       changes: *docs-all-patterns
-    - <<: *if-runner-release-ref
-      changes: *docs-all-patterns
-    - <<: *if-security-runner-release-ref
-      changes: *docs-all-patterns
 
 .rules:merge_request_pipelines:dockerfile:
   rules:
