@@ -40,17 +40,17 @@ will be supported to its EOL date, at which point we will move to the most recen
 ## Windows version support
 
 GitLab officially supports LTS versions of Microsoft Windows operating systems and so we follow the Microsoft
-[Servicing Channels](https://learn.microsoft.com/en-us/windows/deployment/update/waas-overview#servicing-channels) lifecycle policy.
+[Servicing Channels](https://learn.microsoft.com/en-us/windows/deployment/update/get-started-updates-channels-tools#servicing-channels) lifecycle policy.
 
 This means that we support:
 
-- [Long-Term Servicing Channel](https://learn.microsoft.com/en-us/windows/deployment/update/waas-overview#long-term-servicing-channel)
+- [Long-Term Servicing Channel](https://learn.microsoft.com/en-us/windows/deployment/update/get-started-updates-channels-tools#long-term-servicing-channel)
   versions for five years after their release date.
 
   After five years, Microsoft offers extended support for an additional five years.
   During this extended period, we offer support for as long as is practical.
   We can end this support, with announcement, on a GitLab major release.
-- [Semi-Annual Channel](https://learn.microsoft.com/en-us/windows/deployment/update/waas-overview#semi-annual-channel)
+- [Semi-Annual Channel](https://learn.microsoft.com/en-us/windows/deployment/update/get-started-updates-channels-tools#semi-annual-channel)
   versions for 18 months after their release date. We don't support
   these versions after mainstream support ends.
 

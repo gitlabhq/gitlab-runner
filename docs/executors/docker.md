@@ -134,7 +134,7 @@ Use the following keywords:
 
 - `image`: The name of the Docker image that the runner uses to run jobs.
   - Enter an image from the local Docker Engine, or any image in
-    Docker Hub. For more information, see the [Docker documentation](https://docs.docker.com/get-started/introduction/).
+    Docker Hub. For more information, see the [Docker documentation](https://docs.docker.com/learn/paths/get-started-with-docker-containers/).
   - To define the image version, use a colon (`:`) to add a tag. If you don't specify a tag,
     Docker uses `latest` as the version.
 - `services`: The additional image that creates another container and links to the `image`. For more information about types of services, see [Services](https://docs.gitlab.com/ci/services/).
