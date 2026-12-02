@@ -564,8 +564,8 @@ gitlab.com/functions/docker/auth v0.0.1 h1:JARR58cd/4OFIrcMQpdJ7WpHXExYPaJ7lQa5i
 gitlab.com/functions/docker/auth v0.0.1/go.mod h1:BSPGMsyooZ5PIHUUAUuwVk2QCbxdpocQjBteF6iFbCA=
 gitlab.com/gitlab-org/fleeting/fleeting v0.0.0-20261126170042-cf3e52fa289d h1:/W94YruaX3UxWduEsvoK4pyifZeUyjCJ7QjeMbOxulc=
 gitlab.com/gitlab-org/fleeting/fleeting v0.0.0-20261126170042-cf3e52fa289d/go.mod h1:XctXX8Zkmeh9sN7zCtkfMB8KDloB+dhgj/oF1eh8pKY=
-gitlab.com/gitlab-org/fleeting/fleeting-artifact v0.0.0-20261028004323-4b6f2931bc9b h1:YWbYRkrZKpQfytrGXq3kagPIG80/lv9CITjtbVeY1AU=
-gitlab.com/gitlab-org/fleeting/fleeting-artifact v0.0.0-20261028004323-4b6f2931bc9b/go.mod h1:6cgyD5LogZinmU3k80JeMHwwFtIOp9VkAlCXoZG3HuU=
+gitlab.com/gitlab-org/fleeting/fleeting-artifact v0.0.0-20261123051406-ee0f525569db h1:uvXCmCiAYTRNft2O/p0tUla+9tD5uAVxlFhWw5tXnyQ=
+gitlab.com/gitlab-org/fleeting/fleeting-artifact v0.0.0-20261123051406-ee0f525569db/go.mod h1:5lparkfrw4VNjLdCtZV9XuxUDjLzgme2BvGutbynnjA=
 gitlab.com/gitlab-org/fleeting/fleeting/metrics/prometheus v0.0.0-20260915191451-6ed75a33d303 h1:kF7Bvt8QPCtUPz3VXDMXIVRvzdwY0UuA6pOp1uOOmDc=
 gitlab.com/gitlab-org/fleeting/fleeting/metrics/prometheus v0.0.0-20260915191451-6ed75a33d303/go.mod h1:IskPn0vTJh87VlGFavIN43EmYAgafdz7AQI9bG3r45I=
 gitlab.com/gitlab-org/fleeting/nesting v0.5.0 h1:ISS4PeVrsky4ehgLH8hFQhmJVbWT8f6giLhR68hso7M=
