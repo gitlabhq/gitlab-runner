@@ -1185,6 +1185,9 @@ func (n *GitLabClient) determineUploadState(
 	case http.StatusForbidden:
 		log.WithField("status", resp.StatusCode).Errorln(messagePrefix, statusText)
 		return common.UploadForbidden, ""
+	case http.StatusConflict:
+		log.WithField("status", resp.StatusCode).Errorln(messagePrefix, statusText)
+		return common.UploadConflict, ""
 	case http.StatusRequestEntityTooLarge:
 		log.WithField("status", resp.StatusCode).Errorln(messagePrefix, statusText)
 		return common.UploadTooLarge, ""

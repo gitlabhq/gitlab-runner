@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	mock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -92,6 +93,37 @@ func TestArtifactsUploaderForbidden(t *testing.T) {
 		cmd.Execute(nil)
 	})
 
+	assert.Equal(t, 1, testNet.uploadCalled)
+}
+
+func TestArtifactsUploaderConflict(t *testing.T) {
+	testNet := &testNetwork{
+		uploadState: common.UploadConflict,
+	}
+	cmd := ArtifactsUploaderCommand{
+		JobCredentials: UploaderCredentials,
+		newNetwork:     createTestNewNetwork(testNet),
+		fileArchiver: fileArchiver{
+			Paths: []string{artifactsTestArchivedFile},
+		},
+	}
+
+	writeTestFile(t, artifactsTestArchivedFile)
+	defer os.Remove(artifactsTestArchivedFile)
+
+	removeHook := helpers.MakeFatalToPanic()
+	defer removeHook()
+
+	var fatalEntry *logrus.Entry
+	func() {
+		defer func() {
+			fatalEntry, _ = recover().(*logrus.Entry)
+		}()
+		cmd.Execute(nil)
+	}()
+
+	require.NotNil(t, fatalEntry, "expected the upload to fail fatally")
+	assert.Equal(t, errArtifactConflict.Error(), fatalEntry.Message)
 	assert.Equal(t, 1, testNet.uploadCalled)
 }
 
@@ -423,6 +455,12 @@ func TestArtifactUploaderCommandShouldRetry(t *testing.T) {
 		},
 		"random error, first try": {
 			err:   errors.New("err"),
+			tries: 1,
+
+			expectedShouldRetry: false,
+		},
+		"artifact conflict, first try": {
+			err:   errArtifactConflict,
 			tries: 1,
 
 			expectedShouldRetry: false,
