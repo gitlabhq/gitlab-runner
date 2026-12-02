@@ -48,7 +48,7 @@ To prepare the environment for autoscaling:
 
 ### GitLab Runner binary for native steps
 
-On instance executors, jobs with the `run` keyword run as [native steps](https://docs.gitlab.com/ci/steps/)
+On instance executors, jobs with the `run` keyword run as [native steps](https://docs.gitlab.com/ci/functions/)
 automatically and do require the `gitlab-runner` binary. Unlike the
 [Docker executor](docker.md#native-step-runner-integration), no feature flag is needed.
 Native steps are not supported on Windows instances.

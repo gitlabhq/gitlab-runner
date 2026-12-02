@@ -49,7 +49,7 @@ For more information on how it works, see
 To create a Docker Hub Registry mirror:
 
 1. Log in to a dedicated machine where the proxy container registry will run.
-1. Make sure that [Docker Engine](https://docs.docker.com/get-started/get-docker/) is installed
+1. Make sure that [Docker Engine](https://docs.docker.com/get-docker/) is installed
    on that machine.
 1. Create a new container registry:
 
@@ -120,7 +120,7 @@ If you use a private subnet with a NAT gateway, to save cost on data transfers y
 Instead of using AWS S3, you can create your own cache storage.
 
 1. Log in to a dedicated machine where the cache server will run.
-1. Make sure that [Docker Engine](https://docs.docker.com/get-started/get-docker/) is installed
+1. Make sure that [Docker Engine](https://docs.docker.com/get-docker/) is installed
    on that machine.
 1. Start [Silo](https://github.com/pgsty/silo), a fork of MinIO that serves the S3 API
    and reads the same `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` variables:

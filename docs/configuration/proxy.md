@@ -15,7 +15,7 @@ title: Running GitLab Runner behind a proxy
 This guide aims specifically to making GitLab Runner with Docker executor work behind a proxy.
 
 Before continuing, ensure that you've already
-[installed Docker](https://docs.docker.com/get-started/get-docker/) and
+[installed Docker](https://docs.docker.com/get-docker/) and
 [GitLab Runner](../install/_index.md) on the same machine.
 
 ## Configuring `cntlm`

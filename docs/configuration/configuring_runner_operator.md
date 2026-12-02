@@ -549,7 +549,7 @@ Some jobs (for example, `buildah`) need the `SETFCAP` capability granted to run 
    oc patch runner my-runner --type merge -p '{"spec": {"config": "custom-config-toml"}}'
    ```
 
-For more information, see the [Red Hat documentation](https://access.redhat.com/solutions/7016013).
+For more information, see the [Red Hat documentation](https://access.redhat.com/kb/7016013).
 
 ### Register GitLab Runner by using a self-signed certificate
 
@@ -628,7 +628,7 @@ You cannot set both `patchFile` and `patch` in the same specification configurat
 
 ### Patching the runner pod template
 
-[Pod specification](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-template-v1/#PodTemplateSpec)
+[Pod specification](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-template-v1/#PodTemplateSpec)
 patching lets you customize how GitLab Runner is deployed by applying patches to the operator-generated Kubernetes deployment.
 Patches are applied to the pod template's specification (`deployment.spec.template.spec`).
 
@@ -644,7 +644,7 @@ You can control pod-level settings such as:
 
 ### Patching the runner deployment template
 
-[Deployment specification](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/deployment-v1/#Deployment)
+[Deployment specification](https://kubernetes.io/docs/reference/kubernetes-api/apps/deployment-v1/#Deployment)
 patching lets you customize how GitLab Runner is deployed by applying patches to the operator-generated Kubernetes deployment.
 Patches are applied to the deployment specification (`deployment.spec`).
 
