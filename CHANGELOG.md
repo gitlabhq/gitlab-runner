@@ -1,3 +1,24 @@
+## v19.4.6 (2026-12-02)
+
+### Security fixes
+
+- Keep alternate cache archive paths inside the cache directory [!8079](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8079)
+- Limit the output of job input expressions to 8 MiB per job for 19.4 [!8008](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8008)
+
+### Bug fixes
+
+- Default fastzip archiver concurrency to 1 for streamed output for 19.4 [!8058](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8058)
+
+### Maintenance
+
+- Update golang.org/x/crypto on 19.4 to keep DSA key support [!7949](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7949)
+- Skip the docs:check Hugo build job on release tags [!8069](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8069)
+- Update base images to 0.0.67 for 19.4 [!8045](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8045)
+- Update step-runner from v0.44.0 to v0.46.0 with expression output limits for 19.4 [!7996](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7996)
+- Update base images to 0.0.68 for 19.4 [!8060](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8060)
+- Update base images to 0.0.65 for 19.4 [!7990](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7990)
+- Warn when a job uses the alpine3.21 helper image flavor [!8002](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8002)
+
 ## v19.4.5 (2026-11-24)
 
 ### Security fixes
