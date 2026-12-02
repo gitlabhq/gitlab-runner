@@ -816,6 +816,7 @@ func TestExtractCache_RedactURL(t *testing.T) {
 	mockWriter.On("IfCmd", mock.Anything, mock.Anything).Maybe()
 	mockWriter.On("IfDirectory", mock.Anything).Return(true).Maybe()
 	mockWriter.On("IfFile", mock.Anything).Return(true).Maybe()
+	mockWriter.On("IfCmdWithOutputArgExpand", "test", "$(id -u)", "=", "0").Maybe()
 	mockWriter.On("Line", mock.Anything).Return("").Maybe()
 	mockWriter.On("IfCmdWithOutput", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
@@ -1059,7 +1060,8 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						msw.EXPECT().Noticef("Skipping Git submodules setup").Once()
 						if shell == bash {
 							msw.EXPECT().IfFile("/.gitlab-build-uid-gid").Once()
-							msw.EXPECT().EndIf().Once()
+							msw.EXPECT().IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0").Once()
+							msw.EXPECT().EndIf().Twice()
 						}
 						expectClearGitCredentials(msw, "https://repo-url")
 						return msw
@@ -1088,7 +1090,8 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						msw.EXPECT().Noticef("Skipping Git submodules setup").Once()
 						if shell == bash {
 							msw.EXPECT().IfFile("/.gitlab-build-uid-gid").Once()
-							msw.EXPECT().EndIf().Once()
+							msw.EXPECT().IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0").Once()
+							msw.EXPECT().EndIf().Twice()
 						}
 						expectClearGitCredentials(msw, "https://repo-url")
 						return msw
@@ -1155,7 +1158,8 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 
 						if shell == bash {
 							msw.EXPECT().IfFile("/.gitlab-build-uid-gid").Once()
-							msw.EXPECT().EndIf().Once()
+							msw.EXPECT().IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0").Once()
+							msw.EXPECT().EndIf().Twice()
 						}
 						expectClearGitCredentials(msw, "https://repo-url")
 						return msw
@@ -1218,7 +1222,8 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						msw.EXPECT().Line("config post_get_sources").Once()
 						if shell == bash {
 							msw.EXPECT().IfFile("/.gitlab-build-uid-gid").Once()
-							msw.EXPECT().EndIf().Once()
+							msw.EXPECT().IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0").Once()
+							msw.EXPECT().EndIf().Twice()
 						}
 						expectClearGitCredentials(msw, "https://repo-url")
 						return msw
@@ -2527,10 +2532,12 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 					mockWriter.On("EndIf").Once()
 
 					mockWriter.On("IfFile", "/.gitlab-build-uid-gid").Return(true).Once()
+					mockWriter.On("IfCmdWithOutputArgExpand", "test", "$(id -u)", "=", "0").Once()
 					mockWriter.On("IfDirectory", "/cache").Return(true).Once()
 					mockWriter.On("Line", "chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'").
 						Return("chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'").
 						Once()
+					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 
@@ -2715,9 +2722,11 @@ func TestAbstractShell_extractCacheWithMultipleFallbackKeys(t *testing.T) {
 					mockWriter.On("EndIf").Once()
 
 					mockWriter.On("IfFile", "/.gitlab-build-uid-gid").Return(true)
+					mockWriter.On("IfCmdWithOutputArgExpand", "test", "$(id -u)", "=", "0").Once()
 					mockWriter.On("IfDirectory", "/cache").Return(true)
 					mockWriter.On("Line", "chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'").
 						Return("chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'")
+					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 
@@ -2922,9 +2931,11 @@ func TestAbstractShell_extractCacheWithMultipleFallbackKeysWithCleanup(t *testin
 					mockWriter.On("EndIf").Once()
 
 					mockWriter.On("IfFile", "/.gitlab-build-uid-gid").Return(true)
+					mockWriter.On("IfCmdWithOutputArgExpand", "test", "$(id -u)", "=", "0").Once()
 					mockWriter.On("IfDirectory", "/cache").Return(true)
 					mockWriter.On("Line", "chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'").
 						Return("chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'")
+					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 
@@ -5599,4 +5610,22 @@ func TestCloneRevisionWarnsAboutConflictingCloneFlags(t *testing.T) {
 			shell.writeCloneRevisionCmd(mockWriter, common.ShellScriptInfo{Build: build}, templateDir, dummyRepoUrl)
 		})
 	}
+}
+
+func TestAbstractShell_changeFilesOwnership(t *testing.T) {
+	build := &common.Build{Runner: &common.RunnerConfig{}}
+	build.RootDir = "/builds"
+
+	writer := &BashWriter{}
+	new(AbstractShell).changeFilesOwnership(writer, common.ShellScriptInfo{Shell: "bash", Build: build}, "/builds")
+
+	expected := `if [ -e "/builds/.gitlab-build-uid-gid" ]; then
+  if test "$(id -u)" "=" "0" ; then
+    if [ -d "/builds" ]; then
+      chown -R "$(stat -c '%u:%g' '/builds/.gitlab-build-uid-gid')" '/builds'
+    fi
+  fi
+fi
+`
+	assert.Equal(t, expected, writer.String())
 }

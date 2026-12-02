@@ -992,6 +992,8 @@ func (b *AbstractShell) changeFilesOwnership(w ShellWriter, info common.ShellScr
 
 	// unquotedUidGidFile file is only created when FF_DISABLE_UMASK_FOR_KUBERNETES_EXECUTOR is enabled
 	w.IfFile(unquotedUidGidFile) // IfFIle does use `%q` internally
+	// Non-root helpers (e.g. a non-root pod security context) can't chown, so only do it as root.
+	w.IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0")
 	for _, d := range dir {
 		if strings.TrimSpace(d) == "" {
 			continue
@@ -1003,6 +1005,7 @@ func (b *AbstractShell) changeFilesOwnership(w ShellWriter, info common.ShellScr
 		}
 		w.EndIf()
 	}
+	w.EndIf()
 	w.EndIf()
 }
 
