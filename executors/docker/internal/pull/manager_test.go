@@ -32,6 +32,48 @@ func TestNewDefaultManager(t *testing.T) {
 	assert.IsType(t, &manager{}, m)
 }
 
+func TestNewManagerWithContextProvider(t *testing.T) {
+	c := docker.NewMockClient(t)
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	cancel1() // already canceled
+
+	currentCtx := ctx1
+	cfg := ManagerConfig{
+		DockerConfig: &common.DockerConfig{
+			PullPolicy: []string{common.PullPolicyIfNotPresent},
+		},
+	}
+	mgr := NewManager(ctx1, newLoggerMock(t), cfg, c, nil,
+		WithContextProvider(func() context.Context { return currentCtx }),
+	)
+
+	c.On("ImageInspectWithRaw", ctx1, "test:image", mock.Anything).
+		Return(image.InspectResponse{}, []byte{}, ctx1.Err()).
+		Once()
+	c.On("ImagePullBlocking", ctx1, "test:image", mock.Anything).
+		Return(ctx1.Err()).
+		Once()
+
+	// With ctx1 canceled, GetDockerImage should fail with JobCanceled
+	_, err := mgr.GetDockerImage("test:image", spec.ImageDockerOptions{}, []common.DockerPullPolicy{common.PullPolicyIfNotPresent})
+	var buildErr *common.BuildError
+	require.ErrorAs(t, err, &buildErr)
+	assert.Equal(t, common.JobCanceled, buildErr.FailureReason)
+
+	// Now update currentCtx to a fresh active context
+	ctx2 := t.Context()
+	currentCtx = ctx2
+
+	c.On("ImageInspectWithRaw", ctx2, "test:image", mock.Anything).
+		Return(image.InspectResponse{ID: "image-id-123"}, []byte{}, nil).
+		Once()
+
+	resp, err := mgr.GetDockerImage("test:image", spec.ImageDockerOptions{}, []common.DockerPullPolicy{common.PullPolicyIfNotPresent})
+	require.NoError(t, err)
+	assert.Equal(t, "image-id-123", resp.ID)
+}
+
 // TestNewManagerWithPullRetryConfigOption proves WithPullRetryConfig is
 // actually wired into the retry loop NewManager builds, rather than only
 // setting fields nothing reads: with the default 3-attempt budget this pull

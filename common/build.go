@@ -1700,6 +1700,10 @@ func (b *Build) Run(ctx context.Context, globalConfig *Config, trace JobTrace) (
 		defer cancel()
 	}
 
+	if cs, ok := executor.(ContextSetter); ok {
+		cs.SetContext(ctx)
+	}
+
 	err = b.run(ctx, prepareCtx, trace, executor)
 	if errWait := b.waitForTerminal(ctx, globalConfig.SessionServer.GetSessionTimeout()); errWait != nil {
 		b.Log().WithError(errWait).Debug("Stopped waiting for terminal")

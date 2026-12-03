@@ -76,6 +76,7 @@ type manager struct {
 	usedImagesLock sync.Mutex
 
 	context             context.Context
+	contextProvider     func() context.Context
 	config              ManagerConfig
 	client              docker.Client
 	onPullImageHookFunc func()
@@ -92,6 +93,22 @@ type manager struct {
 // so tests can override retry timing without depending on the unexported
 // manager type or the production defaults below.
 type ManagerOption func(*manager)
+
+// WithContextProvider overrides static context with a dynamic context provider.
+func WithContextProvider(provider func() context.Context) ManagerOption {
+	return func(m *manager) {
+		m.contextProvider = provider
+	}
+}
+
+func (m *manager) getContext() context.Context {
+	if m.contextProvider != nil {
+		if ctx := m.contextProvider(); ctx != nil {
+			return ctx
+		}
+	}
+	return m.context
+}
 
 // WithPullRetryConfig overrides the image-pull retry attempt count and
 // jittered backoff window that shouldRetryImagePull and pullDockerImage use.
@@ -336,7 +353,7 @@ func (m *manager) getImageUsingPullPolicy(
 	m.logger.Debugln("Looking for image", imageName, "...")
 
 	inspectOptions := m.inspectOptions(imageName, platform)
-	existingImage, _, err := m.client.ImageInspectWithRaw(m.context, imageName, inspectOptions...)
+	existingImage, _, err := m.client.ImageInspectWithRaw(m.getContext(), imageName, inspectOptions...)
 
 	// A platform-aware inspect only finds an image for the requested platform.
 	// Without one (below minPlatformAwareInspectAPIVersion), the local image
@@ -471,9 +488,9 @@ func (m *manager) pullDockerImage(
 		return nil, pullErr
 	}
 
-	image, _, err := m.client.ImageInspectWithRaw(m.context, imageName, m.inspectOptions(imageName, platform)...)
+	image, _, err := m.client.ImageInspectWithRaw(m.getContext(), imageName, m.inspectOptions(imageName, platform)...)
 	if err != nil {
-		if cancelErr := contextCancellationBuildError(m.context); cancelErr != nil {
+		if cancelErr := contextCancellationBuildError(m.getContext()); cancelErr != nil {
 			return nil, cancelErr
 		}
 		return nil, &common.BuildError{
@@ -505,8 +522,8 @@ func (m *manager) shouldRetryImagePull(imageName string, tries int, err error) b
 // image-pull failure (and must not be retried), so surface the cancellation
 // reason directly.
 func (m *manager) imagePullOnce(ref string, opts client.ImagePullOptions) error {
-	if err := m.client.ImagePullBlocking(m.context, ref, opts); err != nil {
-		if cancelErr := contextCancellationBuildError(m.context); cancelErr != nil {
+	if err := m.client.ImagePullBlocking(m.getContext(), ref, opts); err != nil {
+		if cancelErr := contextCancellationBuildError(m.getContext()); cancelErr != nil {
 			return cancelErr
 		}
 		return &common.BuildError{Inner: err, FailureReason: common.ClassifyImagePullFailure(err.Error())}

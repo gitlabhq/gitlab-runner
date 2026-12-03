@@ -333,6 +333,37 @@ type mockSuspendableExecutor struct {
 	*common.MockSuspendableExecutor
 }
 
+// contextSetterExecutor composes MockExecutor with a ContextSetter that
+// records the context it receives, since MockExecutor does not implement it.
+type contextSetterExecutor struct {
+	*common.MockExecutor
+	gotCtx context.Context
+}
+
+func (c *contextSetterExecutor) SetContext(ctx context.Context) { c.gotCtx = ctx }
+
+func TestExecutor_SetContext_ForwardsToInnerExecutor(t *testing.T) {
+	inner := &contextSetterExecutor{MockExecutor: common.NewMockExecutor(t)}
+	e := &executor{Executor: inner}
+
+	_, ok := common.Executor(e).(common.ContextSetter)
+	require.True(t, ok, "executor must implement common.ContextSetter")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	e.SetContext(ctx)
+
+	assert.Same(t, ctx, inner.gotCtx)
+}
+
+func TestExecutor_SetContext_InnerWithoutContextSetter(t *testing.T) {
+	e := &executor{Executor: common.NewMockExecutor(t)}
+
+	// must not panic when the inner executor doesn't implement ContextSetter
+	assert.NotPanics(t, func() { e.SetContext(t.Context()) })
+}
+
 func TestMachineExecutor_WithoutInteractiveTerminal(t *testing.T) {
 	e := executor{
 		Executor: common.NewMockExecutor(t),
