@@ -1456,26 +1456,18 @@ func (b *AbstractShell) writeGitCleanup(w ShellWriter, build *common.Build) {
 	submoduleStrategy := build.GetSubmoduleStrategy()
 	cleanForSubmodules := submoduleStrategy == common.SubmoduleNormal || submoduleStrategy == common.SubmoduleRecursive
 
-	// Remove .git/{index,shallow,HEAD,config}.lock files from .git, which can fail the fetch command
-	// The file can be left if previous build was terminated during git operation.
-	// If the git submodule strategy is defined as normal or recursive, also remove these files
-	// inside .git/modules/**/
-	files := []string{
-		"index.lock",
-		"shallow.lock",
-		"HEAD.lock",
-		"hooks/post-checkout",
-		"config.lock",
+	// Remove the post-checkout hook from .git, and from .git/modules/**/ if the git submodule
+	// strategy is normal or recursive.
+	postCheckoutHook := "hooks/post-checkout"
+	w.RmFile(path.Join(projectDir, gitDir, postCheckoutHook))
+	if cleanForSubmodules {
+		w.RmFilesRecursive(path.Join(projectDir, gitDir, "modules"), path.Base(postCheckoutHook))
 	}
 
-	for _, f := range files {
-		w.RmFile(path.Join(projectDir, gitDir, f))
-		if cleanForSubmodules {
-			w.RmFilesRecursive(path.Join(projectDir, gitDir, "modules"), path.Base(f))
-		}
-	}
-
-	w.RmFilesRecursive(path.Join(projectDir, gitDir, "refs"), "*.lock")
+	// Remove all *.lock files from .git, including .git/modules/**/. A lock file is left behind
+	// when a previous build was terminated during a git operation. Depending on where it is,
+	// it fails the fetch (index.lock, refs/**/*.lock) or every auto gc (logs/HEAD.lock).
+	w.RmFilesRecursive(path.Join(projectDir, gitDir), "*.lock")
 
 	b.writeGitCleanupAllConfigs(w, build, cleanForSubmodules)
 }

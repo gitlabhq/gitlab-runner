@@ -132,6 +132,41 @@ func TestGetSources_CleanupGitState(t *testing.T) {
 				".git/hooks/post-checkout",
 			},
 		},
+		"removes lock files anywhere under .git": {
+			setup: func(t *testing.T, e *env.Env) {
+				gitDir := filepath.Join(e.WorkingDir, ".git")
+				for _, f := range []string{
+					"gc.log.lock", "packed-refs.lock", "logs/HEAD.lock",
+					"logs/refs/remotes/origin/main.lock", "objects/info/commit-graph.lock",
+				} {
+					require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(gitDir, f)), 0o755))
+					require.NoError(t, os.WriteFile(filepath.Join(gitDir, f), nil, 0o644))
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(gitDir, "logs", "HEAD"), []byte("log"), 0o644))
+			},
+			assertGone: []string{
+				".git/gc.log.lock", ".git/packed-refs.lock", ".git/logs/HEAD.lock",
+				".git/logs/refs/remotes/origin/main.lock", ".git/objects/info/commit-graph.lock",
+			},
+			assertKept: []string{
+				".git/logs/HEAD",
+			},
+		},
+		"keeps directories named *.lock": {
+			submoduleStrategy: "recursive",
+			setup: func(t *testing.T, e *env.Env) {
+				modDir := filepath.Join(e.WorkingDir, ".git", "modules", "vendor.lock")
+				require.NoError(t, os.MkdirAll(modDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(modDir, "HEAD"), []byte("ref"), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(modDir, "index.lock"), nil, 0o644))
+			},
+			assertGone: []string{
+				".git/modules/vendor.lock/index.lock",
+			},
+			assertKept: []string{
+				".git/modules/vendor.lock/HEAD",
+			},
+		},
 		"removes nested ref locks but keeps non-lock files": {
 			setup: func(t *testing.T, e *env.Env) {
 				refsDir := filepath.Join(e.WorkingDir, ".git", "refs", "heads")
@@ -166,14 +201,14 @@ func TestGetSources_CleanupGitState(t *testing.T) {
 				".git/modules/sub1/post-checkout",
 			},
 		},
-		"skips submodule lock cleanup when no submodule strategy": {
+		"removes submodule lock files without a submodule strategy": {
 			submoduleStrategy: "none",
 			setup: func(t *testing.T, e *env.Env) {
 				modDir := filepath.Join(e.WorkingDir, ".git", "modules", "sub1")
 				require.NoError(t, os.MkdirAll(modDir, 0o755))
 				require.NoError(t, os.WriteFile(filepath.Join(modDir, "index.lock"), nil, 0o644))
 			},
-			assertKept: []string{
+			assertGone: []string{
 				".git/modules/sub1/index.lock",
 			},
 		},

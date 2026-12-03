@@ -584,38 +584,14 @@ func TestPowershell_GenerateScript(t *testing.T) {
 		`  Remove-Item -Force "$CurrentDirectory/.tmp/.glr.gconf"` + eol +
 		`}` + eol +
 		`` + eol +
-		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/index.lock" -PathType Leaf) ) {` + eol +
-		`  Remove-Item2 -Force ".git/index.lock"` + eol +
-		`} elseif(Test-Path ".git/index.lock") {` + eol +
-		`  Remove-Item -Force ".git/index.lock"` + eol +
-		`}` + eol +
-		`` + eol +
-		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/shallow.lock" -PathType Leaf) ) {` + eol +
-		`  Remove-Item2 -Force ".git/shallow.lock"` + eol +
-		`} elseif(Test-Path ".git/shallow.lock") {` + eol +
-		`  Remove-Item -Force ".git/shallow.lock"` + eol +
-		`}` + eol +
-		`` + eol +
-		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/HEAD.lock" -PathType Leaf) ) {` + eol +
-		`  Remove-Item2 -Force ".git/HEAD.lock"` + eol +
-		`} elseif(Test-Path ".git/HEAD.lock") {` + eol +
-		`  Remove-Item -Force ".git/HEAD.lock"` + eol +
-		`}` + eol +
-		`` + eol +
 		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/hooks/post-checkout" -PathType Leaf) ) {` + eol +
 		`  Remove-Item2 -Force ".git/hooks/post-checkout"` + eol +
 		`} elseif(Test-Path ".git/hooks/post-checkout") {` + eol +
 		`  Remove-Item -Force ".git/hooks/post-checkout"` + eol +
 		`}` + eol +
 		`` + eol +
-		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/config.lock" -PathType Leaf) ) {` + eol +
-		`  Remove-Item2 -Force ".git/config.lock"` + eol +
-		`} elseif(Test-Path ".git/config.lock") {` + eol +
-		`  Remove-Item -Force ".git/config.lock"` + eol +
-		`}` + eol +
-		`` + eol +
-		`if(Test-Path ".git/refs" -PathType Container) {` + eol +
-		`  Get-ChildItem -Path ".git/refs" -Filter "*.lock" -Recurse | ?{ -not $_.PSIsContainer } | ForEach-Object { Remove-Item -Force $_.FullName }` + eol +
+		`if(Test-Path ".git" -PathType Container) {` + eol +
+		`  Get-ChildItem -Path ".git" -Filter "*.lock" -Recurse | ?{ -not $_.PSIsContainer } | ForEach-Object { Remove-Item -Force $_.FullName }` + eol +
 		`}` + eol
 
 	cleanGitConfigs := `` +

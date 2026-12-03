@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -583,22 +584,15 @@ func (s GetSources) cleanupGitState(e *env.Env) {
 	dotGitDir := filepath.Join(e.WorkingDir, ".git")
 
 	// Remove lock files and stale post-checkout hook.
-	lockFiles := []string{"index.lock", "shallow.lock", "HEAD.lock", "config.lock"}
-	for _, f := range lockFiles {
-		_ = os.Remove(filepath.Join(dotGitDir, f))
-	}
 	_ = os.Remove(filepath.Join(dotGitDir, "hooks", "post-checkout"))
 
 	if s.hasSubmodules() {
 		modulesDir := filepath.Join(dotGitDir, "modules")
-		for _, f := range lockFiles {
-			walkRemove(modulesDir, f, false)
-		}
 		// The old shell code also removed post-checkout recursively in modules.
 		walkRemove(modulesDir, "post-checkout", false)
 	}
 
-	walkRemove(filepath.Join(dotGitDir, "refs"), ".lock", true)
+	removeLockFiles(dotGitDir)
 
 	// Clean configs and hooks if requested.
 	if !s.CleanGitConfig {
@@ -1001,6 +995,18 @@ func compareVersions(a, b string) int {
 	}
 
 	return 0
+}
+
+// removeLockFiles removes every *.lock file under dotGitDir, including .git/modules/**/.
+// A lock file is left behind when a previous job was terminated during a git operation.
+// Only regular files are removed: a directory such as a submodule's git dir can be named *.lock.
+func removeLockFiles(dotGitDir string) {
+	_ = filepath.WalkDir(dotGitDir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() && strings.HasSuffix(d.Name(), ".lock") {
+			_ = os.Remove(p)
+		}
+		return nil
+	})
 }
 
 // walkRemove walks dir and removes entries matching name. If bySuffix is true,

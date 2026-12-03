@@ -2886,7 +2886,7 @@ place.
 At the beginning and end of every build, GitLab Runner removes the following
 files from the repository and its submodules:
 
-- Git lock files (`{index,shallow,HEAD,config}.lock`)
+- Git lock files (every `*.lock` file under `.git`)
 - Post-checkout hooks (`hooks/post-checkout`)
 
 If you enable `clean_git_config`, the following additional files or directories
