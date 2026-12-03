@@ -203,6 +203,28 @@
 - Log gRPC code and router URL on every Job Router error [!7701](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7701)
 - Product Docs AI Translation: GITTECHA-933 #1 [!7507](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7507)
 
+## v19.5.5 (2026-12-02)
+
+### Security fixes
+
+- Keep alternate cache archive paths inside the cache directory [!8080](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8080)
+- Limit the output of job input expressions to 8 MiB per job for 19.5 [!8007](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8007)
+
+### Bug fixes
+
+- Default fastzip archiver concurrency to 1 for streamed output for 19.5 [!8057](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8057)
+
+### Maintenance
+
+- Warn when a job uses the alpine3.21 helper image flavor [!8003](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8003)
+- Update golang.org/x/crypto to the openpgp carve-out commit for 19.5 [!7978](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7978)
+- Revert golang.org/x/crypto to 0.58.0 on 19.5 to keep DSA key support [!7948](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7948)
+- Skip the docs:check Hugo build job on release tags [!8068](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8068)
+- Update base images to 0.0.68 for 19.5 [!8061](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8061)
+- Update base images to 0.0.67 for 19.5 [!8046](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8046)
+- Update base images to 0.0.65 for 19.5 [!7989](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7989)
+- Update step-runner to v0.46.0 with expression output limits for 19.5 [!7995](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7995)
+
 ## v19.5.4 (2026-11-24)
 
 ### Security fixes
