@@ -41,6 +41,15 @@ const (
 	gitMinVersionCloneWithRef = "2.49"
 )
 
+// probedGitConfigs are the settings git probes from the filesystem when it creates a repository, with the value that
+// differs from git's default when the key is missing.
+var probedGitConfigs = [][2]string{
+	{"core.filemode", "false"},
+	{"core.ignorecase", "true"},
+	{"core.symlinks", "false"},
+	{"core.precomposeunicode", "true"},
+}
+
 const (
 	// externalGitConfigFile is the base name for externalized git config.
 	// The externalized config file holds
@@ -1169,6 +1178,12 @@ func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, info common.ShellScr
 
 	objectFormat := build.GetRepositoryObjectFormat()
 
+	// git probes core.symlinks, core.ignorecase and core.precomposeunicode only when HEAD is missing. Their values
+	// were removed with the cleaned config, so we make git init treat the repository as new and probe them again.
+	if shouldCleanGitConfig(build) {
+		w.RmFile(w.Join(projectDir, gitDir, "HEAD"))
+	}
+
 	if objectFormat != common.DefaultObjectFormat {
 		w.Command("git", "init", projectDir, "--template", templateDir, "--object-format", objectFormat)
 	} else {
@@ -1487,16 +1502,7 @@ func (b *AbstractShell) writeGitCleanup(w ShellWriter, build *common.Build) {
 // It's by default disabled for the shell executor or when the git strategy is "none", and enabled otherwise; explicit
 // configuration however always has precedence.
 func (b *AbstractShell) writeGitCleanupAllConfigs(sw ShellWriter, build *common.Build, cleanForSubmodules bool) {
-	executor := build.Runner.Executor
-	shouldCleanUp := (executor != "shell" && executor != "shell-integration-test" && build.GetGitStrategy() != common.GitNone)
-	if config := build.Runner.CleanGitConfig; config != nil {
-		shouldCleanUp = *config
-	}
-	if !shouldCleanUp {
-		return
-	}
-
-	if build.WillSuspend() {
+	if !shouldCleanGitConfig(build) {
 		return
 	}
 
@@ -1514,6 +1520,16 @@ func (b *AbstractShell) writeGitCleanupAllConfigs(sw ShellWriter, build *common.
 		sw.RmFilesRecursive(modulesDir, "config")
 		sw.RmDirsRecursive(modulesDir, "hooks")
 	}
+}
+
+func shouldCleanGitConfig(build *common.Build) bool {
+	executor := build.Runner.Executor
+	shouldCleanUp := (executor != "shell" && executor != "shell-integration-test" && build.GetGitStrategy() != common.GitNone)
+	if config := build.Runner.CleanGitConfig; config != nil {
+		shouldCleanUp = *config
+	}
+
+	return shouldCleanUp && !build.WillSuspend()
 }
 
 func (b *AbstractShell) writeCheckoutCmd(w ShellWriter, build *common.Build) {
@@ -1618,6 +1634,21 @@ func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Bui
 	w.Command("git", syncArgs...)
 	w.EndIf()
 
+	// The submodules' git dirs are reused, so git doesn't probe the settings that were removed with their cleaned
+	// configs. They are on the same filesystem as their superproject's git dir, so we copy its probed values.
+	copyProbedGitConfigs := func() {
+		if !shouldCleanGitConfig(build) {
+			return
+		}
+		for _, kv := range probedGitConfigs {
+			w.IfCmd("git", "config", "--local", "--get", kv[0], "^"+kv[1]+"$")
+			w.Command("git", slices.Concat(foreachArgs, []string{"git", "config", kv[0], kv[1]})...)
+			w.EndIf()
+		}
+	}
+	// Before the update, for the submodules that are still populated. After the guard, as foreach can fail before it.
+	copyProbedGitConfigs()
+
 	// Some submodule operations need creds configured, but don't pick up config from the main repo. For those, we
 	// explicitly "include.path" the externalized git config. For the "include.path" value, we use an env var, thus we
 	// need to ensure that those commands run with arg expansion.
@@ -1658,6 +1689,9 @@ func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Bui
 	w.EndIf()
 
 	w.Command("git", append(foreachArgs, cleanCommand...)...)
+
+	// Again for the submodules that the update created.
+	copyProbedGitConfigs()
 
 	// Configure each submodule to include the external git config.
 	// This allows git operations inside submodule directories (e.g., cd patches && git pull)

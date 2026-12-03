@@ -843,6 +843,7 @@ func TestAbstractShell_handleGetSourcesStrategy(t *testing.T) {
 	withoutNative := func(m *MockShellWriter, repoURI, buildDir, templateDir string) {
 		m.EXPECT().Noticef("Fetching changes...").Once()
 
+		expectGitHeadRemoval(m, buildDir)
 		m.EXPECT().Command("git", "init", buildDir, "--template", templateDir).Once()
 		m.EXPECT().Cd("build/dir").Once()
 
@@ -1126,6 +1127,7 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						// Ensure, cleanup happens before template dir setup
 						mock.InOrder(slices.Concat(gitCleanupCommands, templateSetupCommands)...)
 
+						expectGitHeadRemoval(msw, "build-dir")
 						msw.EXPECT().Command("git", "init", "build-dir", "--template", templateDir).Once()
 						msw.EXPECT().Cd("build-dir").Once()
 
@@ -1192,6 +1194,7 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						// Ensure, cleanup happens before template dir setup
 						mock.InOrder(slices.Concat(gitCleanupCommands, templateSetupCommands)...)
 
+						expectGitHeadRemoval(msw, "build-dir")
 						msw.EXPECT().Command("git", "init", "build-dir", "--template", templateDir).Once()
 						msw.EXPECT().Cd("build-dir").Once()
 						msw.EXPECT().IfCmd("git", "remote", "add", "origin", "https://repo-url/some/repo").Once()
@@ -1843,6 +1846,7 @@ func TestGitFetchFlags(t *testing.T) {
 			}
 
 			templateDir := "/some/template/dir"
+			expectGitHeadRemoval(mockWriter, dummyProjectDir)
 			if expectedObjectFormat != "sha1" {
 				mockWriter.EXPECT().Command("git", "init", dummyProjectDir, "--template", templateDir, "--object-format", expectedObjectFormat).Once()
 			} else {
@@ -1909,6 +1913,28 @@ func expectGitConfigCleanup(sw *MockShellWriter, buildDir string, withSubmodules
 	return calls
 }
 
+func expectGitHeadRemoval(sw *MockShellWriter, buildDir string) []*mock.Call {
+	return []*mock.Call{
+		sw.EXPECT().Join(buildDir, ".git", "HEAD").Return("someGitDir/HEAD").Once(),
+		sw.EXPECT().RmFile("someGitDir/HEAD").Once(),
+	}
+}
+
+func expectProbedGitConfigCopy(sw *MockShellWriter, foreachArgs []any) {
+	for _, kv := range [][2]string{
+		{"core.filemode", "false"},
+		{"core.ignorecase", "true"},
+		{"core.symlinks", "false"},
+		{"core.precomposeunicode", "true"},
+	} {
+		mock.InOrder(
+			sw.EXPECT().IfCmd("git", "config", "--local", "--get", kv[0], "^"+kv[1]+"$").Once(),
+			sw.EXPECT().Command("git", slices.Concat(foreachArgs, []any{"git", "config", kv[0], kv[1]})...).Once(),
+			sw.EXPECT().EndIf().Once(),
+		)
+	}
+}
+
 func TestAbstractShell_writeLFSPullCmd(t *testing.T) {
 	tests := map[string]struct {
 		lfsPullFlags         string
@@ -1961,6 +1987,7 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 		GitCleanFlags           string
 		GitSubmoduleUpdateFlags string
 		GitLFSPullFlags         string
+		CleanGitConfig          *bool
 		ExpectedNoticeArgs      []any
 		ExpectedGitUpdateFlags  []any
 		ExpectedGitForEachFlags []any
@@ -2028,6 +2055,13 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 			ExpectedGitCleanFlags:   []string{"-ffdx"},
 			ExpectedGitLFSPullFlags: []any{"--exclude=large/**", "--include=*.bin"},
 		},
+		"with clean_git_config disabled": {
+			Recursive:             false,
+			Depth:                 0,
+			CleanGitConfig:        &[]bool{false}[0],
+			ExpectedNoticeArgs:    []any{"Updating/initializing submodules..."},
+			ExpectedGitCleanFlags: []string{"-ffdx"},
+		},
 	}
 
 	for _, useJobTokenFromEnv := range []bool{true, false} {
@@ -2080,6 +2114,10 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 						mockWriter.EXPECT().EndIf().Once(),
 					)
 
+					if tc.CleanGitConfig == nil || *tc.CleanGitConfig {
+						expectProbedGitConfigCopy(mockWriter, expectedGitForEachArgsFn())
+					}
+
 					mockWriter.EXPECT().IfCmdWithOutputArgExpand("git", slices.Concat(withExplicitSubmoduleCreds(), []any{"submodule", "update", "--init"}, tc.ExpectedGitUpdateFlags)...).Once()
 					{ //nolint:gocritic
 						// if branch ...
@@ -2100,6 +2138,10 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 					mockWriter.EXPECT().EndIf().Once()
 
 					expectSubmoduleCleanCommand()
+
+					if tc.CleanGitConfig == nil || *tc.CleanGitConfig {
+						expectProbedGitConfigCopy(mockWriter, expectedGitForEachArgsFn())
+					}
 
 					mockWriter.EXPECT().Noticef("Configuring submodules to use parent git credentials...").Once()
 					mockWriter.EXPECT().EnvVariableKey("GLR_EXT_GIT_CONFIG_PATH").Return("$GLR_EXT_GIT_CONFIG_PATH").Once()
@@ -2137,6 +2179,7 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 							Runner: &common.RunnerConfig{
 								RunnerCredentials: common.RunnerCredentials{URL: exampleBaseURL},
 								RunnerSettings: common.RunnerSettings{
+									CleanGitConfig: tc.CleanGitConfig,
 									FeatureFlags: map[string]bool{
 										featureflags.GitURLsWithoutTokens: useJobTokenFromEnv,
 									},
@@ -3470,6 +3513,7 @@ func TestAbstractShell_writeSubmoduleUpdateCmdPath(t *testing.T) {
 						mockWriter.EXPECT().Command("git", submoduleCommand(test.paths, "submodule", "sync")...).Once(),
 						mockWriter.EXPECT().EndIf().Once(),
 					)
+					expectProbedGitConfigCopy(mockWriter, []any{"submodule", "foreach"})
 
 					mockWriter.EXPECT().Command("git", submoduleCommand(test.paths, "submodule", "sync")...).Twice()
 
@@ -3487,6 +3531,7 @@ func TestAbstractShell_writeSubmoduleUpdateCmdPath(t *testing.T) {
 
 					mockWriter.EXPECT().Command("git", "submodule", "foreach", "git", "clean", "-ffdx").Once()
 					mockWriter.EXPECT().Command("git", "submodule", "foreach", "git", "reset", "--hard").Once()
+					expectProbedGitConfigCopy(mockWriter, []any{"submodule", "foreach"})
 
 					mockWriter.EXPECT().Noticef("Configuring submodules to use parent git credentials...").Once()
 					mockWriter.EXPECT().EnvVariableKey("GLR_EXT_GIT_CONFIG_PATH").Return("$GLR_EXT_GIT_CONFIG_PATH").Once()
@@ -4652,7 +4697,11 @@ func TestAbstractShell_writeGitCleanup(t *testing.T) {
 								// ---- from writeRefspecFetchCmd
 								sw.EXPECT().Noticef("Fetching changes...").Once()
 
-								sw.EXPECT().Command("git", "init", "", "--template", templateDir).Once()
+								gitInit := sw.EXPECT().Command("git", "init", "", "--template", templateDir).Once()
+								if cleanGitConfig.expectGitConfigsToBeCleaned {
+									// a missing HEAD makes git init probe the settings that were removed with the config
+									mock.InOrder(append(expectGitHeadRemoval(sw, ""), gitInit)...)
+								}
 								sw.EXPECT().Cd("").Once()
 
 								sw.EXPECT().IfCmd("git", "remote", "add", "origin", "https://repo-url/some/repo")
