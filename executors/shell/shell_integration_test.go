@@ -5,6 +5,7 @@ package shell_test
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/go-version"
@@ -2719,7 +2721,44 @@ const (
 	// a repo with a mixed bag of submodules: relative, private, public
 	repoURLWithSubmodules = "https://gitlab.com/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/submodules/mixed-submodules-test"
 	repoShaWithSubmodules = "0a1093ff08de939dbd1625689d86deef18126a74"
+	// the private submodule of repoURLWithSubmodules
+	privateSubmoduleURL = "https://gitlab.com/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/submodules/private-project.git"
 )
+
+// logGitRequestIDs repeats a git ls-remote with HTTP tracing for each URL and logs only the status,
+// request ID and git error lines. The replay is a new request, so its request ID is not the ID of the
+// failed clone: it explains a rejection that repeats, such as a 403. The full curl trace is too large
+// for the job log on Windows.
+func logGitRequestIDs(t *testing.T, token string, repoURLs ...string) {
+	t.Helper()
+
+	for _, repoURL := range repoURLs {
+		u, err := url.Parse(repoURL)
+		if err != nil {
+			continue
+		}
+		u.User = url.UserPassword("gitlab-ci-token", token)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cmd := exec.CommandContext(ctx, "git", "-c", "credential.helper=", "-c", "credential.interactive=never", "ls-remote", u.String(), "HEAD")
+		cmd.Env = append(os.Environ(), "GIT_CURL_VERBOSE=1", "GIT_TERMINAL_PROMPT=0")
+		out, runErr := cmd.CombinedOutput()
+		cancel()
+
+		found := false
+		for _, line := range strings.Split(string(out), "\n") {
+			lower := strings.ToLower(line)
+			if strings.Contains(lower, "x-request-id") || strings.Contains(lower, "recv header: http/") ||
+				strings.HasPrefix(lower, "remote:") || strings.HasPrefix(lower, "fatal:") {
+				found = true
+				t.Logf("%s: %s", u.Redacted(), strings.TrimSpace(line))
+			}
+		}
+		if !found {
+			t.Logf("%s: no status or request ID line in the git ls-remote trace, error: %v", u.Redacted(), runErr)
+		}
+	}
+}
 
 func TestCredSetup(t *testing.T) {
 	const (
@@ -2961,6 +3000,11 @@ func TestCredSetup(t *testing.T) {
 						jobResponse.GitInfo.RepoURL = repoURLWithSubmodules
 						jobResponse.GitInfo.Sha = repoShaWithSubmodules
 						token, _ := buildtest.InjectJobTokenFromEnv(t, &jobResponse)
+						t.Cleanup(func() {
+							if t.Failed() {
+								logGitRequestIDs(t, token, repoURLWithSubmodules, privateSubmoduleURL)
+							}
+						})
 
 						jobResponse.Hooks = append(jobResponse.Hooks, spec.Hook{
 							Name: spec.HookPreGetSourcesScript,
@@ -2983,8 +3027,8 @@ func TestCredSetup(t *testing.T) {
 
 						jobResponse.Variables = append(jobResponse.Variables,
 							// Always emitted so trace data is in the log when an integration test fails.
+							// GIT_CURL_VERBOSE is left out: its header dump filled the 4 MB job log limit on Windows.
 							spec.Variable{Key: "GIT_TRACE", Value: "1"},
-							spec.Variable{Key: "GIT_CURL_VERBOSE", Value: "1"},
 							spec.Variable{Key: "GIT_TRANSFER_TRACE", Value: "1"},
 							// CI_DEBUG_TRACE causes shell tracing which can corrupt git config output with -race
 							// spec.Variable{Key: "CI_DEBUG_TRACE", Value: "1"},
