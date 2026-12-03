@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/kardianos/service"
@@ -93,4 +94,25 @@ func TestInstallGeneratedSystemdUnitContainsReload(t *testing.T) {
 
 	assert.Contains(t, string(content), `ExecReload=/bin/kill -HUP "$MAINPID"`)
 	assert.Contains(t, string(content), "Restart=always")
+}
+
+func TestInstallGeneratedSystemdUnitIgnoresUmask(t *testing.T) {
+	forceSystemdPlatform(t)
+	stubSystemctl(t)
+	t.Setenv("HOME", t.TempDir())
+
+	oldUmask := syscall.Umask(0o027)
+	defer syscall.Umask(oldUmask)
+
+	ctx := newServiceCliContext(t)
+	ctx.Command.Name = "install"
+
+	s, err := service_helpers.New(&NullService{}, createServiceConfig(ctx))
+	require.NoError(t, err)
+
+	require.NoError(t, s.Install())
+
+	info, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".config/systemd/user", defaultServiceName+".service"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
 }
