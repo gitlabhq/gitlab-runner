@@ -556,7 +556,11 @@ var flags = []FeatureFlag{
 		Description: "When enabled, the fastzip archiver writes entries in sorted order instead of the order " +
 			"in which their compression finishes, so archiving unchanged files again produces an identical archive. " +
 			"A retried artifact upload then has the same checksum as the stored artifact, and GitLab accepts it " +
-			"instead of failing the job. Peak archiver memory can double, and archiving many small files can be slower.",
+			"instead of failing the job. By default, artifact uploads compress one file at a time, which is already " +
+			"in order, so for artifacts the flag has an effect only when `FASTZIP_ARCHIVER_CONCURRENCY` is more than 1. " +
+			"The flag also applies to `zip` and `zipzstd` cache archives, but not `tarzstd`. Where the flag has an " +
+			"effect, peak archiver memory can double, and archiving many small files can be slower. Caches don't " +
+			"need a stable order, so for caches the flag only adds these costs.",
 	},
 }
 
