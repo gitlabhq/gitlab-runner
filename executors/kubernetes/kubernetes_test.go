@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	osexec "os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -12349,6 +12350,75 @@ func TestPodResourcesReference(t *testing.T) {
 				configurationOverwrites: tt.overwrites,
 			}
 			assert.Equal(t, tt.expected, e.podResourcesReference())
+		})
+	}
+}
+
+func TestStageCancellationScriptKillsStageChildren(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the cancellation script reads /proc")
+	}
+
+	tests := map[string]struct {
+		hideChildrenFile bool
+	}{
+		"children file present": {},
+		// Simulates a kernel without CONFIG_PROC_CHILDREN.
+		// See: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39713
+		"children file missing": {hideChildrenFile: true},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			e := newExecutor()
+			e.ExecutorOptions.Shell.Shell = "bash"
+
+			// A unique stage name keeps the script from matching other processes on the host.
+			stage := fmt.Sprintf("cancel_test_%d", os.Getpid())
+			dir := t.TempDir()
+			pidFile := filepath.Join(dir, "pid")
+			script := filepath.Join(dir, e.scriptName(stage))
+			require.NoError(t, os.WriteFile(script, []byte("sleep 300 & echo $! > "+pidFile+"\nwait\n"), 0o600))
+
+			stageCmd := osexec.Command("sh", script)
+			require.NoError(t, stageCmd.Start())
+			exited := make(chan struct{})
+			go func() {
+				_ = stageCmd.Wait()
+				close(exited)
+			}()
+
+			var sleepPID int
+			require.Eventually(t, func() bool {
+				data, _ := os.ReadFile(pidFile)
+				sleepPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+				return sleepPID > 0
+			}, 10*time.Second, 50*time.Millisecond)
+			t.Cleanup(func() {
+				if p, err := os.FindProcess(sleepPID); err == nil {
+					_ = p.Kill()
+				}
+				_ = stageCmd.Process.Kill()
+			})
+
+			cancelCmd := osexec.Command("sh")
+			if tc.hideChildrenFile {
+				probe := fmt.Sprintf("mount -t tmpfs none /proc/%d/task", stageCmd.Process.Pid)
+				if err := osexec.Command("unshare", "--user", "--map-root-user", "--mount", "sh", "-c", probe).Run(); err != nil {
+					t.Skipf("cannot mount over /proc in an unprivileged namespace: %v", err)
+				}
+				mask := fmt.Sprintf("mount -t tmpfs none /proc/%d/task && exec sh", stageCmd.Process.Pid)
+				cancelCmd = osexec.Command("unshare", "--user", "--map-root-user", "--mount", "sh", "-c", mask)
+			}
+			cancelCmd.Stdin = strings.NewReader(e.stageCancellationScript(stage))
+			out, err := cancelCmd.CombinedOutput()
+			require.NoError(t, err, string(out))
+
+			select {
+			case <-exited:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the stage script's child was not terminated")
+			}
 		})
 	}
 }
