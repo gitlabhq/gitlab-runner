@@ -815,6 +815,25 @@
 - Go: Update module github.com/moby/moby/client to v0.5.1 [!7105](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7105)
 - Go: Update module github.com/in-toto/attestation to v1.2.0 [!7049](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7049)
 
+## v19.2.7 (2026-12-02)
+
+### Security fixes
+
+- Limit the output of job input expressions to 8 MiB per job for 19.2 [!8010](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8010)
+
+### Maintenance
+
+- Skip the docs:check Hugo build job on release tags [!8071](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8071)
+- Update base images to 0.0.68 for 19.2 [!8059](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8059)
+- Update step-runner from v0.39.0 to v0.46.0 with expression output limits for 19.2 [!7998](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7998)
+- Update Go, base images and Go modules for 19.2 with security fixes [!7912](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7912)
+- Update RUNNER_IMAGES_VERSION to 0.0.62 for 19.2 [!7852](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7852)
+- Update Go, base images and Go modules for 19.2 with security fixes [!7839](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7839)
+- Update base images to 0.0.67 for 19.2 [!8043](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8043)
+- Warn when a job uses the alpine3.21 helper image flavor [!8000](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8000)
+- Update base images to 0.0.65 for 19.2 [!7992](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7992)
+- Update golang.org/x/crypto to the openpgp carve-out commit for 19.2 [!7975](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7975)
+
 ## v19.2.6 (2026-09-15)
 
 ### Maintenance
