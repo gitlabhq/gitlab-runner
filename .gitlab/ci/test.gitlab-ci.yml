@@ -64,6 +64,8 @@ unit test:
 .with outer token:
   variables:
     OUTER_CI_JOB_TOKEN: ${CI_JOB_TOKEN}
+    OUTER_CI_JOB_URL: ${CI_JOB_URL}
+    OUTER_CI_PROJECT_PATH: ${CI_PROJECT_PATH}
 
 integration test:
   extends:
@@ -283,13 +285,16 @@ fuzz variable mask:
     - New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
       -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
     - $ProgressPreference = 'SilentlyContinue'
-    - (Measure-Command { curl -o golang-windows-amd64.zip $env:RUNNER_IMAGES_WINDOWS_GO_URL }).TotalSeconds
+    - Write-Host ("Go download took {0}s" -f [math]::Round((Measure-Command { curl -o golang-windows-amd64.zip $env:RUNNER_IMAGES_WINDOWS_GO_URL }).TotalSeconds))
     - if (Test-Path "C:\Program Files\Go") { Remove-Item -Path "C:\Program Files\Go" -Recurse -Force }
     - New-Item -Path "C:\Program Files\Go" -ItemType Directory > $null
-    - (Measure-Command { 7z x .\golang-windows-amd64.zip -o"C:\Program Files\Go" }).TotalSeconds
+    - Write-Host ("Go extract took {0}s" -f [math]::Round((Measure-Command { 7z x .\golang-windows-amd64.zip -o"C:\Program Files\Go" }).TotalSeconds))
     - rm golang-windows-amd64.zip
     - $env:Path = "C:\Program Files\Go\bin;$env:Path"
     - go version
+    - git --version
+    - cmd /c "git credential-manager --version 2>&1 & exit 0"
+    - Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n="UsedGB";e={[math]::Round($_.Used/1GB,1)}}, @{n="FreeGB";e={[math]::Round($_.Free/1GB,1)}} | Out-String | Write-Host
     - echo $env:GOCACHE
     - go env GOCACHE
     - go install gitlab.com/gitlab-org/ci-cd/runner-tools/splitic@latest
@@ -298,7 +303,18 @@ fuzz variable mask:
     - |
       if ($env:CI_JOB_STATUS -eq 'failed') {
         $ErrorActionPreference = 'Continue'
-        Write-Host "Job failed. Host state follows."
+        Write-Host "Job failed. Failed tests and host state follow."
+        $quarantined = @(Get-Content "ci/.test-failures.$env:WINDOWS_VERSION.txt" -ErrorAction SilentlyContinue)
+        $failed = @(Get-ChildItem .splitic -Filter 'junit_*.xml' -ErrorAction SilentlyContinue | ForEach-Object {
+          $cases = @(([xml](Get-Content -Raw $_.FullName)).SelectNodes('//testcase'))
+          $passed = @($cases | Where-Object { -not $_.failure } | ForEach-Object { "$($_.classname) $($_.name)" })
+          $cases | Where-Object { $_.failure -and $_.name -notin $quarantined } |
+            ForEach-Object { "$($_.classname) $($_.name)" } | Where-Object { $_ -notin $passed }
+        } | Sort-Object -Unique)
+        if ($failed.Count -eq 0) {
+          Write-Host "No failed test case in the junit report. A test timeout or panic, a step before the tests, or a job timeout leaves none: search this log for 'panic:' and for the first error."
+        }
+        $failed | Select-Object -First 50 | ForEach-Object { Write-Host "FAILED $_" }
         $os = Get-CimInstance Win32_OperatingSystem
         Write-Host ("Memory MB: free {0} of {1}. Last boot: {2}" -f [math]::Round($os.FreePhysicalMemory / 1KB), [math]::Round($os.TotalVisibleMemorySize / 1KB), $os.LastBootUpTime)
         if ($env:CI_JOB_STARTED_AT) {
