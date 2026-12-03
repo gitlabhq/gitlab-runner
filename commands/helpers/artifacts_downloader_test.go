@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -94,9 +93,6 @@ func TestArtifactsDownloader(t *testing.T) {
 	removeHook := helpers.MakeFatalToPanic()
 	defer removeHook()
 
-	// ensure clean state
-	os.Remove(artifactsTestArchivedFile)
-
 	for testName, testCase := range testCases {
 		OnEachZipArchiver(t, func(t *testing.T) {
 			t.Run(testName, func(t *testing.T) {
@@ -113,8 +109,7 @@ func TestArtifactsDownloader(t *testing.T) {
 					StagingDir: testCase.stagingDir,
 				}
 
-				// file is cleaned after running test
-				defer os.Remove(artifactsTestArchivedFile)
+				cdTempDir(t)
 
 				if testCase.expectedSuccess {
 					require.NotPanics(t, func() {
@@ -151,7 +146,7 @@ func Test_URFavArgParsing(t *testing.T) {
 
 	jobToken := "-Abajdbajdbajb"
 
-	defer os.Remove("foo.txt")
+	cdTempDir(t)
 
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, jobToken, r.Header.Get("Job-Token"))

@@ -203,6 +203,8 @@ func testServeCache(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestCacheExtractorRemoteServerNotFound(t *testing.T) {
+	cdTempDir(t)
+
 	ts := httptest.NewServer(http.HandlerFunc(testServeCache))
 	defer ts.Close()
 
@@ -221,6 +223,8 @@ func TestCacheExtractorRemoteServerNotFound(t *testing.T) {
 }
 
 func TestCacheExtractorRemoteServerTimedOut(t *testing.T) {
+	cdTempDir(t)
+
 	ts := httptest.NewServer(http.HandlerFunc(testServeCache))
 	defer ts.Close()
 
@@ -306,6 +310,8 @@ func TestCacheExtractorRemoteServer(t *testing.T) {
 }
 
 func TestCacheExtractorRemoteServerFailOnInvalidServer(t *testing.T) {
+	cdTempDir(t)
+
 	removeHook := helpers.MakeWarningToPanic()
 	t.Cleanup(removeHook)
 
