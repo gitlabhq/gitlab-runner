@@ -149,7 +149,7 @@ func (s *commandExecutor) hasExistingContainer(containerType string, container *
 		return false
 	}
 
-	_, err := s.dockerConn.ContainerInspect(s.Context, container.ID)
+	_, err := s.dockerConn.ContainerInspect(s.GetContext(), container.ID)
 	if err == nil {
 		return true
 	}

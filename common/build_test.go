@@ -602,6 +602,71 @@ func TestBuildPrepareScriptTimeout(t *testing.T) {
 	assert.Contains(t, err.Error(), "exceeded timeout of 50ms")
 }
 
+type contextAwareMockExecutor struct {
+	*MockExecutor
+	contexts []context.Context
+}
+
+func (c *contextAwareMockExecutor) SetContext(ctx context.Context) {
+	c.contexts = append(c.contexts, ctx)
+}
+
+func TestBuildPrepareTimeoutDoesNotLeakToSubsequentStages(t *testing.T) {
+	mockExecutor := NewMockExecutor(t)
+	executor := &contextAwareMockExecutor{MockExecutor: mockExecutor}
+	provider := NewMockExecutorProvider(t)
+
+	provider.On("GetFeatures", mock.Anything).Return(nil).Once()
+	provider.On("Create").Return(executor).Once()
+
+	var prepareCtx context.Context
+	mockExecutor.On("Prepare", mock.Anything).Run(func(args mock.Arguments) {
+		options := args.Get(0).(ExecutorPrepareOptions)
+		prepareCtx = options.Context
+	}).Return(nil).Once()
+
+	mockExecutor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+	mockExecutor.On("Run", matchBuildStage(BuildStagePrepare)).Return(nil).Once()
+	mockExecutor.On("Run", matchBuildStage(BuildStageGetSources)).Return(func(cmd ExecutorCommand) error {
+		// Wait until prepareCtx has exceeded its deadline
+		<-prepareCtx.Done()
+		assert.ErrorIs(t, context.Cause(prepareCtx), ErrJobPrepareTimeout)
+		// Ensure cmd.Context is still valid (not cancelled)
+		assert.NoError(t, cmd.Context.Err())
+		// Ensure executor's latest context is still valid (not cancelled)
+		require.NotEmpty(t, executor.contexts)
+		latestCtx := executor.contexts[len(executor.contexts)-1]
+		assert.NoError(t, latestCtx.Err())
+		assert.NotEqual(t, prepareCtx, latestCtx)
+		return nil
+	}).Once()
+	mockExecutor.On("Run", mock.Anything).Return(nil)
+	mockExecutor.On("Finish", mock.Anything).Once()
+	mockExecutor.On("Cleanup").Once()
+
+	cfg := &RunnerConfig{
+		RunnerSettings: RunnerSettings{
+			Executor:       t.Name(),
+			PrepareTimeout: new(10 * time.Millisecond),
+		},
+	}
+
+	res, err := GetSuccessfulBuild()
+	require.NoError(t, err)
+	build, err := NewBuild(res, cfg, nil, nil, provider)
+	require.NoError(t, err)
+
+	err = build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
+	assert.NoError(t, err)
+
+	// Verify SetContext was called and the context passed was NOT the expired prepareCtx
+	require.NotEmpty(t, executor.contexts)
+	for _, ctx := range executor.contexts {
+		assert.NotEqual(t, prepareCtx, ctx)
+		assert.NotErrorIs(t, context.Cause(ctx), ErrJobPrepareTimeout)
+	}
+}
+
 func TestBuildPrepareErrorNotMistakenForTimeout(t *testing.T) {
 	PreparationRetryInterval = 0
 

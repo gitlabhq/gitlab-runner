@@ -3,10 +3,12 @@
 package machine
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
@@ -131,6 +133,37 @@ type mockDockerExecutor struct {
 	*common.MockExecutor
 	*terminal.MockInteractiveTerminal
 	*steps.MockConnector
+}
+
+// contextSetterExecutor composes MockExecutor with a ContextSetter that
+// records the context it receives, since MockExecutor does not implement it.
+type contextSetterExecutor struct {
+	*common.MockExecutor
+	gotCtx context.Context
+}
+
+func (c *contextSetterExecutor) SetContext(ctx context.Context) { c.gotCtx = ctx }
+
+func TestMachineExecutor_SetContext_ForwardsToInnerExecutor(t *testing.T) {
+	inner := &contextSetterExecutor{MockExecutor: common.NewMockExecutor(t)}
+	e := &machineExecutor{executor: inner}
+
+	_, ok := common.Executor(e).(common.ContextSetter)
+	require.True(t, ok, "machineExecutor must implement common.ContextSetter")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	e.SetContext(ctx)
+
+	assert.Same(t, ctx, inner.gotCtx)
+}
+
+func TestMachineExecutor_SetContext_NilInnerExecutor(t *testing.T) {
+	e := &machineExecutor{}
+
+	// must not panic when the inner executor hasn't been created yet
+	assert.NotPanics(t, func() { e.SetContext(t.Context()) })
 }
 
 func TestMachineExecutor_WithoutInteractiveTerminal(t *testing.T) {

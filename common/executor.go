@@ -91,6 +91,12 @@ type Executor interface {
 	SetCurrentStage(stage ExecutorStage)
 }
 
+// ContextSetter is an optional interface that executors can implement
+// to receive the build's execution context after preparation completes.
+type ContextSetter interface {
+	SetContext(ctx context.Context)
+}
+
 // SuspendableExecutor is implemented by executors that can preserve a job's
 // workload state across job boundaries.
 type SuspendableExecutor interface {

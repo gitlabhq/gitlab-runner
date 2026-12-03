@@ -166,3 +166,17 @@ func (e *AbstractExecutor) SetCurrentStage(stage common.ExecutorStage) {
 
 	e.currentStage = stage
 }
+
+func (e *AbstractExecutor) SetContext(ctx context.Context) {
+	e.stageLock.Lock()
+	defer e.stageLock.Unlock()
+
+	e.Context = ctx
+}
+
+func (e *AbstractExecutor) GetContext() context.Context {
+	e.stageLock.RLock()
+	defer e.stageLock.RUnlock()
+
+	return e.Context
+}

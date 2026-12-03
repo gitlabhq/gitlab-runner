@@ -41,6 +41,7 @@ var (
 	_ terminal.InteractiveTerminal = (*executor)(nil)
 	_ steps.Connector              = (*executor)(nil)
 	_ common.SuspendableExecutor   = (*executor)(nil)
+	_ common.ContextSetter         = (*executor)(nil)
 )
 
 type executor struct {
@@ -362,6 +363,14 @@ func (e *executor) TerminalConnect() (terminal.Conn, error) {
 	}
 
 	return nil, errors.New("executor does not have terminal")
+}
+
+// SetContext forwards the build context to the wrapped executor so the
+// prepare timeout does not bound stages after preparation.
+func (e *executor) SetContext(ctx context.Context) {
+	if cs, ok := e.Executor.(common.ContextSetter); ok {
+		cs.SetContext(ctx)
+	}
 }
 
 // validateEnvKey accepts a key issued by any manager of this runner's
