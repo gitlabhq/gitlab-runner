@@ -4603,19 +4603,13 @@ func expectSetupExternalGitConfig(w *MockShellWriter, extConfFile string, withCr
 }
 
 func expectFileCleanup(shellWriter *MockShellWriter, dir string, withSubmodules bool) {
-	files := []string{"index.lock", "shallow.lock", "HEAD.lock", "hooks/post-checkout", "config.lock"}
-
-	for _, f := range files {
-		shellWriter.EXPECT().RmFile(dir + "/" + f).Once()
-	}
+	shellWriter.EXPECT().RmFile(dir + "/hooks/post-checkout").Once()
 
 	if withSubmodules {
-		for _, f := range files {
-			shellWriter.EXPECT().RmFilesRecursive(dir+"/modules", filepath.Base(f)).Once()
-		}
+		shellWriter.EXPECT().RmFilesRecursive(dir+"/modules", "post-checkout").Once()
 	}
 
-	shellWriter.EXPECT().RmFilesRecursive(dir+"/refs", "*.lock").Once()
+	shellWriter.EXPECT().RmFilesRecursive(dir, "*.lock").Once()
 }
 
 func expectClearGitCredentials(shellWriter *MockShellWriter, remoteHost string) {

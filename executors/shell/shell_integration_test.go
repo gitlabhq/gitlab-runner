@@ -593,6 +593,32 @@ func TestBuildWithRefLock(t *testing.T) {
 	})
 }
 
+func TestBuildWithLeftoverLocksOutsideRefs(t *testing.T) {
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		successfulBuild, err := common.GetSuccessfulBuild()
+		assert.NoError(t, err)
+		build := newBuild(t, successfulBuild, shell)
+
+		err = buildtest.RunBuild(t, build)
+		assert.NoError(t, err)
+
+		// A leftover logs/HEAD.lock doesn't fail the fetch, but it fails every auto gc.
+		lockFiles := []string{"logs/HEAD.lock", "logs/refs/remotes/origin/main.lock", "gc.log.lock", "packed-refs.lock"}
+		for _, f := range lockFiles {
+			p := filepath.Join(build.BuildDir, ".git", f)
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0755))
+			require.NoError(t, os.WriteFile(p, []byte{}, 0644))
+		}
+		build.Job.AllowGitFetch = true
+
+		err = buildtest.RunBuild(t, build)
+		assert.NoError(t, err)
+		for _, f := range lockFiles {
+			assert.NoFileExists(t, filepath.Join(build.BuildDir, ".git", f))
+		}
+	})
+}
+
 func assertLFSFileDownloaded(t *testing.T, build *common.Build) {
 	lfsFilePath := filepath.Join(build.FullProjectDir(), "files", "lfs", "file_1.lfs")
 	info, err := os.Stat(lfsFilePath)

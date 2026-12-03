@@ -65,21 +65,14 @@ func (s Cleanup) cleanGitState(e *env.Env) {
 	projectDir := e.WorkingDir
 	dotGitDir := filepath.Join(projectDir, ".git")
 
-	lockFiles := []string{"index.lock", "shallow.lock", "HEAD.lock", "config.lock"}
-	for _, f := range lockFiles {
-		_ = os.Remove(filepath.Join(dotGitDir, f))
-	}
 	_ = os.Remove(filepath.Join(dotGitDir, "hooks", "post-checkout"))
 
 	if s.hasSubmodules() {
 		modulesDir := filepath.Join(dotGitDir, "modules")
-		for _, f := range lockFiles {
-			walkRemove(modulesDir, f, false)
-		}
 		walkRemove(modulesDir, "post-checkout", false)
 	}
 
-	walkRemove(filepath.Join(dotGitDir, "refs"), ".lock", true)
+	removeLockFiles(dotGitDir)
 
 	if !s.CleanGitConfig {
 		return
