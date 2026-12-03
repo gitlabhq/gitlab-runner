@@ -1270,10 +1270,12 @@ func (s *executor) stageCancellationScript(stage string) string {
 
 		// a filtration is made to only keep those related to the ongoing stage script name
 		// The subprocess of each PIDs is also retrieve if any.
+		// Children are matched on the PPID in /proc/<pid>/stat, because /proc/<pid>/task/<pid>/children
+		// needs CONFIG_PROC_CHILDREN. The PPID follows the last ")", as the command name can contain one.
 		return "kill -TERM $(for item in $(" + searchPIDs + " | grep -e '" +
 			s.scriptName(stage) +
-			" $' | awk '{print $1}'); do test -f /proc/${item}/task/${item}/children" +
-			" && cat /proc/${item}/task/${item}/children && echo; done) 2> /dev/null"
+			" $' | awk '{print $1}'); do cat /proc/[0-9]*/stat" +
+			" | awk -v ppid=\"${item}\" '{ pid = $1; sub(/.*[)] /, \"\"); if ($2 == ppid) print pid }'; done) 2> /dev/null"
 	}
 }
 
