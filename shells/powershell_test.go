@@ -3,11 +3,13 @@
 package shells
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -182,6 +184,118 @@ func TestPowershell_MkTmpDirOnUNCShare(t *testing.T) {
 	}
 
 	assert.Equal(t, expected, writer.String())
+}
+
+func TestPowershell_TmpFileWithWindowsBuildDir(t *testing.T) {
+	tests := map[string]struct {
+		buildsDir string
+		want      string
+	}{
+		"drive with backslashes":     {buildsDir: `C:\Users\jenkins\builds`, want: "C:/Users/jenkins/builds/group/project.tmp/gitlab_runner_env"},
+		"drive with forward slashes": {buildsDir: "C:/Users/jenkins/builds", want: "C:/Users/jenkins/builds/group/project.tmp/gitlab_runner_env"},
+		"lowercase drive":            {buildsDir: `d:\builds`, want: "d:/builds/group/project.tmp/gitlab_runner_env"},
+		"UNC share":                  {buildsDir: `\\server\share\builds`, want: "//server/share/builds/group/project.tmp/gitlab_runner_env"},
+		"relative":                   {buildsDir: "builds", want: "$CurrentDirectory/builds/group/project.tmp/gitlab_runner_env"},
+		"drive relative":             {buildsDir: "C:builds", want: "$CurrentDirectory/C:builds/group/project.tmp/gitlab_runner_env"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			// The same BuildDir that Build.StartBuild sets from builds_dir.
+			build := &common.Build{BuildDir: path.Join(tc.buildsDir, "group/project")}
+			writer := &PsWriter{TemporaryPath: build.TmpProjectDir(), EOL: "\n"}
+
+			assert.Equal(t, filepath.FromSlash(tc.want), writer.TmpFile("gitlab_runner_env"))
+		})
+	}
+}
+
+func TestPowershell_GenerateScriptWithWindowsBuildsDir(t *testing.T) {
+	if runtime.GOOS == OSWindows {
+		t.Skip("filepath.IsAbs recognizes Windows paths on a Windows host")
+	}
+
+	// A path that was made relative to $CurrentDirectory, or a temporary file
+	// path on a UNC share that lost one of its two leading separators.
+	brokenPath := regexp.MustCompile(`\$CurrentDirectory[\\/]+([a-zA-Z]:|server)|(^|[^/\\])/server/share/builds/group/project\.tmp`)
+
+	for _, shell := range []string{SNPwsh, SNPowershell} {
+		for name, tc := range map[string]struct{ buildsDir, wantTmpDir string }{
+			"drive": {buildsDir: `C:\Users\jenkins\builds`, wantTmpDir: `"C:/Users/jenkins/builds/group/project.tmp/`},
+			"UNC":   {buildsDir: `\\server\share\builds`, wantTmpDir: `"//server/share/builds/group/project.tmp/`},
+		} {
+			t.Run(shell+" "+name, func(t *testing.T) {
+				build := &common.Build{
+					Job: spec.Job{
+						GitInfo:   spec.GitInfo{Sha: "1234567890abcdef", RepoURL: "https://example.com/group/project.git"},
+						Variables: spec.Variables{{Key: "FILE_VAR", Value: "content", File: true}},
+						Steps: spec.Steps{
+							{Name: spec.StepNameScript, Script: spec.StepScript{"echo script"}},
+							{Name: spec.StepNameAfterScript, Script: spec.StepScript{"echo after_script"}},
+						},
+					},
+					BuildDir: path.Join(tc.buildsDir, "group/project"),
+					CacheDir: path.Join(tc.buildsDir, "cache"),
+					Runner: &common.RunnerConfig{
+						RunnerSettings: common.RunnerSettings{Executor: "virtualbox", Shell: shell},
+					},
+				}
+				info := common.ShellScriptInfo{Shell: shell, Build: build}
+
+				var all strings.Builder
+				for _, stage := range build.BuildStages() {
+					script, err := common.GetShell(shell).GenerateScript(t.Context(), stage, info)
+					if errors.Is(err, common.ErrSkipBuildStage) {
+						continue
+					}
+					require.NoError(t, err, stage)
+					assert.NotRegexp(t, brokenPath, script, stage)
+					all.WriteString(script)
+				}
+
+				assert.Contains(t, all.String(), tc.wantTmpDir)
+			})
+		}
+	}
+}
+
+func TestPowershell_isAbsPath(t *testing.T) {
+	tests := map[string]struct {
+		dir           string
+		want          bool
+		skipOnWindows bool
+	}{
+		"windows drive, forward slashes":   {dir: "C:/builds", want: true},
+		"windows drive, backslashes":       {dir: `C:\builds`, want: true},
+		"windows drive root":               {dir: "c:/", want: true},
+		"windows drive root, backslash":    {dir: `C:\`, want: true},
+		"windows UNC":                      {dir: `\\server\share`, want: true},
+		"windows UNC, forward slashes":     {dir: "//server/share", want: true},
+		"windows named pipe":               {dir: `\\.\pipe\name`, want: true},
+		"windows long path prefix":         {dir: `\\?\C:\builds`, want: true},
+		"windows drive relative":           {dir: "C:builds", want: false},
+		"windows drive only":               {dir: "C:", want: false},
+		"two separators only":              {dir: `\\`, want: false, skipOnWindows: true},
+		"three separators":                 {dir: `\\\builds`, want: false, skipOnWindows: true},
+		"digit before colon":               {dir: "1:/builds", want: false, skipOnWindows: true},
+		"non-ASCII letter before colon":    {dir: "Ä:/builds", want: false},
+		"leading space before drive":       {dir: " C:/builds", want: false},
+		"drive after a relative directory": {dir: "builds/C:/project", want: false},
+		"unix absolute":                    {dir: "/builds", want: runtime.GOOS != OSWindows},
+		"unix relative":                    {dir: "builds/project", want: false},
+		"unix relative, colon in name":     {dir: "a:b/builds", want: false},
+		"empty":                            {dir: "", want: false},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			if tc.skipOnWindows && runtime.GOOS == OSWindows {
+				t.Skip("filepath.IsAbs decides this case on a Windows host")
+			}
+
+			assert.Equal(t, tc.want, isAbsPath(tc.dir))
+		})
+	}
 }
 
 func TestPowershell_GetName(t *testing.T) {
@@ -864,6 +978,45 @@ func Test_PsWriter_isTmpFile(t *testing.T) {
 	}
 }
 
+func Test_PsWriter_VariableInWindowsTmpDir(t *testing.T) {
+	if runtime.GOOS == OSWindows {
+		t.Skip("filepath.IsAbs recognizes Windows paths on a Windows host")
+	}
+
+	tests := map[string]struct {
+		buildsDir   string
+		wantTmpFile string
+		otherPath   string
+	}{
+		"drive": {
+			buildsDir:   `C:\Users\jenkins\builds`,
+			wantTmpFile: "C:/Users/jenkins/builds/group/project.tmp/gitlab_runner_env",
+			otherPath:   "D:/Users/jenkins/builds/group/project.tmp/gitlab_runner_env",
+		},
+		"UNC": {
+			buildsDir:   `\\server\share\builds`,
+			wantTmpFile: "//server/share/builds/group/project.tmp/gitlab_runner_env",
+			otherPath:   "//other/share/builds/group/project.tmp/gitlab_runner_env",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			build := &common.Build{BuildDir: path.Join(tc.buildsDir, "group/project")}
+			writer := &PsWriter{TemporaryPath: build.TmpProjectDir(), EOL: "\n"}
+
+			tmpFile := writer.TmpFile("gitlab_runner_env")
+			require.Equal(t, tc.wantTmpFile, tmpFile)
+			assert.True(t, writer.isTmpFile(tmpFile))
+			assert.False(t, writer.isTmpFile(tc.otherPath))
+
+			writer.Variable(spec.Variable{Key: "GITLAB_ENV", Value: tmpFile})
+			assert.Contains(t, writer.String(), `${GITLAB_ENV}="`+tc.wantTmpFile+`"`)
+			assert.NotContains(t, writer.String(), "$CurrentDirectory")
+		})
+	}
+}
+
 func Test_PsWriter_cleanPath(t *testing.T) {
 	tests := map[string]struct {
 		path, wantLinux, wantWindows string
@@ -880,7 +1033,7 @@ func Test_PsWriter_cleanPath(t *testing.T) {
 		},
 		"absolute path with drive": {
 			path:        "C:/foo/bar/KEY",
-			wantLinux:   "$CurrentDirectory/C:/foo/bar/KEY",
+			wantLinux:   "C:/foo/bar/KEY",
 			wantWindows: "C:\\foo\\bar\\KEY",
 		},
 	}
@@ -922,7 +1075,7 @@ func Test_PsWriter_Variable(t *testing.T) {
 		"file var, absolute path with drive": {
 			variable:    spec.Variable{Key: "KEY", Value: "the secret", File: true},
 			writer:      PsWriter{TemporaryPath: "C:/foo/bar"},
-			wantLinux:   "$CurrentDirectory = (Resolve-Path ./).PathNew-Item -ItemType directory -Force -Path \"C:/foo/bar\" | out-null[System.IO.File]::WriteAllText(\"$CurrentDirectory/C:/foo/bar/KEY\", \"the secret\")${KEY}=\"$CurrentDirectory/C:/foo/bar/KEY\"${env:KEY}=${KEY}",
+			wantLinux:   "New-Item -ItemType directory -Force -Path \"C:/foo/bar\" | out-null[System.IO.File]::WriteAllText(\"C:/foo/bar/KEY\", \"the secret\")${KEY}=\"C:/foo/bar/KEY\"${env:KEY}=${KEY}",
 			wantWindows: "New-Item -ItemType directory -Force -Path \"C:\\foo\\bar\" | out-null[System.IO.File]::WriteAllText(\"C:\\foo\\bar\\KEY\", \"the secret\")${KEY}=\"C:\\foo\\bar\\KEY\"${env:KEY}=${KEY}",
 		},
 		"tmp file var, relative path": {

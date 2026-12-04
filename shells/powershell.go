@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -739,12 +740,27 @@ func (p *PsWriter) Absolute(dir string) string {
 		return dir
 	}
 
-	if filepath.IsAbs(dir) {
+	if isAbsPath(dir) {
 		return dir
 	}
 
 	p.Linef("$CurrentDirectory = (Resolve-Path .%s).Path", string(os.PathSeparator))
 	return p.Join("$CurrentDirectory", dir)
+}
+
+var (
+	// windowsDrivePath matches a path that starts with a drive (C:\ or C:/).
+	windowsDrivePath = regexp.MustCompile(`^[a-zA-Z]:[\\/]`)
+	// windowsUNCPath matches a path that starts with two separators, such as a
+	// UNC share (\\server or //server).
+	windowsUNCPath = regexp.MustCompile(`^[\\/]{2}[^\\/]`)
+)
+
+// isAbsPath reports whether dir is absolute on the Runner host or on Windows.
+// The script can run on a Windows machine that is not the Runner host, where
+// filepath.IsAbs does not recognize Windows paths.
+func isAbsPath(dir string) bool {
+	return filepath.IsAbs(dir) || windowsDrivePath.MatchString(dir) || windowsUNCPath.MatchString(dir)
 }
 
 func (p *PsWriter) Join(elem ...string) string {
@@ -754,7 +770,13 @@ func (p *PsWriter) Join(elem ...string) string {
 		return path.Join(elem...)
 	}
 
-	return filepath.Join(elem...)
+	joined := filepath.Join(elem...)
+	// On a non-Windows host filepath.Join cleans the "//" of a UNC path to "/".
+	if len(elem) > 0 && windowsUNCPath.MatchString(elem[0]) && !windowsUNCPath.MatchString(joined) {
+		return "/" + joined
+	}
+
+	return joined
 }
 
 func (p *PsWriter) Finish(trace bool) string {
