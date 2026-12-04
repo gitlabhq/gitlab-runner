@@ -1,0 +1,12 @@
+root = "."
+tmp_dir = ".tmp/air"
+
+[build]
+  cmd = 'make -B runner-bin-host && mkdir -p .tmp/caproni && cp "out/binaries/gitlab-runner-$(go env GOOS)-$(go env GOARCH)" .tmp/caproni/gitlab-runner.new && mv .tmp/caproni/gitlab-runner.new .tmp/caproni/gitlab-runner'
+  entrypoint = [".gitlab/caproni/run.sh"]
+  send_interrupt = true
+  kill_delay = "10s"
+  include_ext = ["go", "sh"]
+  include_file = ["go.mod", "go.sum"]
+  exclude_dir = [".tmp", "docs", "docs-locale", "magefiles", "out", "packaging", "tests", "node_modules"]
+  exclude_regex = ["_test.go"]
