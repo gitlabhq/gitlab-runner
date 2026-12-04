@@ -384,6 +384,41 @@ func TestAcquisitionRef_Prepare(t *testing.T) {
 	}
 }
 
+// TestAcquisitionRef_PrepareNestingDaemonUnreachable uses the real nesting
+// client, as it is gRPC that reports a failed dial as Unavailable.
+func TestAcquisitionRef_PrepareNestingDaemonUnreachable(t *testing.T) {
+	acq := mocks.NewAcquisition(t)
+	acq.EXPECT().WithContext(mock.Anything).Return(t.Context(), func() {}).Once()
+	acq.EXPECT().InstanceConnectInfo(mock.Anything).Return(fleetingprovider.ConnectInfo{}, nil).Once()
+	acq.EXPECT().Slot().Return(0).Once()
+	acq.EXPECT().HealthFailure().Return().Once()
+
+	fleetingDialer := fleetingmocks.NewClient(t)
+	fleetingDialer.EXPECT().Dial(mock.Anything, mock.Anything).Return(nil, errors.New("connection refused"))
+	fleetingDialer.EXPECT().Close().Return(nil).Once()
+
+	ref := newAcquisitionRef("test-key", false)
+	ref.acq = acq
+	ref.dialAcquisitionInstance = func(_ context.Context, _ fleetingprovider.ConnectInfo, _ connector.DialOptions) (connector.Client, error) {
+		return fleetingDialer, nil
+	}
+
+	logger, _ := test.NewNullLogger()
+	bl := buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{})
+
+	options := executorPrepareOptions("", "image", "unix:///nesting.sock", "")
+	options.Config.Autoscaler.VMIsolation.Enabled = true
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	c, err := ref.Prepare(ctx, bl, options)
+
+	assert.Nil(t, c)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.True(t, isInstanceUnavailable(err), "expected instanceUnavailableError, got %v", err)
+}
+
 func TestClientClose(t *testing.T) {
 	cleanupError := fmt.Errorf("cleanup error")
 	clientCloseError := fmt.Errorf("client close error")
