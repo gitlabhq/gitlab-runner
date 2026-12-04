@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"gitlab.com/gitlab-org/fleeting/fleeting/connector"
 	fleetingprovider "gitlab.com/gitlab-org/fleeting/fleeting/provider"
@@ -148,15 +150,36 @@ func (ref *acquisitionRef) Prepare(
 	if err != nil {
 		return nil, ref.classifyDialError(err)
 	}
-	ref.acq.HealthSuccess()
 	logger.Println(fmt.Sprintf("Instance %s connected", info.ID))
 
 	// if nesting is disabled, return a client for the host instance, for example VM Isolation and VM tunnel not needed
 	if !options.Config.Autoscaler.VMIsolation.Enabled {
+		ref.acq.HealthSuccess()
 		return &client{client: fleetingDialer, cleanup: nil}, nil
 	}
 
-	// Enforce VM Isolation by dialing nesting daemon with gRPC
+	client, err := ref.prepareNestingVM(ctx, logger, fleetingDialer, options)
+
+	// nesting answers Unavailable when it cannot free the slot's previous VM,
+	// and gRPC does when the daemon cannot be reached. Success resets
+	// taskscaler's consecutive failure count, so only one of the two is reported.
+	if status.Code(err) == codes.Unavailable {
+		ref.acq.HealthFailure()
+		return nil, &instanceUnavailableError{err: err}
+	}
+	ref.acq.HealthSuccess()
+
+	return client, err
+}
+
+// prepareNestingVM enforces VM isolation by creating a nesting VM on the
+// instance behind fleetingDialer, which it closes on failure.
+func (ref *acquisitionRef) prepareNestingVM(
+	ctx context.Context,
+	logger buildlogger.Logger,
+	fleetingDialer connector.Client,
+	options common.ExecutorPrepareOptions,
+) (executors.Client, error) {
 	logger.Println("Enforcing VM Isolation")
 	nc, conn, err := ref.connectNesting(options.Config.Autoscaler.VMIsolation.NestingHost, logger, fleetingDialer)
 	if err != nil {
@@ -369,9 +392,10 @@ func dialWithCancelCheck(
 }
 
 // instanceUnavailableError marks a Prepare failure caused by the acquired
-// instance itself (its connect info could not be fetched or it could not be
-// dialed). Retrying the same acquisition cannot succeed, so the autoscaler
-// executor drops it and acquires another instance on the next attempt.
+// instance itself (its connect info could not be fetched, it could not be
+// dialed, or its nesting daemon could not provide a VM). Retrying the same
+// acquisition cannot succeed, so the autoscaler executor drops it and
+// acquires another instance on the next attempt.
 type instanceUnavailableError struct {
 	err error
 }

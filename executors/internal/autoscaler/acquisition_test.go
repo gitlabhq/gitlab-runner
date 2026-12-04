@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"gitlab.com/gitlab-org/fleeting/fleeting/connector"
 	fleetingmocks "gitlab.com/gitlab-org/fleeting/fleeting/connector/mocks"
@@ -60,6 +62,8 @@ func TestAcquisitionRef_Prepare(t *testing.T) {
 	// sshAuthErr simulates a failed SSH authentication attempt. It is deliberately
 	// not a net.Error so it is classified as a config error, not an instance failure.
 	sshAuthErr := errors.New("ssh: handshake failed: ssh: unable to authenticate, attempted methods [none], no supported methods remain")
+
+	nestingUnavailableErr := status.Error(codes.Unavailable, "clearing slot: stopping vm: vm did not stop in time")
 
 	// keyParseErr simulates ssh.ParsePrivateKey failing on a bad key. Same class.
 	keyParseErr := errors.New("ssh: cannot decode encrypted private keys")
@@ -208,6 +212,22 @@ func TestAcquisitionRef_Prepare(t *testing.T) {
 			expectedNestingImage:                testNestingCfgImageName,
 			expectedError:                       assert.AnError,
 		},
+		// nesting answers Unavailable when it cannot free the slot's previous VM,
+		// and gRPC does when the daemon cannot be reached: the instance cannot
+		// give this job a VM, however healthy the dial looked.
+		"nesting unavailable when creating nesting VM": {
+			vmIsolationEnabled:                  true,
+			nestingCfgImage:                     testNestingCfgImageName,
+			dialAcquisitionInstanceCallExpected: true,
+			mockDialerClose:                     true,
+			mockNestingClientCreate:             true,
+			nestingCreateErr:                    nestingUnavailableErr,
+			expectedNestingConnCloseCall:        true,
+			expectedNestingImage:                testNestingCfgImageName,
+			expectedError:                       nestingUnavailableErr,
+			expectHealthFailure:                 true,
+			expectInstanceUnavailable:           true,
+		},
 		"Error when dialing tunnel": {
 			vmIsolationEnabled:                  true,
 			jobImage:                            testBuildImageName,
@@ -335,8 +355,8 @@ func TestAcquisitionRef_Prepare(t *testing.T) {
 				if tc.expectHealthFailure {
 					acq.EXPECT().HealthFailure().Return().Once()
 				}
-				// a successful dial proves the instance is reachable
-				if tc.dialAcquisitionInstanceCallExpected && tc.dialAcquisitionInstanceErr == nil {
+				// a successful dial proves the instance is reachable, unless nesting then proves it unusable
+				if tc.dialAcquisitionInstanceCallExpected && tc.dialAcquisitionInstanceErr == nil && !tc.expectHealthFailure {
 					acq.EXPECT().HealthSuccess().Return().Once()
 				}
 				if tc.vmIsolationEnabled && tc.mockNestingClientCreate {
