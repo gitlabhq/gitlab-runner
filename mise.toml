@@ -1,4 +1,5 @@
 [tools]
+air = "1.67.3"
 golang = "1.26.11"
 golangci-lint = "2.15.0"
 hadolint = "2.15.1"
