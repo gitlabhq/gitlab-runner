@@ -99,6 +99,9 @@ MR description, list of changes, or diff which would give more context.
 Please make the title clear, concise and informative. A title of `Fixes bug` would not be
 acceptable, while `Fix timestamp in docker executor job output` would be acceptable.
 
+Write the title as a plain imperative sentence, without a prefix such as `fix:` or `docs:`.
+The changelog section comes from the Merge Request's labels.
+
 ### Workflow labels
 
 We have some additional labels plus those defined in [gitlab-ce workflow labels](https://docs.gitlab.com/development/contributing/issue_workflow/)
