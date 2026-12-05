@@ -43,7 +43,7 @@ using one `Environment=key=value` line for each variable to export.
 
 For example:
 
-```toml
+```ini
 [Service]
 Environment=GOOGLE_APPLICATION_CREDENTIALS=/etc/gitlab-runner/gce-credentials.json
 ```
@@ -86,7 +86,7 @@ For runners that use systemd, create
 `/etc/systemd/system/gitlab-runner.service.d/kill.conf` with the following
 content:
 
-```toml
+```ini
 [Service]
 KillMode=mixed
 TimeoutStopSec=7200
