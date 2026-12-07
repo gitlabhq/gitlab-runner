@@ -183,3 +183,16 @@ func TestGzipSanitization(t *testing.T) {
 		})
 	}
 }
+
+func TestGzipCreateCloseError(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "file.txt")
+	require.NoError(t, os.WriteFile(filePath, testGzipFileContent, 0o644))
+
+	var baseline bytes.Buffer
+	require.NoError(t, CreateGzipArchive(&baseline, []string{filePath}))
+
+	w := &failAfterWriter{limit: baseline.Len() - 1}
+	err := CreateGzipArchive(w, []string{filePath})
+	require.ErrorContains(t, err, "write failed")
+}

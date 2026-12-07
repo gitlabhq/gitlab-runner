@@ -5,7 +5,9 @@ package archives
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -197,4 +199,29 @@ func TestZipCreateWithGitPath(t *testing.T) {
 		assert.Equal(t, expectedMode, archive.File[1].Mode().Perm())
 		assert.NotEmpty(t, archive.File[1].Extra)
 	})
+}
+
+type failAfterWriter struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.limit {
+		return 0, errors.New("write failed")
+	}
+	return w.buf.Write(p)
+}
+
+func TestZipCreateCloseError(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "file.txt")
+	require.NoError(t, os.WriteFile(filePath, testZipFileContent, 0o644))
+
+	var baseline bytes.Buffer
+	require.NoError(t, CreateZipArchive(&baseline, []string{filePath}))
+
+	w := &failAfterWriter{limit: baseline.Len() - 1}
+	err := CreateZipArchive(w, []string{filePath})
+	require.ErrorContains(t, err, "write failed")
 }
