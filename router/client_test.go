@@ -916,3 +916,35 @@ func (s *mockRouterServer) GetJob(ctx context.Context, req *rpc.GetJobRequest) (
 		JobResponse: []byte(fakeJobResponse),
 	}, nil
 }
+
+func TestParseJobResponse_JobScopedRunnerToken(t *testing.T) {
+	tests := map[string]struct {
+		jobResponse   string
+		expectedToken string
+	}{
+		"token issued": {
+			jobResponse:   `{"id":1223,"job_scoped_runner_token":"gljsrt-test"}`,
+			expectedToken: "gljsrt-test",
+		},
+		"token absent": {
+			jobResponse: fakeJobResponse,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			job, healthy := parseJobResponse(
+				&rpc.GetJobResponse{JobResponse: []byte(tc.jobResponse)},
+				metadata.MD{},
+				&common.RouterDiscovery{},
+				responseRequestID,
+				common.RunnerConfig{},
+			)
+
+			require.True(t, healthy)
+			require.NotNil(t, job)
+			assert.EqualValues(t, 1223, job.ID)
+			assert.Equal(t, tc.expectedToken, job.JobScopedRunnerToken)
+		})
+	}
+}

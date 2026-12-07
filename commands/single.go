@@ -107,9 +107,10 @@ func (r *RunSingleCommand) processBuild(data common.ExecutorData, abortSignal ch
 	}
 
 	jobCredentials := &common.JobCredentials{
-		ID:     jobData.ID,
-		JobURL: jobData.JobURL(),
-		Token:  jobData.Token,
+		ID:                   jobData.ID,
+		JobURL:               jobData.JobURL(),
+		Token:                jobData.Token,
+		JobScopedRunnerToken: jobData.JobScopedRunnerToken,
 	}
 
 	trace, err := r.network.ProcessJob(r.RunnerConfig, jobCredentials)

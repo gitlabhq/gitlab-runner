@@ -216,6 +216,7 @@ type FeaturesInfo struct {
 	NativeStepsIntegration  bool `json:"native_steps_integration"`
 	TwoPhaseJobCommit       bool `json:"two_phase_job_commit"`
 	JobInputs               bool `json:"job_inputs"`
+	JobScopedRunnerToken    bool `json:"job_scoped_runner_token"`
 
 	// NativeStepsViaConcreteOnly marks executors that run native steps solely
 	// through the concrete whole-job path, so a native-steps job without
@@ -338,6 +339,10 @@ type JobCredentials struct {
 	TLSCertFile string `long:"tls-cert-file" env:"CI_SERVER_TLS_CERT_FILE" description:"File containing certificate for TLS client auth with runner when using HTTPS"`
 	TLSKeyFile  string `long:"tls-key-file" env:"CI_SERVER_TLS_KEY_FILE" description:"File containing private key for TLS client auth with runner when using HTTPS"`
 	AllowHTTP2  *bool  `long:"allow-http2" env:"RUNNER_ALLOW_HTTP2" description:"Enable or disable HTTP/2 for GitLab API requests. Disabled by default."`
+
+	// JobScopedRunnerToken authenticates only job update and trace calls. Like JobURL,
+	// it has no long/env tags, so the helper commands can't take it.
+	JobScopedRunnerToken string
 }
 
 func (j *JobCredentials) GetURL() string {
