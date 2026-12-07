@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2751,6 +2752,9 @@ const (
 	privateSubmoduleURL = "https://gitlab.com/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/submodules/private-project.git"
 )
 
+// requestIDsOnce limits the replay to the first failing subtest of a test run.
+var requestIDsOnce sync.Once
+
 // logGitRequestIDs repeats a git ls-remote with HTTP tracing for each URL and logs only the status,
 // request ID and git error lines. The replay is a new request, so its request ID is not the ID of the
 // failed clone: it explains a rejection that repeats, such as a 403. The full curl trace is too large
@@ -2768,6 +2772,8 @@ func logGitRequestIDs(t *testing.T, token string, repoURLs ...string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		cmd := exec.CommandContext(ctx, "git", "-c", "credential.helper=", "-c", "credential.interactive=never", "ls-remote", u.String(), "HEAD")
 		cmd.Env = append(os.Environ(), "GIT_CURL_VERBOSE=1", "GIT_TERMINAL_PROMPT=0")
+		// git-remote-https keeps the output pipe open after git is killed.
+		cmd.WaitDelay = 5 * time.Second
 		out, runErr := cmd.CombinedOutput()
 		cancel()
 
@@ -3028,7 +3034,9 @@ func TestCredSetup(t *testing.T) {
 						token, _ := buildtest.InjectJobTokenFromEnv(t, &jobResponse)
 						t.Cleanup(func() {
 							if t.Failed() {
-								logGitRequestIDs(t, token, repoURLWithSubmodules, privateSubmoduleURL)
+								requestIDsOnce.Do(func() {
+									logGitRequestIDs(t, token, repoURLWithSubmodules, privateSubmoduleURL)
+								})
 							}
 						})
 
