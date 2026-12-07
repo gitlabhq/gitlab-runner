@@ -601,7 +601,7 @@ func (_c *mockPrometheusAPI_FormatQuery_Call) RunAndReturn(run func(ctx context.
 }
 
 // LabelNames provides a mock function for the type mockPrometheusAPI
-func (_mock *mockPrometheusAPI) LabelNames(ctx context.Context, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) (model.LabelNames, v1.Warnings, error) {
+func (_mock *mockPrometheusAPI) LabelNames(ctx context.Context, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) (model.LabelNames, v1.Warnings, v1.Infos, error) {
 	// v1.Option
 	_va := make([]interface{}, len(opts))
 	for _i := range opts {
@@ -618,8 +618,9 @@ func (_mock *mockPrometheusAPI) LabelNames(ctx context.Context, matches []string
 
 	var r0 model.LabelNames
 	var r1 v1.Warnings
-	var r2 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) (model.LabelNames, v1.Warnings, error)); ok {
+	var r2 v1.Infos
+	var r3 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) (model.LabelNames, v1.Warnings, v1.Infos, error)); ok {
 		return returnFunc(ctx, matches, startTime, endTime, opts...)
 	}
 	if returnFunc, ok := ret.Get(0).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) model.LabelNames); ok {
@@ -636,12 +637,19 @@ func (_mock *mockPrometheusAPI) LabelNames(ctx context.Context, matches []string
 			r1 = ret.Get(1).(v1.Warnings)
 		}
 	}
-	if returnFunc, ok := ret.Get(2).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) error); ok {
+	if returnFunc, ok := ret.Get(2).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) v1.Infos); ok {
 		r2 = returnFunc(ctx, matches, startTime, endTime, opts...)
 	} else {
-		r2 = ret.Error(2)
+		if ret.Get(2) != nil {
+			r2 = ret.Get(2).(v1.Infos)
+		}
 	}
-	return r0, r1, r2
+	if returnFunc, ok := ret.Get(3).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) error); ok {
+		r3 = returnFunc(ctx, matches, startTime, endTime, opts...)
+	} else {
+		r3 = ret.Error(3)
+	}
+	return r0, r1, r2, r3
 }
 
 // mockPrometheusAPI_LabelNames_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'LabelNames'
@@ -697,18 +705,18 @@ func (_c *mockPrometheusAPI_LabelNames_Call) Run(run func(ctx context.Context, m
 	return _c
 }
 
-func (_c *mockPrometheusAPI_LabelNames_Call) Return(labelNames model.LabelNames, warnings v1.Warnings, err error) *mockPrometheusAPI_LabelNames_Call {
-	_c.Call.Return(labelNames, warnings, err)
+func (_c *mockPrometheusAPI_LabelNames_Call) Return(labelNames model.LabelNames, warnings v1.Warnings, infos v1.Infos, err error) *mockPrometheusAPI_LabelNames_Call {
+	_c.Call.Return(labelNames, warnings, infos, err)
 	return _c
 }
 
-func (_c *mockPrometheusAPI_LabelNames_Call) RunAndReturn(run func(ctx context.Context, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) (model.LabelNames, v1.Warnings, error)) *mockPrometheusAPI_LabelNames_Call {
+func (_c *mockPrometheusAPI_LabelNames_Call) RunAndReturn(run func(ctx context.Context, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) (model.LabelNames, v1.Warnings, v1.Infos, error)) *mockPrometheusAPI_LabelNames_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // LabelValues provides a mock function for the type mockPrometheusAPI
-func (_mock *mockPrometheusAPI) LabelValues(ctx context.Context, label string, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) (model.LabelValues, v1.Warnings, error) {
+func (_mock *mockPrometheusAPI) LabelValues(ctx context.Context, label string, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) (model.LabelValues, v1.Warnings, v1.Infos, error) {
 	// v1.Option
 	_va := make([]interface{}, len(opts))
 	for _i := range opts {
@@ -725,8 +733,9 @@ func (_mock *mockPrometheusAPI) LabelValues(ctx context.Context, label string, m
 
 	var r0 model.LabelValues
 	var r1 v1.Warnings
-	var r2 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []string, time.Time, time.Time, ...v1.Option) (model.LabelValues, v1.Warnings, error)); ok {
+	var r2 v1.Infos
+	var r3 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []string, time.Time, time.Time, ...v1.Option) (model.LabelValues, v1.Warnings, v1.Infos, error)); ok {
 		return returnFunc(ctx, label, matches, startTime, endTime, opts...)
 	}
 	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []string, time.Time, time.Time, ...v1.Option) model.LabelValues); ok {
@@ -743,12 +752,19 @@ func (_mock *mockPrometheusAPI) LabelValues(ctx context.Context, label string, m
 			r1 = ret.Get(1).(v1.Warnings)
 		}
 	}
-	if returnFunc, ok := ret.Get(2).(func(context.Context, string, []string, time.Time, time.Time, ...v1.Option) error); ok {
+	if returnFunc, ok := ret.Get(2).(func(context.Context, string, []string, time.Time, time.Time, ...v1.Option) v1.Infos); ok {
 		r2 = returnFunc(ctx, label, matches, startTime, endTime, opts...)
 	} else {
-		r2 = ret.Error(2)
+		if ret.Get(2) != nil {
+			r2 = ret.Get(2).(v1.Infos)
+		}
 	}
-	return r0, r1, r2
+	if returnFunc, ok := ret.Get(3).(func(context.Context, string, []string, time.Time, time.Time, ...v1.Option) error); ok {
+		r3 = returnFunc(ctx, label, matches, startTime, endTime, opts...)
+	} else {
+		r3 = ret.Error(3)
+	}
+	return r0, r1, r2, r3
 }
 
 // mockPrometheusAPI_LabelValues_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'LabelValues'
@@ -810,12 +826,12 @@ func (_c *mockPrometheusAPI_LabelValues_Call) Run(run func(ctx context.Context, 
 	return _c
 }
 
-func (_c *mockPrometheusAPI_LabelValues_Call) Return(labelValues model.LabelValues, warnings v1.Warnings, err error) *mockPrometheusAPI_LabelValues_Call {
-	_c.Call.Return(labelValues, warnings, err)
+func (_c *mockPrometheusAPI_LabelValues_Call) Return(labelValues model.LabelValues, warnings v1.Warnings, infos v1.Infos, err error) *mockPrometheusAPI_LabelValues_Call {
+	_c.Call.Return(labelValues, warnings, infos, err)
 	return _c
 }
 
-func (_c *mockPrometheusAPI_LabelValues_Call) RunAndReturn(run func(ctx context.Context, label string, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) (model.LabelValues, v1.Warnings, error)) *mockPrometheusAPI_LabelValues_Call {
+func (_c *mockPrometheusAPI_LabelValues_Call) RunAndReturn(run func(ctx context.Context, label string, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) (model.LabelValues, v1.Warnings, v1.Infos, error)) *mockPrometheusAPI_LabelValues_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -895,7 +911,7 @@ func (_c *mockPrometheusAPI_Metadata_Call) RunAndReturn(run func(ctx context.Con
 }
 
 // Query provides a mock function for the type mockPrometheusAPI
-func (_mock *mockPrometheusAPI) Query(ctx context.Context, query string, ts time.Time, opts ...v1.Option) (model.Value, v1.Warnings, error) {
+func (_mock *mockPrometheusAPI) Query(ctx context.Context, query string, ts time.Time, opts ...v1.Option) (model.Value, v1.Warnings, v1.Infos, error) {
 	// v1.Option
 	_va := make([]interface{}, len(opts))
 	for _i := range opts {
@@ -912,8 +928,9 @@ func (_mock *mockPrometheusAPI) Query(ctx context.Context, query string, ts time
 
 	var r0 model.Value
 	var r1 v1.Warnings
-	var r2 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, time.Time, ...v1.Option) (model.Value, v1.Warnings, error)); ok {
+	var r2 v1.Infos
+	var r3 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, time.Time, ...v1.Option) (model.Value, v1.Warnings, v1.Infos, error)); ok {
 		return returnFunc(ctx, query, ts, opts...)
 	}
 	if returnFunc, ok := ret.Get(0).(func(context.Context, string, time.Time, ...v1.Option) model.Value); ok {
@@ -930,12 +947,19 @@ func (_mock *mockPrometheusAPI) Query(ctx context.Context, query string, ts time
 			r1 = ret.Get(1).(v1.Warnings)
 		}
 	}
-	if returnFunc, ok := ret.Get(2).(func(context.Context, string, time.Time, ...v1.Option) error); ok {
+	if returnFunc, ok := ret.Get(2).(func(context.Context, string, time.Time, ...v1.Option) v1.Infos); ok {
 		r2 = returnFunc(ctx, query, ts, opts...)
 	} else {
-		r2 = ret.Error(2)
+		if ret.Get(2) != nil {
+			r2 = ret.Get(2).(v1.Infos)
+		}
 	}
-	return r0, r1, r2
+	if returnFunc, ok := ret.Get(3).(func(context.Context, string, time.Time, ...v1.Option) error); ok {
+		r3 = returnFunc(ctx, query, ts, opts...)
+	} else {
+		r3 = ret.Error(3)
+	}
+	return r0, r1, r2, r3
 }
 
 // mockPrometheusAPI_Query_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Query'
@@ -985,12 +1009,12 @@ func (_c *mockPrometheusAPI_Query_Call) Run(run func(ctx context.Context, query 
 	return _c
 }
 
-func (_c *mockPrometheusAPI_Query_Call) Return(value model.Value, warnings v1.Warnings, err error) *mockPrometheusAPI_Query_Call {
-	_c.Call.Return(value, warnings, err)
+func (_c *mockPrometheusAPI_Query_Call) Return(value model.Value, warnings v1.Warnings, infos v1.Infos, err error) *mockPrometheusAPI_Query_Call {
+	_c.Call.Return(value, warnings, infos, err)
 	return _c
 }
 
-func (_c *mockPrometheusAPI_Query_Call) RunAndReturn(run func(ctx context.Context, query string, ts time.Time, opts ...v1.Option) (model.Value, v1.Warnings, error)) *mockPrometheusAPI_Query_Call {
+func (_c *mockPrometheusAPI_Query_Call) RunAndReturn(run func(ctx context.Context, query string, ts time.Time, opts ...v1.Option) (model.Value, v1.Warnings, v1.Infos, error)) *mockPrometheusAPI_Query_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1076,7 +1100,7 @@ func (_c *mockPrometheusAPI_QueryExemplars_Call) RunAndReturn(run func(ctx conte
 }
 
 // QueryRange provides a mock function for the type mockPrometheusAPI
-func (_mock *mockPrometheusAPI) QueryRange(ctx context.Context, query string, r v1.Range, opts ...v1.Option) (model.Value, v1.Warnings, error) {
+func (_mock *mockPrometheusAPI) QueryRange(ctx context.Context, query string, r v1.Range, opts ...v1.Option) (model.Value, v1.Warnings, v1.Infos, error) {
 	// v1.Option
 	_va := make([]interface{}, len(opts))
 	for _i := range opts {
@@ -1093,8 +1117,9 @@ func (_mock *mockPrometheusAPI) QueryRange(ctx context.Context, query string, r 
 
 	var r0 model.Value
 	var r1 v1.Warnings
-	var r2 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, v1.Range, ...v1.Option) (model.Value, v1.Warnings, error)); ok {
+	var r2 v1.Infos
+	var r3 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, v1.Range, ...v1.Option) (model.Value, v1.Warnings, v1.Infos, error)); ok {
 		return returnFunc(ctx, query, r, opts...)
 	}
 	if returnFunc, ok := ret.Get(0).(func(context.Context, string, v1.Range, ...v1.Option) model.Value); ok {
@@ -1111,12 +1136,19 @@ func (_mock *mockPrometheusAPI) QueryRange(ctx context.Context, query string, r 
 			r1 = ret.Get(1).(v1.Warnings)
 		}
 	}
-	if returnFunc, ok := ret.Get(2).(func(context.Context, string, v1.Range, ...v1.Option) error); ok {
+	if returnFunc, ok := ret.Get(2).(func(context.Context, string, v1.Range, ...v1.Option) v1.Infos); ok {
 		r2 = returnFunc(ctx, query, r, opts...)
 	} else {
-		r2 = ret.Error(2)
+		if ret.Get(2) != nil {
+			r2 = ret.Get(2).(v1.Infos)
+		}
 	}
-	return r0, r1, r2
+	if returnFunc, ok := ret.Get(3).(func(context.Context, string, v1.Range, ...v1.Option) error); ok {
+		r3 = returnFunc(ctx, query, r, opts...)
+	} else {
+		r3 = ret.Error(3)
+	}
+	return r0, r1, r2, r3
 }
 
 // mockPrometheusAPI_QueryRange_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'QueryRange'
@@ -1166,12 +1198,12 @@ func (_c *mockPrometheusAPI_QueryRange_Call) Run(run func(ctx context.Context, q
 	return _c
 }
 
-func (_c *mockPrometheusAPI_QueryRange_Call) Return(value model.Value, warnings v1.Warnings, err error) *mockPrometheusAPI_QueryRange_Call {
-	_c.Call.Return(value, warnings, err)
+func (_c *mockPrometheusAPI_QueryRange_Call) Return(value model.Value, warnings v1.Warnings, infos v1.Infos, err error) *mockPrometheusAPI_QueryRange_Call {
+	_c.Call.Return(value, warnings, infos, err)
 	return _c
 }
 
-func (_c *mockPrometheusAPI_QueryRange_Call) RunAndReturn(run func(ctx context.Context, query string, r v1.Range, opts ...v1.Option) (model.Value, v1.Warnings, error)) *mockPrometheusAPI_QueryRange_Call {
+func (_c *mockPrometheusAPI_QueryRange_Call) RunAndReturn(run func(ctx context.Context, query string, r v1.Range, opts ...v1.Option) (model.Value, v1.Warnings, v1.Infos, error)) *mockPrometheusAPI_QueryRange_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1303,7 +1335,7 @@ func (_c *mockPrometheusAPI_Runtimeinfo_Call) RunAndReturn(run func(ctx context.
 }
 
 // Series provides a mock function for the type mockPrometheusAPI
-func (_mock *mockPrometheusAPI) Series(ctx context.Context, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) ([]model.LabelSet, v1.Warnings, error) {
+func (_mock *mockPrometheusAPI) Series(ctx context.Context, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) ([]model.LabelSet, v1.Warnings, v1.Infos, error) {
 	// v1.Option
 	_va := make([]interface{}, len(opts))
 	for _i := range opts {
@@ -1320,8 +1352,9 @@ func (_mock *mockPrometheusAPI) Series(ctx context.Context, matches []string, st
 
 	var r0 []model.LabelSet
 	var r1 v1.Warnings
-	var r2 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) ([]model.LabelSet, v1.Warnings, error)); ok {
+	var r2 v1.Infos
+	var r3 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) ([]model.LabelSet, v1.Warnings, v1.Infos, error)); ok {
 		return returnFunc(ctx, matches, startTime, endTime, opts...)
 	}
 	if returnFunc, ok := ret.Get(0).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) []model.LabelSet); ok {
@@ -1338,12 +1371,19 @@ func (_mock *mockPrometheusAPI) Series(ctx context.Context, matches []string, st
 			r1 = ret.Get(1).(v1.Warnings)
 		}
 	}
-	if returnFunc, ok := ret.Get(2).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) error); ok {
+	if returnFunc, ok := ret.Get(2).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) v1.Infos); ok {
 		r2 = returnFunc(ctx, matches, startTime, endTime, opts...)
 	} else {
-		r2 = ret.Error(2)
+		if ret.Get(2) != nil {
+			r2 = ret.Get(2).(v1.Infos)
+		}
 	}
-	return r0, r1, r2
+	if returnFunc, ok := ret.Get(3).(func(context.Context, []string, time.Time, time.Time, ...v1.Option) error); ok {
+		r3 = returnFunc(ctx, matches, startTime, endTime, opts...)
+	} else {
+		r3 = ret.Error(3)
+	}
+	return r0, r1, r2, r3
 }
 
 // mockPrometheusAPI_Series_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Series'
@@ -1399,12 +1439,12 @@ func (_c *mockPrometheusAPI_Series_Call) Run(run func(ctx context.Context, match
 	return _c
 }
 
-func (_c *mockPrometheusAPI_Series_Call) Return(labelSets []model.LabelSet, warnings v1.Warnings, err error) *mockPrometheusAPI_Series_Call {
-	_c.Call.Return(labelSets, warnings, err)
+func (_c *mockPrometheusAPI_Series_Call) Return(labelSets []model.LabelSet, warnings v1.Warnings, infos v1.Infos, err error) *mockPrometheusAPI_Series_Call {
+	_c.Call.Return(labelSets, warnings, infos, err)
 	return _c
 }
 
-func (_c *mockPrometheusAPI_Series_Call) RunAndReturn(run func(ctx context.Context, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) ([]model.LabelSet, v1.Warnings, error)) *mockPrometheusAPI_Series_Call {
+func (_c *mockPrometheusAPI_Series_Call) RunAndReturn(run func(ctx context.Context, matches []string, startTime time.Time, endTime time.Time, opts ...v1.Option) ([]model.LabelSet, v1.Warnings, v1.Infos, error)) *mockPrometheusAPI_Series_Call {
 	_c.Call.Return(run)
 	return _c
 }
