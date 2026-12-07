@@ -482,6 +482,8 @@ github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRI
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/prometheus/client_golang v1.24.1 h1:JnJkREXzWxUdCuPFpIWZiPispT9xVV59uiuyR2bPlnU=
 github.com/prometheus/client_golang v1.24.1/go.mod h1:F+oSRECHg4sse5ucfYpYDeIv/hu68Zo0uoHKetWnzcE=
+github.com/prometheus/client_golang v1.25.0 h1:cDtW1TcFsMi1RJc8khwCKB4VhzwV04aKqbYtNOXuiK0=
+github.com/prometheus/client_golang v1.25.0/go.mod h1:j2X/4/kaQHLPnmyEU8zjmkndo1T317VpCIQEml8LTKk=
 github.com/prometheus/client_model v0.6.3 h1:O0jaTVAYNxTHYInEPFJt5I3+sN8zqBtVMPTB1qyxiEo=
 github.com/prometheus/client_model v0.6.3/go.mod h1:gpN5P9S7Rr6Yr92PiQ+Ixvhf6JZEkF1dnxsYL2aPBEM=
 github.com/prometheus/common v0.74.0 h1:6iYW8MsYvmEnXFD9zLGgF0qmReaRhs3OMONu1c/nrLI=
@@ -580,6 +582,8 @@ gitlab.com/gitlab-org/golang-cli-helpers v0.0.0-20220124161940-198f30295e7e h1:A
 gitlab.com/gitlab-org/golang-cli-helpers v0.0.0-20220124161940-198f30295e7e/go.mod h1:pKFT8nwdU5KuJYosKMGgMATMrV4AP6p9jRu4HobZaBA=
 gitlab.com/gitlab-org/labkit/v2 v2.80.0 h1:lUBLYf4DP0wImKWNJ8VVYhWNWFoC3Z/0W0ryRnxbGvU=
 gitlab.com/gitlab-org/labkit/v2 v2.80.0/go.mod h1:nOLVbxiYrM6+sLz+o65W16g7OOjp+VFxAQjGvctGQ/0=
+gitlab.com/gitlab-org/labkit/v2 v2.86.1 h1:SinAMGSzGJGLOKCF+6BhRXePCVuwui9WiVhDyl1B5b0=
+gitlab.com/gitlab-org/labkit/v2 v2.86.1/go.mod h1:VW/GI1Y8KBjCnMwOxOEzIvtx+yqyceesVSpO1AfZMlc=
 gitlab.com/gitlab-org/moa v0.0.0-20261124123806-cbe3727a5e2c h1:ciDJSNBw1BVa5g+XSVxNzs1BSehI8EhSgc5Ss1anH/s=
 gitlab.com/gitlab-org/moa v0.0.0-20261124123806-cbe3727a5e2c/go.mod h1:024490ksS75/Bi9UoJTu59qY44JuFBAfi5bzGsLIhtY=
 gitlab.com/gitlab-org/step-runner v0.46.0 h1:NXzcFmnYGhzXAJm31r5jW4+bUvRlmBmO7syotOESbUU=

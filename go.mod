@@ -62,7 +62,7 @@ require (
 	github.com/moby/moby/client v0.6.3
 	github.com/openbao/openbao/api/v2 v2.7.1
 	github.com/opencontainers/image-spec v1.1.1
-	github.com/prometheus/client_golang v1.24.1
+	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.74.0
 	github.com/prometheus/procfs v0.23.0
@@ -84,7 +84,7 @@ require (
 	gitlab.com/gitlab-org/gitlab-runner/helpers/runner_wrapper/api v0.1.1
 	gitlab.com/gitlab-org/gitlab-terminal v0.0.0-20230425165333-62e9b619707c
 	gitlab.com/gitlab-org/golang-cli-helpers v0.0.0-20220124161940-198f30295e7e
-	gitlab.com/gitlab-org/labkit/v2 v2.80.0
+	gitlab.com/gitlab-org/labkit/v2 v2.86.1
 	gitlab.com/gitlab-org/moa v0.0.0-20261124123806-cbe3727a5e2c
 	gitlab.com/gitlab-org/step-runner v0.46.0
 	go.mozilla.org/pkcs7 v0.10.0
