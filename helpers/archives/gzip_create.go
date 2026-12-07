@@ -31,16 +31,19 @@ func writeGzipFile(w io.Writer, fileName string, fileInfo os.FileInfo) error {
 	gz.Header.Comment = sanitizePath(fileName)
 	gz.Header.ModTime = fileInfo.ModTime()
 
-	defer func() { _ = gz.Close() }()
-
 	file, err := os.Open(fileName)
 	if err != nil {
+		_ = gz.Close()
 		return err
 	}
 	defer func() { _ = file.Close() }()
 
-	_, err = io.Copy(gz, file)
-	return err
+	if _, err = io.Copy(gz, file); err != nil {
+		_ = gz.Close()
+		return err
+	}
+
+	return gz.Close()
 }
 
 func CreateGzipArchive(w io.Writer, fileNames []string) error {
