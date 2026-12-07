@@ -123,15 +123,11 @@ func (r *defaultSecretsResolver) handleSecret(variableKey string, secret spec.Se
 	r.logger.Println(fmt.Sprintf("Using %q secret resolver...", sr.Name()))
 
 	value, err := sr.Resolve()
-	if errors.Is(err, ErrSecretNotFound) {
-		if !r.featureFlagOn(featureflags.EnableSecretResolvingFailsIfMissing) {
-			err = nil
-		} else {
-			err = fmt.Errorf("%w: %v", err, variableKey)
-		}
+	if errors.Is(err, ErrSecretNotFound) && !r.featureFlagOn(featureflags.EnableSecretResolvingFailsIfMissing) {
+		err = nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("resolving secret %q: %w", variableKey, err)
 	}
 
 	variable := &spec.Variable{
