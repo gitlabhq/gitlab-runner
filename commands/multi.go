@@ -1500,9 +1500,10 @@ func (mr *RunCommand) requestJob(
 
 	// Make sure to always close output
 	jobCredentials := &common.JobCredentials{
-		ID:     jobData.ID,
-		JobURL: jobData.JobURL(),
-		Token:  jobData.Token,
+		ID:                   jobData.ID,
+		JobURL:               jobData.JobURL(),
+		Token:                jobData.Token,
+		JobScopedRunnerToken: jobData.JobScopedRunnerToken,
 	}
 
 	trace, err := mr.network.ProcessJob(*runner, jobCredentials)

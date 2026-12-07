@@ -4415,3 +4415,98 @@ func TestProcessJob_TraceLoggerHasJobURL(t *testing.T) {
 	assert.EqualValues(t, 10, entry.Data["job"])
 	assert.Equal(t, jobURL, entry.Data["job_url"])
 }
+
+func TestGitLabClient_getFeatures_JobScopedRunnerToken(t *testing.T) {
+	features := &FeaturesInfo{}
+
+	NewGitLabClient().getFeatures(features)
+
+	assert.True(t, features.JobScopedRunnerToken)
+}
+
+func TestGitLabClient_RequestJob_JobScopedRunnerToken(t *testing.T) {
+	tests := map[string]struct {
+		response      string
+		expectedToken string
+	}{
+		"token issued": {
+			response:      `{"id":10,"token":"job-token","job_scoped_runner_token":"gljsrt-test"}`,
+			expectedToken: "gljsrt-test",
+		},
+		// GitLab issues no token when the feature is off or unknown to it
+		"token absent": {
+			response: `{"id":10,"token":"job-token"}`,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(ContentType, "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer server.Close()
+
+			config := RunnerConfig{RunnerCredentials: RunnerCredentials{URL: server.URL, Token: validToken}}
+
+			job, ok := NewGitLabClient().RequestJob(t.Context(), config, nil)
+
+			require.True(t, ok)
+			require.NotNil(t, job)
+			assert.Equal(t, int64(10), job.ID)
+			assert.Equal(t, "job-token", job.Token)
+			assert.Equal(t, tc.expectedToken, job.JobScopedRunnerToken)
+		})
+	}
+}
+
+func TestGitLabClient_JobScopedRunnerTokenHeader(t *testing.T) {
+	tests := map[string]struct {
+		jobScopedRunnerToken string
+		expectedHeader       []string
+	}{
+		"token issued": {
+			jobScopedRunnerToken: "gljsrt-test",
+			expectedHeader:       []string{"gljsrt-test"},
+		},
+		"token absent": {},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			requests := map[string]http.Header{}
+			var updateBody UpdateJobRequest
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests[r.Method] = r.Header.Clone()
+
+				switch r.Method {
+				case http.MethodPut:
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&updateBody))
+					w.WriteHeader(http.StatusOK)
+				case http.MethodPatch:
+					w.WriteHeader(http.StatusAccepted)
+				}
+			}))
+			defer server.Close()
+
+			config := RunnerConfig{RunnerCredentials: RunnerCredentials{URL: server.URL, Token: validToken}}
+			jobCredentials := &JobCredentials{ID: 1, Token: "job-token", JobScopedRunnerToken: tc.jobScopedRunnerToken}
+			client := NewGitLabClient()
+
+			updateResult := client.UpdateJob(config, jobCredentials, UpdateJobInfo{ID: 1, State: Running})
+			patchResult := client.PatchTrace(config, jobCredentials, []byte("trace"), 0, false)
+
+			assert.Equal(t, UpdateSucceeded, updateResult.State)
+			assert.Equal(t, PatchSucceeded, patchResult.State)
+			// The job token is still sent, for GitLab versions that don't accept the new token
+			assert.Equal(t, "job-token", updateBody.Token)
+			for _, method := range []string{http.MethodPut, http.MethodPatch} {
+				require.Contains(t, requests, method)
+				assert.Equal(t, "job-token", requests[method].Get(JobToken), method)
+				assert.Equal(t, tc.expectedHeader, requests[method].Values(JobScopedRunnerToken), method)
+			}
+		})
+	}
+}

@@ -183,7 +183,8 @@ const (
 	XRatelimitRemaining    = headers.XRatelimitRemaining
 	XRatelimitReset        = headers.XRatelimitReset
 
-	PrivateToken = "PRIVATE-TOKEN"
-	JobToken     = "JOB-TOKEN"
-	RunnerToken  = "RUNNER-TOKEN"
+	PrivateToken         = "PRIVATE-TOKEN"
+	JobToken             = "JOB-TOKEN"
+	RunnerToken          = "RUNNER-TOKEN"
+	JobScopedRunnerToken = "JOB-SCOPED-RUNNER-TOKEN"
 )

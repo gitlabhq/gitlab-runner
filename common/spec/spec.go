@@ -566,6 +566,9 @@ type Job struct {
 	TLSData TLSData `json:"-"`
 
 	JobRequestCorrelationID string `json:"-"`
+
+	// JobScopedRunnerToken stays in the runner manager, so it is not encoded with the job
+	JobScopedRunnerToken string `json:"-"`
 }
 
 type Run []schema.Step

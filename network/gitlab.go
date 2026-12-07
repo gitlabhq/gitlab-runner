@@ -134,6 +134,7 @@ func (n *GitLabClient) getFeatures(features *common.FeaturesInfo) {
 	features.CancelGracefully = true
 	features.TwoPhaseJobCommit = true
 	features.JobInputs = true
+	features.JobScopedRunnerToken = true
 }
 
 func (n *GitLabClient) ExecutorSupportsNativeSteps(config common.RunnerConfig) bool {
@@ -304,6 +305,15 @@ func JobTokenHeader(jobToken string) http.Header {
 	headers := http.Header{}
 	if jobToken != "" {
 		headers.Set(common.JobToken, jobToken)
+	}
+	return headers
+}
+
+// jobUpdateHeaders authenticates job update and trace calls, the only calls that take the job-scoped runner token.
+func jobUpdateHeaders(jobCredentials *common.JobCredentials) http.Header {
+	headers := JobTokenHeader(jobCredentials.Token)
+	if jobCredentials.JobScopedRunnerToken != "" {
+		headers.Set(common.JobScopedRunnerToken, jobCredentials.JobScopedRunnerToken)
 	}
 	return headers
 }
@@ -662,6 +672,19 @@ func (n *GitLabClient) PrepareJobRequest(
 	}
 }
 
+// JobRequestResponse decodes a job request response from GitLab or the Job Router,
+// including the fields that aren't part of the job.
+type JobRequestResponse struct {
+	spec.Job
+	JobScopedRunnerToken string `json:"job_scoped_runner_token"`
+}
+
+// ToJob returns the job with the response's manager-only fields set.
+func (r *JobRequestResponse) ToJob() *spec.Job {
+	r.Job.JobScopedRunnerToken = r.JobScopedRunnerToken
+	return &r.Job
+}
+
 func (n *GitLabClient) RequestJob(
 	ctx context.Context,
 	config common.RunnerConfig,
@@ -669,7 +692,7 @@ func (n *GitLabClient) RequestJob(
 ) (*spec.Job, bool) {
 	request := n.PrepareJobRequest(config, sessionInfo)
 
-	var response spec.Job
+	var response JobRequestResponse
 
 	headers, correlationID := addCorrelationID(RunnerTokenHeader(config.Token))
 	//nolint:bodyclose
@@ -708,7 +731,7 @@ func (n *GitLabClient) RequestJob(
 		response.TLSData = loadTLSData(tlsData)
 		response.JobRequestCorrelationID = getCorrelationID(httpResponse, correlationID)
 
-		return &response, true
+		return response.ToJob(), true
 	case http.StatusForbidden:
 		logger.WithField("status", statusText).Errorln("Checking for jobs...", "forbidden")
 		return nil, false
@@ -750,7 +773,7 @@ func (n *GitLabClient) UpdateJob(
 		RuntimeEnvironmentKey: jobInfo.RuntimeEnvironmentKey,
 	}
 
-	headers, correlationID := addCorrelationID(JobTokenHeader(jobCredentials.Token))
+	headers, correlationID := addCorrelationID(jobUpdateHeaders(jobCredentials))
 
 	log := config.Log().WithFields(logrus.Fields{
 		"job":                 jobInfo.ID,
@@ -856,7 +879,7 @@ func (n *GitLabClient) PatchTrace(
 	endOffset := startOffset + len(content)
 	contentRange := fmt.Sprintf("%d-%d", startOffset, endOffset-1)
 
-	headers := JobTokenHeader(jobCredentials.Token)
+	headers := jobUpdateHeaders(jobCredentials)
 	headers.Set("Content-Range", contentRange)
 	headers, correlationID := addCorrelationID(headers)
 

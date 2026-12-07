@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,6 +67,10 @@ func TestTokenMasking(t *testing.T) {
 			input:    "Lorglpat- ipsu dolor sit amglpat-t, consglpat-ctglpat-tur adipiscing glpat-lit, sglpat-d do glpat-iusmod tglpat-mpor incididunt ut laborglpat-=_ glpat-t dolorglpat-=_ magna aliqua.",
 			expected: "Lorglpat- ipsu dolor sit amglpat-[MASKED], consglpat-[MASKED] adipiscing glpat-[MASKED], sglpat-[MASKED] do glpat-[MASKED] tglpat-[MASKED] incididunt ut laborglpat-[MASKED] glpat-[MASKED] dolorglpat-[MASKED] magna aliqua.",
 		},
+		"job-scoped runner token": {
+			input:    "token gljsrt-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl_- sent",
+			expected: "token gljsrt-[MASKED] sent",
+		},
 		"custom prefix with default one at the beginning of the line": {
 			prefixes: []string{"token-"},
 			input:    "token-imperdiet Lorem ipsum dolor sit amet, ex ea commodo in voluptate velit esse",
@@ -76,10 +81,15 @@ func TestTokenMasking(t *testing.T) {
 			input:    "Lortok-ipsu dolor sit amt|ok-t, cons-ctg|lpat-tur adipiscing tok-lit, stok-|d gltok-test do tok-iusmod t|tok-mpor incididunt ut |labortok-=_ tok-t dolortok-=_ magna aliqua. Tglpat-llus orci ac auctor auguglpat-eee mauris auguglpat-wEr_ lorem",
 			expected: "Lortok-[MASKED] dolor sit amtok-[MASKED], cons-ctglpat-[MASKED] adipiscing tok-[MASKED], stok-[MASKED] gltok-[MASKED] do tok-[MASKED] ttok-[MASKED] incididunt ut labortok-[MASKED] tok-[MASKED] dolortok-[MASKED] magna aliqua. Tglpat-[MASKED] orci ac auctor auguglpat-[MASKED] mauris auguglpat-[MASKED] lorem",
 		},
-		"ignored sixteenth prefix and more": {
+		"job prefixes keep every default": {
+			prefixes: []string{"glpat-", "mytoken:", "foobar-"},
+			input:    "mytoken:abc foobar-def gljsrt-ghi _gitlab_session=jkl",
+			expected: "mytoken:[MASKED] foobar-[MASKED] gljsrt-[MASKED] _gitlab_session=[MASKED]",
+		},
+		"ignored prefixes past the cap": {
 			prefixes: []string{"mask1-", "mask2-", "mask3-", "mask4-", "mask5-", "mask6-", "mask7-", "mask8-", "mask9-", "mask10-", "mask11-"},
 			input:    "Lormask1-ipsu dolor sit amm|ask2-t, cons-ctg|lpat-tur adipiscing mask5-lit, smask11-|d do mask7-iusmod t|glpat-mpor incididunt ut |labormask10-=_ mask9-t",
-			expected: "Lormask1-[MASKED] dolor sit ammask2-[MASKED], cons-ctglpat-[MASKED] adipiscing mask5-[MASKED], smask11-d do mask7-iusmod tglpat-[MASKED] incididunt ut labormask10-=_ mask9-t",
+			expected: "Lormask1-[MASKED] dolor sit ammask2-[MASKED], cons-ctglpat-[MASKED] adipiscing mask5-[MASKED], smask11-d do mask7-[MASKED] tglpat-[MASKED] incididunt ut labormask10-=_ mask9-[MASKED]",
 		},
 	}
 
@@ -101,6 +111,11 @@ func TestTokenMasking(t *testing.T) {
 			assert.Equal(t, tc.expected, buf.String())
 		})
 	}
+}
+
+func TestDefaultTokenPrefixes_AlwaysMasksJobScopedRunnerToken(t *testing.T) {
+	assert.Contains(t, DefaultTokenPrefixes(false), "gljsrt-")
+	assert.Contains(t, DefaultTokenPrefixes(true), "gljsrt-")
 }
 
 func BenchmarkTokenMaskingPerformance(b *testing.B) {
@@ -143,6 +158,10 @@ func BenchmarkTokenMaskingPerformance(b *testing.B) {
 		},
 		"all default tokens": {
 			defaultToken: prefixes,
+		},
+		// Fills maxTokenPrefixes, the most writers a job can stack
+		"all default tokens and five job tokens": {
+			defaultToken: append(slices.Clone(prefixes), "job1-", "job2-", "job3-", "job4-", "job5-"),
 		},
 	}
 

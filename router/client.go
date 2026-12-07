@@ -304,7 +304,7 @@ func parseJobResponse(job *rpc.GetJobResponse, responseMD metadata.MD, disco *co
 		return nil, true
 	}
 	correlationID := metadataValue(responseMD, requestIDMetadataKey, requestCorrelationID)
-	var response spec.Job
+	var response network.JobRequestResponse
 	if err := json.Unmarshal(job.JobResponse, &response); err != nil {
 		config.Log().WithError(err).WithFields(logrus.Fields{
 			fields.CorrelationID: correlationID,
@@ -314,7 +314,7 @@ func parseJobResponse(job *rpc.GetJobResponse, responseMD metadata.MD, disco *co
 	}
 	response.TLSData = disco.TLSData
 	response.JobRequestCorrelationID = correlationID
-	return &response, true
+	return response.ToJob(), true
 }
 
 // metadataValue returns the first value for key in md, or fallback if there is none.

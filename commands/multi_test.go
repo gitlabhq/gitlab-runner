@@ -2203,6 +2203,45 @@ func TestRunCommand_requestJob_HandlesUpdateAbort(t *testing.T) {
 	mockTrace.AssertExpectations(t)
 }
 
+func TestRunCommand_requestJob_PassesJobCredentialsToProcessJob(t *testing.T) {
+	runner := &common.RunnerConfig{
+		RunnerCredentials: common.RunnerCredentials{
+			Token: "test-token",
+		},
+	}
+
+	jobData := &spec.Job{
+		ID:                   123,
+		Token:                "job-token",
+		JobScopedRunnerToken: "gljsrt-test",
+	}
+
+	network := common.NewMockNetwork(t)
+	mockTrace := common.NewMockJobTrace(t)
+	mockTrace.On("SetFailuresCollector", mock.Anything).Return()
+	mockTrace.On("Finish").Return()
+
+	jobCredentials := mock.MatchedBy(func(c *common.JobCredentials) bool {
+		return c.ID == 123 && c.Token == "job-token" && c.JobScopedRunnerToken == "gljsrt-test"
+	})
+
+	network.On("RequestJob", mock.Anything, *runner, mock.Anything).Return(jobData, true)
+	network.On("ProcessJob", *runner, jobCredentials).Return(mockTrace, nil)
+	// UpdateAbort ends requestJob once the credentials have been passed on
+	network.On("UpdateJob", *runner, jobCredentials, mock.Anything).
+		Return(common.UpdateJobResult{State: common.UpdateAbort})
+
+	cmd := &RunCommand{
+		network: network,
+	}
+
+	trace, response, _, err := cmd.requestJob(runner, nil)
+
+	assert.Nil(t, trace)
+	assert.Nil(t, response)
+	assert.NoError(t, err)
+}
+
 func TestRunCommand_requestJob_HandlesCancelRequested(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
