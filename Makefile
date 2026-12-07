@@ -47,7 +47,7 @@ export PATH := $(localBin):$(PATH)
 # Development Tools
 GOCOVER_COBERTURA = gocover-cobertura
 
-MOCKERY_VERSION ?= 3.8.1
+MOCKERY_VERSION ?= 3.9.2
 MOCKERY = mockery
 
 PROTOC := $(localBin)/protoc
