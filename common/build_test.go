@@ -3084,6 +3084,11 @@ func TestWrapSecretResolvingError(t *testing.T) {
 			err:                   fmt.Errorf("resolving secrets: %w", helpers_secrets.NewResolvingExternalDependencyError(assert.AnError)),
 			expectedFailureReason: RunnerExternalDependencyFailure,
 		},
+		"configuration error wrapped with the secret name becomes ConfigurationError build error": {
+			err: fmt.Errorf("resolving secrets: %w",
+				fmt.Errorf("resolving secret %q: %w", "TEST_SECRET", helpers_secrets.NewResolvingConfigurationError(assert.AnError))),
+			expectedFailureReason: ConfigurationError,
+		},
 		"existing build error is preserved": {
 			err:                   &BuildError{FailureReason: JobCanceled, Inner: assert.AnError},
 			expectedFailureReason: JobCanceled,
