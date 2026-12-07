@@ -249,7 +249,7 @@ When a job is picked up the configured instance runner, it will consume a runnin
     max_instances = 20
     plugin = "fleeting-plugin-aws"                                 # Fleeting plugin name as built above [1].
     [runners.autoscaler.plugin_config]
-      credentials_file = "/Users/josephburnett/.aws/credentials".  # Credentials which can scale an Autoscaling Group (ASG) [2].
+      credentials_file = "/Users/josephburnett/.aws/credentials"   # Credentials which can scale an Autoscaling Group (ASG) [2].
       name = "jburnett-taskrunner-asg"                             # ASG name.
       project = "jburnett-ad8e5d54"                                # ASG project.
       region = "us-east-2"                                         # ASG region.
