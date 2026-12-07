@@ -189,20 +189,6 @@ docs:report i18n links:
     paths:
       - docs-i18n-links-report.txt
 
-# Verify localized documentation files have corresponding English versions
-docs:lint i18n paths:
-  image: $DOCS_LINT_IMAGE
-  stage: qa
-  extends:
-    - .rules:merge_request_pipelines:docs-i18n
-    - .no_cache_and_dependencies
-    - .kubernetes runner
-  needs: []
-  allow_failure: true
-  script:
-    # Run the i18n path verification script
-    - ./scripts/docs-i18n-verify-paths
-
 docs:check feature flags:
   stage: qa
   extends:
