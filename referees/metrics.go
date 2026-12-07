@@ -102,7 +102,7 @@ func (mr *MetricsReferee) queryMetrics(
 
 	queryLogger.Debug("Sending request to Prometheus API")
 	// execute query over range
-	result, _, err := mr.prometheusAPI.QueryRange(ctx, query, queryRange)
+	result, _, _, err := mr.prometheusAPI.QueryRange(ctx, query, queryRange)
 	if err != nil {
 		queryLogger.WithError(err).Error("Failed to range query Prometheus")
 		return nil
