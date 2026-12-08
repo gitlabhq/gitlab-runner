@@ -258,7 +258,9 @@ func TestProxyPoolConcurrentAccessIsRaceFree(t *testing.T) {
 			defer wg.Done()
 			req := httptest.NewRequest(http.MethodGet, sess.Endpoint+"/proxy/svc/80/", nil)
 			req.Header.Add("Authorization", validToken)
-			sess.Handler().ServeHTTP(httptest.NewRecorder(), req)
+			rec := httptest.NewRecorder()
+			sess.Handler().ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNotFound, rec.Code)
 		}()
 	}
 	wg.Wait()
