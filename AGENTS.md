@@ -99,9 +99,9 @@ Do not treat pre-existing infrastructure-dependent failures as blockers.
 
 - Branch name: `fix/issue-{IID}-short-kebab-description`
 - Commit subject: a plain imperative sentence starting with a capital letter, with no
-  type prefix such as `fix:`. The subject becomes the MR title and the `CHANGELOG.md`
-  entry, whose section comes from the MR's labels. Put `Closes <issue URL>` in the
-  commit body, not the subject.
+  type prefix such as `fix:`. Use the same rule for the MR title, which becomes the
+  `CHANGELOG.md` entry. The entry's section comes from the MR's labels. Put
+  `Closes <issue URL>` in the commit body, not the subject.
 - In commit messages, reference issues and merge requests by full URL (for example,
   `https://gitlab.com/gitlab-org/gitlab-runner/-/issues/123`), never `#123`,
   `!123`, or `group/project#123`. Danger fails the merge request on short references.
