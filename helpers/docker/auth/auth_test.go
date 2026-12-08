@@ -5,8 +5,10 @@ package auth
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -1332,4 +1334,149 @@ func TestRegistryInfoVisibleToJob(t *testing.T) {
 	for source, want := range tests {
 		assert.Equal(t, want, RegistryInfo{Source: source}.VisibleToJob(), source)
 	}
+}
+
+func TestAllConfigs_HomeDirCorruptedConfigSurfacesWarning(t *testing.T) {
+	home := t.TempDir()
+	dockerDir := filepath.Join(home, ".docker")
+	require.NoError(t, os.MkdirAll(dockerDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dockerDir, "config.json"), []byte("invalid json"), 0o600))
+
+	resolver := Resolver{
+		homeDir: func() string { return home },
+	}
+	logger := &fakeLogger{}
+
+	result, err := resolver.AllConfigs("", "", nil, logger)
+	assert.NoError(t, err)
+	assert.Empty(t, result)
+
+	require.Len(t, logger.warningLogs, 1)
+	assert.Contains(t, logger.warningLogs[0][0], "Failed to resolve credentials from")
+	assert.Contains(t, logger.warningLogs[0][0], filepath.Join(dockerDir, "config.json"))
+}
+
+func TestAllConfigs_UnknownUserDoesNotSurfaceWarning(t *testing.T) {
+	resolver := Resolver{
+		homeDir: func() string { return t.TempDir() },
+	}
+	logger := &fakeLogger{}
+
+	result, err := resolver.AllConfigs("", "non-existent-user-gitlab-runner-12345", nil, logger)
+	assert.NoError(t, err)
+	assert.Empty(t, result)
+	assert.Empty(t, logger.warningLogs)
+}
+
+func TestAllConfigs_UnreadableConfigSurfacesWarningWithFilePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping file permission test on windows")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root bypasses the read permission bit, so an unreadable file cannot be simulated")
+	}
+	home := t.TempDir()
+	dockerDir := filepath.Join(home, ".docker")
+	require.NoError(t, os.MkdirAll(dockerDir, 0o700))
+	configFile := filepath.Join(dockerDir, "config.json")
+	require.NoError(t, os.WriteFile(configFile, []byte("{}"), 0o000))
+
+	resolver := Resolver{
+		homeDir: func() string { return home },
+	}
+	logger := &fakeLogger{}
+
+	result, err := resolver.AllConfigs("", "", nil, logger)
+	assert.NoError(t, err)
+	assert.Empty(t, result)
+
+	require.Len(t, logger.warningLogs, 1)
+	assert.Contains(t, logger.warningLogs[0][0], "Failed to resolve credentials from "+configFile)
+}
+
+func TestAllConfigs_UnreadableConfigFallsBackToDockercfg(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping file permission test on windows")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root bypasses the read permission bit, so an unreadable file cannot be simulated")
+	}
+	home := t.TempDir()
+	dockerDir := filepath.Join(home, ".docker")
+	require.NoError(t, os.MkdirAll(dockerDir, 0o700))
+	configFile := filepath.Join(dockerDir, "config.json")
+	require.NoError(t, os.WriteFile(configFile, []byte("{}"), 0o000))
+
+	dockercfgFile := filepath.Join(home, ".dockercfg")
+	require.NoError(t, os.WriteFile(dockercfgFile, []byte(testFileAuthConfigs), 0o600))
+
+	resolver := Resolver{
+		homeDir: func() string { return home },
+	}
+	logger := &fakeLogger{}
+
+	result, err := resolver.AllConfigs("", "", nil, logger)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, result)
+	assert.Empty(t, logger.warningLogs)
+
+	expectedResult := RegistryInfos{
+		{
+			Path:   "registry.domain.tld:5005",
+			Source: dockercfgFile,
+			AuthConfig: types.AuthConfig{
+				Username:      "test_user_1",
+				Password:      "test_password_1",
+				ServerAddress: "https://registry.domain.tld:5005/v1/",
+			},
+		},
+		{
+			Path:   "registry2.domain.tld:5005",
+			Source: dockercfgFile,
+			AuthConfig: types.AuthConfig{
+				Username:      "test_user_2",
+				Password:      "test_password_2",
+				ServerAddress: "registry2.domain.tld:5005",
+			},
+		},
+	}
+	assert.Equal(t, expectedResult, result)
+}
+
+func TestRegistryInfos_add(t *testing.T) {
+	infos := RegistryInfos{}
+
+	info1 := RegistryInfo{
+		Path:   "registry.example.com",
+		Source: "source1",
+	}
+	existingSource, ok := infos.add(info1)
+	assert.True(t, ok)
+	assert.Empty(t, existingSource)
+	assert.Len(t, infos, 1)
+
+	// Duplicated path returns the existing source and does not overwrite
+	info2 := RegistryInfo{
+		Path:   "registry.example.com",
+		Source: "source2",
+	}
+	existingSource, ok = infos.add(info2)
+	assert.False(t, ok)
+	assert.Equal(t, "source1", existingSource)
+	assert.Len(t, infos, 1)
+
+	// Distinct path appends cleanly
+	info3 := RegistryInfo{
+		Path:   "other.example.com",
+		Source: "source2",
+	}
+	existingSource, ok = infos.add(info3)
+	assert.True(t, ok)
+	assert.Empty(t, existingSource)
+	assert.Len(t, infos, 2)
+}
+
+func TestIsUnknownUserError(t *testing.T) {
+	assert.True(t, isUnknownUserError(user.UnknownUserError("missing")))
+	assert.False(t, isUnknownUserError(errors.New("unexpected lookup error")))
 }
