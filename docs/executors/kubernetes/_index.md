@@ -1396,6 +1396,7 @@ Use the following options:
 | `seccomp_profile.localhost_profile` | string | No | Path to a seccomp profile on the node. Required when type is `Localhost`. |
 | `app_armor_profile.type` | string | No | The AppArmor profile type. Valid values: `RuntimeDefault`, `Localhost`, `Unconfined`. Requires Kubernetes 1.30 or later. |
 | `app_armor_profile.localhost_profile` | string | No | The name of an AppArmor profile on the node. Required when type is `Localhost`. |
+| `proc_mount` | string | No | The type of `/proc` mount for the container. Valid values: `default`, `unmasked`. Other values are ignored. For more information, see [use an unmasked `/proc` to build container images](#use-an-unmasked-proc-to-build-container-images). |
 
 In the following example in the `config.toml`, the security context configuration:
 
@@ -1488,6 +1489,39 @@ For `Localhost` type profiles, specify the profile path:
 [runners.kubernetes.build_container_security_context.app_armor_profile]
   type = "Localhost"
   localhost_profile = "my-apparmor-profile"
+```
+
+### Use an unmasked `/proc` to build container images
+
+By default, the container runtime masks some paths in `/proc` and makes other paths read-only.
+Some tools that build OCI images without privileged mode need an unmasked `/proc`.
+For example, rootless BuildKit mounts a dedicated `/proc` for each `RUN` instruction,
+unless you start `buildkitd` with the `--oci-worker-no-process-sandbox` flag.
+To give a container an unmasked `/proc`, set `proc_mount` to `unmasked` in its security context.
+You can set `proc_mount` in the security context of the build, service, helper, or init-permissions container.
+
+Prerequisites:
+
+- The Kubernetes [`ProcMountType` feature gate](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/) is turned on.
+  It is turned on by default in Kubernetes 1.33 and later.
+- The cluster supports [user namespaces](#user-namespaces).
+
+When a container uses `proc_mount = "unmasked"`, the runner sets `hostUsers` to `false` for the whole pod,
+even if `host_users` or `KUBERNETES_HOST_USERS` is `true`.
+An unmasked `/proc` exposes kernel interfaces that the default masking hides,
+so Kubernetes requires user namespaces for an unmasked `/proc`.
+For more information, see [user namespaces](#user-namespaces).
+
+In the following example, the build container uses an unmasked `/proc`:
+
+```toml
+[[runners]]
+  executor = "kubernetes"
+  [runners.kubernetes]
+    [runners.kubernetes.build_container_security_context]
+      # You can also set proc_mount in helper_container_security_context,
+      # service_container_security_context, or init_permissions_container_security_context.
+      proc_mount = "unmasked"
 ```
 
 ### Set a pull policy
