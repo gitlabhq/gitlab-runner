@@ -395,6 +395,12 @@
     - <<: *if-default-branch
       variables:
         GO_CACHE_POLICY: pull-push
+    # A full clone fetches every branch and tag. MR pipelines publish no packages, so
+    # they clone shallow and ci/version uses the revision instead of a commit count.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      variables:
+        GIT_DEPTH: "20"
+        ALLOW_SHALLOW_VERSION: "true"
     - when: always
 
 ########################
