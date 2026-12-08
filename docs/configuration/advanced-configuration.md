@@ -1998,19 +1998,20 @@ credentials from the environment, you can define `AWS_ACCESS_KEY_ID` and
 
 - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5751) in GitLab Runner 18.4.0.
 - Object path in distributed caches [changed](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6628) in GitLab Runner 19.0 to include a shard prefix when `FF_HASH_CACHE_KEYS` is enabled.
+- `FF_HASH_CACHE_KEYS` [enabled by default](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39561) in GitLab Runner 19.7.
 
 {{< /history >}}
 
-In GitLab Runner 18.4.0 and later, you can hash cache keys with the
-`FF_HASH_CACHE_KEYS` [feature flag](feature-flags.md).
+In GitLab Runner 19.7 and later, GitLab Runner hashes cache keys by default.
+You can control this with the `FF_HASH_CACHE_KEYS` [feature flag](feature-flags.md).
 
-When `FF_HASH_CACHE_KEYS` is turned off (default), GitLab Runner sanitizes the
+When `FF_HASH_CACHE_KEYS` is turned off, GitLab Runner sanitizes the
 cache key before using it to build the path for both the local cache file and
 the object in the storage bucket. If the sanitization changes the cache key,
 GitLab Runner logs this change. If GitLab Runner cannot sanitize the cache key,
 it also logs this, and does not use this specific cache.
 
-When you turn on this feature flag, GitLab Runner hashes the cache key (SHA-256)
+When this feature flag is turned on, GitLab Runner hashes the cache key (SHA-256)
 before using it to build the path for the local cache artifact and the object in
 the remote storage bucket. GitLab Runner does not sanitize the cache key. To help
 you understand which cache key created a specific cache artifact, GitLab Runner
@@ -2058,27 +2059,51 @@ when many parallel jobs access the cache at high request rates.
 
 #### Cache key handling behavior summary
 
-When you change `FF_HASH_CACHE_KEYS`, GitLab Runner ignores existing cache artifacts
-because hashing the cache key changes the cache artifact's name and location.
+When you change `FF_HASH_CACHE_KEYS`, the name and location of each cache artifact change,
+because GitLab Runner builds the path from either the hashed or the original cache key.
 This change applies in both directions, from `FF_HASH_CACHE_KEYS=true` to
 `FF_HASH_CACHE_KEYS=false` and vice versa.
 
-If you run multiple runners that share a distributed cache but have different
-settings for `FF_HASH_CACHE_KEYS`, they do not share cache artifacts.
+GitLab Runner continues to use the cache artifacts stored at the previous location:
+
+- Distributed caches: In GitLab Runner 19.0 and later, GitLab Runner checks both locations
+  when it extracts a cache, and uses the newer cache artifact. It uploads the cache artifact
+  to the location for the current setting.
+- Local caches: In GitLab Runner 18.11 and later, GitLab Runner moves the cache artifact to
+  the location for the current setting when a job saves the cache. Until a job saves the cache,
+  jobs that extract it, such as jobs with `policy: pull`, have a cache miss.
+
+The helper image extracts and saves caches, so these versions refer to the helper image version.
+By default, the helper image version matches the GitLab Runner version.
+
+If you do not set `FF_HASH_CACHE_KEYS`, GitLab Runner 19.7 and later turns it on by default.
+To keep the previous behavior, set `FF_HASH_CACHE_KEYS` to `false` in the
+[`[runners.feature_flags]` section](feature-flags.md#enable-feature-flag-in-runner-configuration).
+
+Runners that share a distributed cache share cache artifacts when their `FF_HASH_CACHE_KEYS`
+settings differ, if all of them run GitLab Runner 19.0 or later.
+Runners earlier than 19.0 use only the location for their own setting.
+
+If sanitization changes a cache key, runners with `FF_HASH_CACHE_KEYS` turned off do not find
+the cache that runners with the flag turned on saved. The same applies when you turn off the flag.
+For example, sanitization changes keys that contain `\`, `%2F`, or a `..` path segment,
+such as `a/../b`.
+
+Tools outside GitLab Runner that find cache artifacts by their path, such as cleanup scripts
+or storage lifecycle rules for a cache key prefix, do not match the new path.
+Update these tools before you upgrade to GitLab Runner 19.7 or change `FF_HASH_CACHE_KEYS`.
 
 Therefore, best practice is:
 
-- Keep `FF_HASH_CACHE_KEYS` in sync across runners which share distributed
-  caches.
-
-- Expect cache misses, cache artifacts rebuild, and longer first job runs after
-  you change `FF_HASH_CACHE_KEYS`.
-
+- Upgrade all runners that share a distributed cache to GitLab Runner 19.0 or later before
+  any of them runs GitLab Runner 19.7 or later, or before you change `FF_HASH_CACHE_KEYS`.
+- Expect a cache miss for each local cache until a job saves the cache after you upgrade to
+  GitLab Runner 19.7 or change `FF_HASH_CACHE_KEYS`.
 - Expect additional network requests during the transition period while
   GitLab Runner checks both the primary and alternate cache locations.
 
 > [!warning]
-> If you turn on `FF_HASH_CACHE_KEYS` but run an older version of the helper binary
+> If `FF_HASH_CACHE_KEYS` is turned on and you run an older version of the helper binary
 > (for example, because you pinned the helper image to an older version), hashing the
 > cache key and uploading or downloading caches still works. However, GitLab Runner
 > does not maintain the metadata of cache artifacts.

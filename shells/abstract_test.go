@@ -5688,6 +5688,7 @@ func TestAbstractShell_writeBootVerifyProbesScript(t *testing.T) {
 		"cache probe with presigned urls": {
 			build: newBuild(true, &common.BootVerify{Enabled: true, VerifyCache: true}, func(b *common.Build) {
 				b.Runner.Cache = &cacheconfig.Config{Type: "test", Shared: true}
+				b.Runner.FeatureFlags = map[string]bool{featureflags.HashCacheKeys: false}
 			}),
 			runnerCommand: "runner-command",
 			wantContains: []string{
@@ -5706,6 +5707,7 @@ func TestAbstractShell_writeBootVerifyProbesScript(t *testing.T) {
 		"cache probe with gocloud urls": {
 			build: newBuild(true, &common.BootVerify{Enabled: true, VerifyCache: true}, func(b *common.Build) {
 				b.Runner.Cache = &cacheconfig.Config{Type: "goCloudTest", Shared: true}
+				b.Runner.FeatureFlags = map[string]bool{featureflags.HashCacheKeys: false}
 			}),
 			runnerCommand: "runner-command",
 			wantContains: []string{

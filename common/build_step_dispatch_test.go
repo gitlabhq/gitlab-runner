@@ -121,10 +121,10 @@ func TestBuildConcreteKitchenSink(t *testing.T) {
   ],
   "cache_archive": [
     {
-      "alternate_key": "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
+      "alternate_key": "foobar",
       "compression_level": "default",
       "descriptor": {},
-      "key": "foobar",
+      "key": "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
       "name": "foobar",
       "on_failure": true,
       "on_success": true,
@@ -139,9 +139,9 @@ func TestBuildConcreteKitchenSink(t *testing.T) {
       "sources": [
         {
           "alternate_descriptor": {},
-          "alternate_key": "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
+          "alternate_key": "foobar",
           "descriptor": {},
-          "key": "foobar",
+          "key": "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
           "name": "foobar"
         }
       ],
