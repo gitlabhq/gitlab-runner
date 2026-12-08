@@ -9,6 +9,7 @@ trap 'rm -rf "${tmp}"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+unset ALLOW_SHALLOW_VERSION
 
 failures=0
 expect() {
@@ -167,5 +168,14 @@ if ./ci/version 2>/dev/null; then
 else
     echo "ok: shallow clone fails"
 fi
+
+# Pipelines that publish no packages opt in to a revision-only version from a shallow clone.
+export ALLOW_SHALLOW_VERSION=true
+expect '^19\.6\.0~pre\.g[0-9a-f]{8}$'
+
+# The opt-in does not change the version from a full clone.
+cd "${tmp}/repo"
+expect '^19\.6\.0~pre\.1\.g[0-9a-f]{8}$'
+unset ALLOW_SHALLOW_VERSION
 
 exit "${failures}"
