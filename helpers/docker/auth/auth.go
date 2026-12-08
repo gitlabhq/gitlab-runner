@@ -79,16 +79,16 @@ func (ri RegistryInfos) Get(path string) (RegistryInfo, bool) {
 	return RegistryInfo{}, false
 }
 
-// Append adds a RegistryInfo to the list of known registries. If a RegistryInfo for the same registry path exists already,
-// an error is returned and the RegistryInfo is not appended.
-func (ri *RegistryInfos) Append(newInfo RegistryInfo) error {
+// add adds a RegistryInfo if one does not already exist for the same path.
+// It returns the existing source and false if an entry for the path is already set.
+func (ri *RegistryInfos) add(newInfo RegistryInfo) (string, bool) {
 	for _, existingInfo := range *ri {
 		if existingInfo.Path == newInfo.Path {
-			return fmt.Errorf("credentials for %q already set from %q, ignoring credentials from %q", existingInfo.Path, existingInfo.Source, newInfo.Source)
+			return existingInfo.Source, false
 		}
 	}
 	*ri = append(*ri, newInfo)
-	return nil
+	return "", true
 }
 
 type Logger interface {
@@ -481,8 +481,11 @@ func (res *RegistryInfos) appendAll(source string, configs []types.AuthConfig, l
 			AuthConfig: conf,
 		}
 
-		if err := res.Append(newRegistryInfo); err != nil {
-			logger.Debugln(fmt.Sprintf("Not adding Docker credentials: %s", err.Error()))
+		if existingSource, ok := res.add(newRegistryInfo); !ok {
+			logger.Debugln(fmt.Sprintf(
+				"Not adding Docker credentials: credentials for %q already set from %q, ignoring credentials from %q",
+				newRegistryInfo.Path, existingSource, newRegistryInfo.Source,
+			))
 		}
 	}
 
@@ -493,7 +496,7 @@ func (res *RegistryInfos) appendAll(source string, configs []types.AuthConfig, l
 }
 
 // Credential helper output is its own source, listed first so that it still
-// overrides a static entry for the same registry (Append keeps the first).
+// overrides a static entry for the same registry (add keeps the first).
 func getUserConfiguration(dockerAuthConfig string, gate credHelperGate) (string, []sourcedConfigs, error) {
 	static, fromHelpers, err := readConfigsSplit(bytes.NewBufferString(dockerAuthConfig), gate)
 	if err != nil {
@@ -508,7 +511,17 @@ func getUserConfiguration(dockerAuthConfig string, gate credHelperGate) (string,
 
 func (r Resolver) getHomeDirConfiguration(username string) (string, []sourcedConfigs, error) {
 	sourceFile, authConfigs, err := r.readDockerConfigsFromHomeDir(username)
-	if errors.Is(err, errPathTraversal) {
+	if errors.Is(err, errNoHomeDir) {
+		return "", nil, nil
+	}
+	if err != nil {
+		if sourceFile == "" {
+			if username != "" {
+				sourceFile = fmt.Sprintf("home directory for %q", username)
+			} else {
+				sourceFile = "home directory"
+			}
+		}
 		return sourceFile, nil, err
 	}
 
@@ -593,6 +606,9 @@ func (r Resolver) readDockerConfigsFromHomeDir(userName string) (string, []types
 	if userName != "" {
 		u, err := user.Lookup(userName)
 		if err != nil {
+			if isUnknownUserError(err) {
+				return "", nil, errNoHomeDir
+			}
 			return "", nil, err
 		}
 		homeDir = u.HomeDir
@@ -608,18 +624,20 @@ func (r Resolver) readDockerConfigsFromHomeDir(userName string) (string, []types
 	}
 
 	var f *os.File
-	var err error
+	var firstErr error
+	var firstErrFile string
 	for _, fn := range configFiles {
+		var err error
 		f, err = os.Open(fn)
 		if err == nil {
 			break
 		}
-	}
-	if err != nil && !os.IsNotExist(err) {
-		return "", nil, err
+		if !os.IsNotExist(err) && firstErr == nil {
+			firstErr, firstErrFile = err, fn
+		}
 	}
 	if f == nil {
-		return "", []types.AuthConfig{}, nil
+		return firstErrFile, []types.AuthConfig{}, firstErr
 	}
 	defer f.Close()
 
@@ -638,6 +656,9 @@ func readConfigsFromReader(r io.Reader, gate credHelperGate) ([]types.AuthConfig
 		return nil, nil
 	}
 
+	if static == nil {
+		static = make(map[string]types.AuthConfig, len(fromHelpers))
+	}
 	maps.Copy(static, fromHelpers)
 	return withStableOrder(static), nil
 }
