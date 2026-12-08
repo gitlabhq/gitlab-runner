@@ -49,7 +49,7 @@ require (
 	github.com/in-toto/in-toto-golang v0.11.0
 	github.com/invopop/jsonschema v0.14.0
 	github.com/jedib0t/go-pretty/v6 v6.9.3
-	github.com/johannesboyne/gofakes3 v1.3.0
+	github.com/johannesboyne/gofakes3 v1.4.0
 	github.com/joho/godotenv v1.5.1
 	github.com/jpillora/backoff v1.1.0
 	github.com/kardianos/service v1.2.4
