@@ -87,7 +87,7 @@ If you do not want to host the runner manager in AWS, you can use a credentials 
 
 For example:
 
-``` toml
+```ini
 ## credentials_file
 
 [default]
