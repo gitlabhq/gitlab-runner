@@ -1,7 +1,12 @@
-#!/usr/bin/env sh
+#!/usr/bin/env bash
 
-# modify git files to reflect their last change date
-git ls-files | while read -r file; do
-  commit_date=$(git log -1 --format=%cd --date=unix "$file")
-  touch -d "@$commit_date" "$file"
+# Set each tracked file's modification time from its blob hash, so the Go test cache sees the
+# same times in every clone, shallow or full. Times stay between 2001 and 2010 because Go does
+# not cache results for files modified in the last few seconds or in the future.
+git ls-files --stage -z | while IFS= read -r -d '' entry; do
+  meta=${entry%%$'\t'*}
+  file=${entry#*$'\t'}
+  blob=${meta#* }
+  blob=${blob%% *}
+  touch -h -d "@$((1000000000 + 16#${blob:0:7}))" "$file"
 done
