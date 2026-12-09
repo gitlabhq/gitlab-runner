@@ -187,6 +187,8 @@ func (r *RunSingleCommand) HandleArgs() {
 			logrus.Fatalf("Error loading runner by name: %v", err)
 		}
 		r.RunnerConfig = *runner
+	} else {
+		r.WarnOnDeprecatedStepRunnerImage()
 	}
 	if r.URL == "" {
 		logrus.Fatalln("Missing URL")

@@ -3215,6 +3215,68 @@ concurrent = 1
 	}
 }
 
+func TestLoadConfig_StepRunnerImageDeprecation(t *testing.T) {
+	const image = "example.invalid/step-runner:custom"
+	const warning = "The step_runner_image setting is deprecated and has no effect. Remove it from your runner configuration."
+
+	tests := map[string]struct {
+		setting          string
+		extraRunner      bool
+		expectedImage    string
+		expectedWarnings int
+	}{
+		"omitted": {},
+		"empty": {
+			setting: `step_runner_image = ""`,
+		},
+		"configured": {
+			setting:          fmt.Sprintf("step_runner_image = %q", image),
+			expectedImage:    image,
+			expectedWarnings: 1,
+		},
+		"mixed runners": {
+			setting:          fmt.Sprintf("step_runner_image = %q", image),
+			extraRunner:      true,
+			expectedImage:    image,
+			expectedWarnings: 1,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			logger := logrus.StandardLogger()
+			previousHooks := logger.ReplaceHooks(make(logrus.LevelHooks))
+			t.Cleanup(func() { logger.ReplaceHooks(previousHooks) })
+			hook := logrustest.NewGlobal()
+
+			config := "[[runners]]\nname = \"configured-runner\"\n" + tc.setting + "\n"
+			if tc.extraRunner {
+				config += "[[runners]]\nname = \"unconfigured-runner\"\n"
+			}
+			configFile := filepath.Join(t.TempDir(), "config.toml")
+			require.NoError(t, os.WriteFile(configFile, []byte(config), 0o600))
+
+			cfg := NewConfig()
+			for range 2 {
+				hook.Reset()
+				require.NoError(t, cfg.LoadConfig(configFile))
+				require.NotEmpty(t, cfg.Runners)
+				assert.Equal(t, tc.expectedImage, cfg.Runners[0].StepRunnerImage)
+
+				var warnings []*logrus.Entry
+				for _, entry := range hook.AllEntries() {
+					assert.NotContains(t, entry.Message, image)
+					if entry.Level == logrus.WarnLevel && entry.Message == warning {
+						warnings = append(warnings, entry)
+						assert.Equal(t, "configured-runner", entry.Data["runner_name"])
+					}
+				}
+				assert.Len(t, warnings, tc.expectedWarnings)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_ConcurrencyAlias(t *testing.T) {
 	tests := map[string]struct {
 		configContent      string

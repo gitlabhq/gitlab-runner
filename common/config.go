@@ -1562,7 +1562,9 @@ type RunnerSettings struct {
 
 	Autoscaler *AutoscalerConfig `toml:"autoscaler,omitempty" json:",omitempty"`
 
-	StepRunnerImage string `toml:"step_runner_image,omitempty" json:"step_runner_image" long:"step-runner-image" env:"STEP_RUNNER_IMAGE" description:"[ADVANCED] Override the default step-runner image used to inject the step-runner binary into the build container"`
+	// Deprecated: This setting has had no effect since 18.6.
+	// TODO: Remove in 20.0. See https://gitlab.com/gitlab-org/gitlab-runner/-/work_items/40831
+	StepRunnerImage string `toml:"step_runner_image,omitempty" json:"step_runner_image" long:"step-runner-image" env:"STEP_RUNNER_IMAGE" description:"Deprecated: this setting has no effect."`
 
 	// this is the combined labels from global defaults and this specific runner's labels
 	labels Labels
@@ -3026,6 +3028,14 @@ func (c *RunnerConfig) applyConcurrencyAlias(hasLimit, hasConcurrency bool) {
 	c.Concurrency = 0
 }
 
+// WarnOnDeprecatedStepRunnerImage also serves commands that get their runner
+// settings from flags or environment variables instead of a configuration file.
+func (c *RunnerConfig) WarnOnDeprecatedStepRunnerImage() {
+	if c.StepRunnerImage != "" {
+		c.Log().Warning("The step_runner_image setting is deprecated and has no effect. Remove it from your runner configuration.")
+	}
+}
+
 func (c *RunnerConfig) loadConfig(globalCfg *Config, hasLimit, hasConcurrency bool) error {
 	// Expand environment variables in credentials
 	c.Token = os.ExpandEnv(c.Token)
@@ -3035,6 +3045,7 @@ func (c *RunnerConfig) loadConfig(globalCfg *Config, hasLimit, hasConcurrency bo
 	}
 
 	c.applyConcurrencyAlias(hasLimit, hasConcurrency)
+	c.WarnOnDeprecatedStepRunnerImage()
 
 	if c.Machine != nil {
 		err := c.Machine.CompilePeriods()
