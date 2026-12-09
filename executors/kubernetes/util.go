@@ -439,7 +439,9 @@ func waitForPodRunning(
 func getPodLog(ctx context.Context, client kubernetes.Interface, pod *api.Pod) error {
 	count := int64(10)
 	podLogOptions := api.PodLogOptions{
-		Container: "helper",
+		// Every job pod has a build container.
+		// Concrete (native steps) pods have no helper container.
+		Container: buildContainerName,
 		Follow:    false,
 		TailLines: &count,
 	}

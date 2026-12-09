@@ -1026,6 +1026,19 @@ func TestWaitForPodLogsNodeName(t *testing.T) {
 	assert.Equal(t, map[string]string{"pod_name": "test-pod", "node_name": "node-1"}, fields)
 }
 
+func TestGetPodLogUsesBuildContainer(t *testing.T) {
+	version, _ := testVersionAndCodec()
+	var container string
+	httpClient := fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		container = req.URL.Query().Get("container")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	pod := &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}}
+
+	require.NoError(t, getPodLog(t.Context(), testKubernetesClient(version, httpClient), pod))
+	assert.Equal(t, buildContainerName, container)
+}
+
 func TestCreateResourceList(t *testing.T) {
 	mustGetParseError := func(t *testing.T, s string) error {
 		_, err := resource.ParseQuantity(s)
