@@ -375,9 +375,9 @@ This approach allows developers to optimize resource usage per job while maintai
 | `affinity`                                    | Specify affinity rules that determine which node runs the build. Read more about [using affinity](#define-a-list-of-node-affinities). |
 | `allow_privilege_escalation`                  | Run all containers with the `allowPrivilegeEscalation` flag enabled. When empty, it does not define the `allowPrivilegeEscalation` flag in the container `SecurityContext` and allows Kubernetes to use the default [privilege escalation](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/) behavior. |
 | `allowed_groups`                              | Array of group IDs that can be specified for container groups. If not present, all groups are allowed. For more information, see [configure container user and group](#configure-container-user-and-group). |
-| `allowed_images`                              | Wildcard list of images that can be specified in `.gitlab-ci.yml`. If not present all images are allowed (equivalent to `["*/*:*"]`). [View details](#restrict-docker-images-and-services). |
+| `allowed_images`                              | Wildcard list of images that can be specified in `.gitlab-ci.yml`. If not present, all images are allowed (equivalent to `["**"]`). [View details](#restrict-docker-images-and-services). |
 | `allowed_pull_policies`                       | List of pull policies that can be specified in the `.gitlab-ci.yml` file or the `config.toml` file. |
-| `allowed_services`                            | Wildcard list of services that can be specified in `.gitlab-ci.yml`. If not present all images are allowed (equivalent to `["*/*:*"]`). [View details](#restrict-docker-images-and-services). |
+| `allowed_services`                            | Wildcard list of services that can be specified in `.gitlab-ci.yml`. If not present, all images are allowed (equivalent to `["**"]`). [View details](#restrict-docker-images-and-services). |
 | `allowed_users`                               | Array of user IDs that can be specified for container users. If not present, all users are allowed. For more information, see [configure container user and group](#configure-container-user-and-group). |
 | `automount_service_account_token`             | Boolean to control whether the service account token automatically mounts in the build pod. |
 | `bearer_token`                                | Default bearer token used to launch build pods. |
@@ -3083,8 +3083,10 @@ build pods, without extra configuration for the other pods.
 ### Restrict Docker images and services
 
 You can restrict the Docker images that are used to run your jobs.
-To do this, you specify wildcard patterns. For example, to allow images
-from your private Docker registry only:
+To do this, you specify wildcard patterns in the `allowed_images` and `allowed_services` parameters.
+For more information, see the [doublestar documentation](https://github.com/bmatcuk/doublestar).
+
+For example, to allow images from your private Docker registry only:
 
 ```toml
 [[runners]]
