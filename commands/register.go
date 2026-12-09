@@ -439,7 +439,9 @@ func (s *RegisterCommand) Execute(context *cli.Context) {
 			"Refer to gitlab-runner register -h for the correct options.")
 	}
 
+	s.WarnOnDeprecatedStepRunnerImage()
 	s.mergeTemplate()
+	s.StepRunnerImage = "" //nolint:staticcheck // Drop the deprecated field after merging the template.
 
 	cfg := configfile.New(s.ConfigFile)
 	if err := cfg.Load(configfile.WithMutateOnLoad(func(config *common.Config) error {
