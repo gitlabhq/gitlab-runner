@@ -130,7 +130,8 @@ GitLab Runner generates a correlation ID for each API request to trace interacti
 When the API response from GitLab includes a correlation ID in the `X-Request-Id` header,
 the value (typically in ULID format) is used in logs. If the response doesn't include a correlation ID,
 GitLab Runner uses the UUID it generated for the request (lowercase hex format without dashes).
-A fallback correlation ID indicates the request did not reach GitLab Workhorse.
+A fallback correlation ID usually indicates that GitLab Runner did not receive a response from GitLab Workhorse.
+Either the request did not reach GitLab Workhorse, or the response was lost or replaced on the way back.
 The issue likely occurred at an intermediate hop (such as a WAF, CDN, load balancer, or proxy).
 
 You can use correlation IDs to match log entries across components and trace request flows.
