@@ -708,7 +708,29 @@ The `volumes` directive supports the following types of storage:
     - Runner's system ID
     - `<project-id>`
     - `<concurrency-id>`
-  - `<protection>`: The value is empty for builds on unprotected branches, and `-protected` for protected branch builds
+  - `<protection>`: `-protected` or empty:
+    - For GitLab Runner 18.3 to 18.7: `-protected` for jobs on protected branches.
+    - For GitLab Runner 18.8 to 19.6: `-protected` for jobs on protected branches, and for jobs with any cache key
+      that ends in `-protected`.
+    - For GitLab Runner 19.7 and later, working tree volumes: `-protected` for jobs on protected branches, regardless of
+      their cache keys. These volumes mount the project directory (`CI_PROJECT_DIR`) or one of its parents.
+      An example is the build volume used with `GIT_STRATEGY: fetch`.
+    - For GitLab Runner 19.7 and later, all other volumes: Follow the cache keys and the
+      [use separate caches for protected branches](https://docs.gitlab.com/ci/caching/#use-the-same-cache-for-all-branches)
+      setting. This includes volumes nested inside the project directory.
+      - Jobs on unprotected branches: Never `-protected`, regardless of their cache keys. This includes jobs started by
+        users with the Maintainer role, which get `-protected` cache keys. Those jobs still use the protected
+        distributed cache.
+      - Jobs on protected branches without `cache:` entries: `-protected`, regardless of the setting.
+        In projects with the setting turned off, give such a job a `cache:` entry if it must share these volumes with
+        other branches.
+      - Jobs on protected branches with `cache:` entries: `-protected` when any cache key ends in `-protected`.
+        GitLab adds that suffix when the setting is turned on. When the setting is turned off, or every entry uses
+        `cache:unprotect`, the job shares these volumes with jobs on unprotected branches. It can then read data
+        that those jobs wrote.
+      - GitLab 18.4.5, 18.5.3, and 18.6.1 give `-non_protected` cache keys to jobs that users with the
+        Developer role run on protected branches. Those jobs then share these volumes with unprotected
+        branches. Use GitLab 18.4.6, 18.5.4, 18.6.2, or later.
   - `<cache-dir>`: The configuration in `runners.docker.cache_dir`
 - For host-bound storage, use `<host-path>:<path>[:<mode>]`. GitLab Runner binds the `<path>`
   to `<host-path>` on the host system. The optional `<mode>` specifies whether this storage

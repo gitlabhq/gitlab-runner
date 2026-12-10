@@ -38,7 +38,12 @@ type ManagerConfig struct {
 	PermissionSetter permission.Setter
 	Driver           string
 	DriverOpts       map[string]string
-	Protected        bool
+	// Protected reports whether the job runs on a protected ref. Volumes whose destination is BasePath (the project
+	// directory) or one of its parents hold the working tree, so they follow Protected.
+	Protected bool
+	// CacheProtected reports whether volumes outside the project directory and its parents must be separated from
+	// non-protected refs. Volumes nested inside the project directory, such as node_modules, follow it too.
+	CacheProtected bool
 }
 
 type manager struct {
@@ -180,7 +185,7 @@ func (m *manager) createHostBasedCacheVolume(destination string) error {
 	// The leaf directory dir has a name with a length of:
 	//	- 42 chars when protected
 	//	- 32 chars when not protected (the length of the md5sum only)
-	dir := m.withProtected(hashPath(destination))
+	dir := withProtected(hashPath(destination), m.protectedFor(destination))
 	hostPath := m.parser.Path().Join(m.config.CacheDir, m.config.UniqueName, dir)
 
 	m.appendVolumeBind(&parser.Volume{
@@ -215,7 +220,8 @@ func (m *manager) createCacheVolume(
 	// volumeName might get quite long. Docker is however happy to create volumes with long names. There is the "myth"
 	// that volume names are treated like DNS labels, and thus only allow a length of 63 chars, however that does not hold
 	// true. In fact, we already create way longer names, and would catch those issues in various integration tests.
-	volumeName := m.withProtected(fmt.Sprintf("%s-cache-%s", name, hashedDestination))
+	protected := m.protectedFor(destination)
+	volumeName := withProtected(fmt.Sprintf("%s-cache-%s", name, hashedDestination), protected)
 
 	vBody := client.VolumeCreateOptions{
 		Name:       volumeName,
@@ -223,7 +229,7 @@ func (m *manager) createCacheVolume(
 		DriverOpts: m.config.DriverOpts,
 		Labels: m.labeler.Labels(map[string]string{
 			"destination": destination,
-			"protected":   strconv.FormatBool(m.config.Protected),
+			"protected":   strconv.FormatBool(protected),
 			"reusable":    strconv.FormatBool(reusable),
 			"type":        "cache",
 		}),
@@ -288,11 +294,23 @@ func (m *manager) Binds() []string {
 	return m.volumeBindings
 }
 
-// withProtected returns a string with a specific suffix when the config states, we are running against a protected
-// ref, or when any of the cache keys includes the `-protected` suffix.
+// protectedFor reports which protection applies to a volume mounted at the absolute destination. A volume at the
+// project directory or one of its parents, such as the build root, holds the working tree and always follows ref
+// protection, so a protected ref never shares that volume with unprotected refs
+// (https://gitlab.com/gitlab-org/gitlab/-/issues/547332). Without a known project directory every volume follows
+// ref protection. Every other volume, including one nested inside the project directory, follows the cache
+// protection.
+func (m *manager) protectedFor(destination string) bool {
+	if m.config.BasePath == "" || m.parser.Path().Contains(destination, m.config.BasePath) {
+		return m.config.Protected
+	}
+	return m.config.CacheProtected
+}
+
+// withProtected returns s with the protected suffix when protected is true.
 // See https://gitlab.com/gitlab-org/gitlab/-/work_items/494478.
-func (m *manager) withProtected(s string) string {
-	if !m.config.Protected {
+func withProtected(s string, protected bool) string {
+	if !protected {
 		return s
 	}
 	return s + protectedSuffix

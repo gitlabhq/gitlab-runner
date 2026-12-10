@@ -25,6 +25,7 @@ import (
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/strslice"
+	"github.com/moby/moby/api/types/volume"
 	mobyclient "github.com/moby/moby/client"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
@@ -3515,13 +3516,24 @@ func Test_CacheVolumeProtected(t *testing.T) {
 	tests := map[string]struct {
 		protectedRef          bool
 		cacheKey              string
+		noCache               bool
+		gitFetch              bool
 		expectProtectedVolume bool
 	}{
-		"not protected ref, not protected cache key": {false, "blammo", false},
-		"not protected ref, non_protected cache key": {false, "blammo-non_protected", false},
-		"protected ref, not protected cache key":     {true, "blammo", true},
-		"not protected ref, protected cache key":     {false, "blammo-protected", true},
-		"protected ref, protected cache key":         {true, "blammo-protected", true},
+		"not protected ref, not protected cache key":   {protectedRef: false, cacheKey: "blammo", expectProtectedVolume: false},
+		"not protected ref, non_protected cache key":   {protectedRef: false, cacheKey: "blammo-non_protected", expectProtectedVolume: false},
+		"protected ref, unsuffixed key (setting off)":  {protectedRef: true, cacheKey: "blammo", expectProtectedVolume: false},
+		"protected ref, non_protected key (unprotect)": {protectedRef: true, cacheKey: "blammo-non_protected", expectProtectedVolume: false},
+		"not protected ref, protected cache key":       {protectedRef: false, cacheKey: "blammo-protected", expectProtectedVolume: false},
+		"protected ref, protected cache key":           {protectedRef: true, cacheKey: "blammo-protected", expectProtectedVolume: true},
+		"protected ref, no cache":                      {protectedRef: true, noCache: true, expectProtectedVolume: true},
+		"not protected ref, no cache":                  {protectedRef: false, noCache: true, expectProtectedVolume: false},
+		"protected ref, unsuffixed key, git fetch": {
+			protectedRef: true, cacheKey: "blammo", gitFetch: true, expectProtectedVolume: false,
+		},
+		"not protected ref, unsuffixed key, git fetch": {
+			protectedRef: false, cacheKey: "blammo", gitFetch: true, expectProtectedVolume: false,
+		},
 	}
 
 	for name, tt := range tests {
@@ -3537,6 +3549,13 @@ func Test_CacheVolumeProtected(t *testing.T) {
 					Key:   tt.cacheKey,
 					Paths: spec.ArtifactPaths{"cached/*"},
 				},
+			}
+			if tt.noCache {
+				successfulBuild.Cache = nil
+			}
+			if tt.gitFetch {
+				successfulBuild.Variables = append(successfulBuild.Variables,
+					spec.Variable{Key: "GIT_STRATEGY", Value: "fetch"})
 			}
 
 			build := &common.Build{
@@ -3563,23 +3582,38 @@ func Test_CacheVolumeProtected(t *testing.T) {
 			require.NoError(t, err, "creating docker client")
 			defer client.Close()
 
-			// Inspect the created cache volume
+			// Inspect the created volumes
 			vols, err := client.VolumeList(context.Background(), mobyclient.VolumeListOptions{
 				Filters: mobyclient.Filters{}.Add("name", build.ProjectRealUniqueName()),
 			})
 			require.NoError(t, err)
-			assert.Len(t, vols.Items, 1)
-			vol := vols.Items[0]
 
-			assert.Equal(t, vol.Labels["com.gitlab.gitlab-runner.type"], "cache", "volume label 'com.gitlab.gitlab-runner.type' should be 'cache'")
-			assert.Equal(t, vol.Labels["com.gitlab.gitlab-runner.destination"], "/cache", "volume label 'com.gitlab.gitlab-runner.destination' should be '/cache'")
+			volumesAt := func(destination string) []volume.Volume {
+				var found []volume.Volume
+				for _, v := range vols.Items {
+					if v.Labels["com.gitlab.gitlab-runner.destination"] == destination {
+						found = append(found, v)
+					}
+				}
+				return found
+			}
 
-			if tt.expectProtectedVolume {
-				assert.True(t, strings.HasSuffix(vol.Name, "-protected"), "volume name should end in '-protected'")
-				assert.Equal(t, vol.Labels["com.gitlab.gitlab-runner.protected"], "true", "volume label 'com.gitlab.gitlab-runner.protected' should be 'true'")
-			} else {
-				assert.False(t, strings.HasSuffix(vol.Name, "-protected"), "volume name should NOT end in '-protected'")
-				assert.Equal(t, vol.Labels["com.gitlab.gitlab-runner.protected"], "false", "volume label 'com.gitlab.gitlab-runner.protected' should be 'false'")
+			assertProtection := func(t *testing.T, vol volume.Volume, protected bool) {
+				t.Helper()
+				assert.Equal(t, "cache", vol.Labels["com.gitlab.gitlab-runner.type"], "volume label 'com.gitlab.gitlab-runner.type' should be 'cache'")
+				assert.Equal(t, protected, strings.HasSuffix(vol.Name, "-protected"), "volume %q protected suffix", vol.Name)
+				assert.Equal(t, strconv.FormatBool(protected), vol.Labels["com.gitlab.gitlab-runner.protected"], "volume %q protected label", vol.Name)
+			}
+
+			cacheVols := volumesAt("/cache")
+			require.Len(t, cacheVols, 1)
+			assertProtection(t, cacheVols[0], tt.expectProtectedVolume)
+
+			if tt.gitFetch {
+				// The build volume always follows ref protection, whatever the cache keys say.
+				buildVols := volumesAt(build.RootDir)
+				require.Len(t, buildVols, 1)
+				assertProtection(t, buildVols[0], tt.protectedRef)
 			}
 		})
 	}
