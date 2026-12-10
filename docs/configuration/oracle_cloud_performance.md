@@ -21,9 +21,9 @@ This configuration applies to environments with:
 
 ## Add an empty directory volume
 
-To define an empty directory for GitLab Runner configuration, add the following block to the runners section of your `values.yaml` file:
+To define an empty directory for GitLab Runner configuration, add this TOML block to the `runners.config` string in your `values.yaml` file:
 
-```yaml
+```toml
 [[runners.kubernetes.volumes.empty_dir]]
   mount_path = "/var/lib"
   name = "docker-data"
