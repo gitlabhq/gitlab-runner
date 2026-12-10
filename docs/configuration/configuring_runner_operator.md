@@ -528,7 +528,7 @@ Some jobs (for example, `buildah`) need the `SETFCAP` capability granted to run 
 
 1. Update your `config.toml` and add the `SETFCAP` capability under the `kubernetes` section:
 
-   ```yaml
+   ```toml
    [[runners]]
      [runners.kubernetes]
      [runners.kubernetes.pod_security_context]
