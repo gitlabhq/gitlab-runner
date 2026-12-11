@@ -197,6 +197,31 @@ func TestEscapeForPosix(t *testing.T) {
 			input:    "ls *.txt",
 			expected: `"ls *.txt"`,
 		},
+		{
+			name:     "single quote",
+			input:    "it's",
+			expected: `"it's"`,
+		},
+		{
+			name:     "semicolon",
+			input:    "a;b",
+			expected: `"a;b"`,
+		},
+		{
+			name:     "tilde",
+			input:    "~user",
+			expected: `"~user"`,
+		},
+		{
+			name:     "tab and newline",
+			input:    "a\tb\nc",
+			expected: "\"a\tb\nc\"",
+		},
+		{
+			name:     "braces",
+			input:    "{a,b}",
+			expected: `"{a,b}"`,
+		},
 	}
 
 	for _, tt := range tests {

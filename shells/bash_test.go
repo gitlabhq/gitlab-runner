@@ -66,6 +66,10 @@ func TestBash_GenerateSaveScript(t *testing.T) {
 	script, err := common.GetShell("bash").GenerateSaveScript(info, "path", "echo hi")
 	require.NoError(t, err)
 	assert.Equal(t, "echo $'echo hi' > path.tmp\nchmod 777 path.tmp\nmv path.tmp path\n", script)
+
+	script, err = common.GetShell("bash").GenerateSaveScript(info, "dir with spaces/path", "echo hi")
+	require.NoError(t, err)
+	assert.Equal(t, "echo $'echo hi' > $'dir with spaces/path.tmp'\nchmod 777 $'dir with spaces/path.tmp'\nmv $'dir with spaces/path.tmp' $'dir with spaces/path'\n", script)
 }
 
 // TestBashWriter_IfFileReadable pins the guard emitted around optional git

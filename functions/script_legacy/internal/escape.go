@@ -66,7 +66,8 @@ func EscapeForPosix(s string) string {
 			buf.WriteRune('\\')
 			buf.WriteRune(r)
 			needsQuoting = true
-		case ' ', '!', '#', '%', '&', '(', ')', '*', '<', '=', '>', '?', '[', '|':
+		case ' ', '!', '#', '%', '&', '(', ')', '*', '<', '=', '>', '?', '[', '|',
+			'\'', ';', '~', '\t', '\n', '{', '}':
 			buf.WriteRune(r)
 			needsQuoting = true
 		default:

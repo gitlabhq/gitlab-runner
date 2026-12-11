@@ -16,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 )
@@ -238,4 +239,61 @@ func TestPowershell_VariableKeepsQuoteCharacters(t *testing.T) {
 
 		assert.Equal(t, want, runScriptLines(t, shell, writer))
 	})
+}
+
+// TestPowershell_JSONTerminationScriptReportsStageName runs the termination
+// script against a stage script under a path holding spaces and single quote
+// characters, and checks that both exit-status markers carry the stage name.
+func TestPowershell_JSONTerminationScriptReportsStageName(t *testing.T) {
+	onEachPowershell(t, func(t *testing.T, shell string, writer *PsWriter) {
+		dir := filepath.Join(t.TempDir(), "dir with spaces", "it's ‘’‚‛")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+
+		writer.useJSONInitializationTermination = true
+		stageScript := filepath.Join(dir, "step_script.ps1")
+		require.NoError(t, os.WriteFile(stageScript, []byte(writer.Finish(false)), 0o600))
+
+		terminationScript := filepath.Join(dir, "terminate_with_json_script.ps1")
+		require.NoError(t, os.WriteFile(terminationScript, []byte(PwshJSONTerminationScript(shell)), 0o600))
+
+		cmd := exec.Command(shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", terminationScript, stageScript)
+		cmd.Env = testEnv()
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "output: %s", out)
+
+		assert.Contains(t, string(out), `{"script": "step_script"}`)
+		assert.Contains(t, string(out), `{"command_exit_code": 0, "script": "step_script"}`)
+	})
+}
+
+// TestPowershell_GenerateSaveScriptKeepsPath runs a generated save script for a
+// path holding characters PowerShell expands or reads as quotes, and checks
+// that the script lands at that path.
+func TestPowershell_GenerateSaveScriptKeepsPath(t *testing.T) {
+	for _, shell := range []string{SNPowershell, SNPwsh} {
+		t.Run(shell, func(t *testing.T) {
+			helpers.SkipIntegrationTests(t, shell)
+
+			dir := filepath.Join(t.TempDir(), "it's a $b `c dir")
+			require.NoError(t, os.MkdirAll(dir, 0o755))
+			scriptPath := filepath.Join(dir, "script.ps1")
+
+			info := common.ShellScriptInfo{
+				Shell: shell,
+				Build: &common.Build{Runner: &common.RunnerConfig{RunnerSettings: common.RunnerSettings{ProxyExec: new(false)}}},
+			}
+			saveScript, err := common.GetShell(shell).GenerateSaveScript(info, scriptPath, "echo hi")
+			require.NoError(t, err)
+
+			cmd := exec.Command(shell, stdinCmdArgs(shell)...)
+			cmd.Stdin = strings.NewReader(saveScript)
+			cmd.Env = testEnv()
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "output: %s", out)
+
+			content, err := os.ReadFile(scriptPath)
+			require.NoError(t, err, "output: %s", out)
+			assert.Contains(t, string(content), "echo hi")
+		})
+	}
 }

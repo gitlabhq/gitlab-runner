@@ -19,19 +19,19 @@ const (
 	Bash = "bash"
 
 	BashDetectShellScript = `if [ -x /usr/local/bin/bash ]; then
-	exec /usr/local/bin/bash $@
+	exec /usr/local/bin/bash "$@"
 elif [ -x /usr/bin/bash ]; then
-	exec /usr/bin/bash $@
+	exec /usr/bin/bash "$@"
 elif [ -x /bin/bash ]; then
-	exec /bin/bash $@
+	exec /bin/bash "$@"
 elif [ -x /usr/local/bin/sh ]; then
-	exec /usr/local/bin/sh $@
+	exec /usr/local/bin/sh "$@"
 elif [ -x /usr/bin/sh ]; then
-	exec /usr/bin/sh $@
+	exec /usr/bin/sh "$@"
 elif [ -x /bin/sh ]; then
-	exec /bin/sh $@
+	exec /bin/sh "$@"
 elif [ -x /busybox/sh ]; then
-	exec /busybox/sh $@
+	exec /busybox/sh "$@"
 else
 	echo shell not found
 	exit 1
@@ -61,7 +61,7 @@ done
 	// executors that cannot directly retrieve the exit status of the script.
 	bashJSONTerminationScript = `runner_script_trap() {
 	exit_code=$?
-	out_json="{\"command_exit_code\": $exit_code, \"script\": \"$0\"}"
+	out_json="{\"command_exit_code\": $exit_code, \"script\": \"${0##*/}\"}"
 
 	echo ""
 	echo "$out_json"
@@ -88,7 +88,8 @@ trap runner_script_trap EXIT
 	// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39005.
 	bashExitOnScriptTerminationSignal = `trap 'exit 1' TERM`
 
-	bashJSONInitializationScript = `start_json="{\"script\": \"$0\"}"
+	// Only the script name is printed: a path holding '"' or '\' would break the JSON.
+	bashJSONInitializationScript = `start_json="{\"script\": \"${0##*/}\"}"
 echo "$start_json"
 `
 
@@ -498,7 +499,7 @@ func (b *BashShell) bashDetectScript(useLoginOrInteractiveShell bool) string {
 		args = "-l"
 	}
 
-	return strings.ReplaceAll(BashDetectShellScript, "$@", args)
+	return strings.ReplaceAll(BashDetectShellScript, `"$@"`, args)
 }
 
 func (b *BashShell) GetConfiguration(info common.ShellScriptInfo) (*common.ShellConfiguration, error) {
@@ -587,9 +588,10 @@ func (b *BashShell) GenerateSaveScript(info common.ShellScriptInfo, scriptPath, 
 }
 
 func (b *BashShell) generateSaveScript(w *BashWriter, scriptPath, script string) (string, error) {
-	w.Line(fmt.Sprintf("echo %s > %s.tmp", w.escape(script), scriptPath))
-	w.Line(fmt.Sprintf("chmod 777 %s.tmp", scriptPath))
-	w.Line(fmt.Sprintf("mv %s.tmp %s", scriptPath, scriptPath))
+	tmpPath := w.escape(scriptPath + ".tmp")
+	w.Line(fmt.Sprintf("echo %s > %s", w.escape(script), tmpPath))
+	w.Line(fmt.Sprintf("chmod 777 %s", tmpPath))
+	w.Line(fmt.Sprintf("mv %s %s", tmpPath, w.escape(scriptPath)))
 
 	return w.String(), nil
 }
