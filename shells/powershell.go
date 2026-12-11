@@ -29,7 +29,7 @@ const (
 	// When the shell is set to 'powershell', the UTF8 BOM character is prepended to the initialization script, which causes unmarshalling to fail.
 	// To prevent this, we add the 'echo ""' command.
 	// We also introduce the variable '$script_path' to extract the script name without extension from '$PSCommandPath'.
-	pwshJSONInitializationScript = `$script_path= %s -command "(Get-Item $PSCommandPath).BaseName"
+	pwshJSONInitializationScript = `$script_path= %s -command "(Get-Item -LiteralPath '$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($PSCommandPath))').BaseName"
 $start_json= '{"script": "' + $script_path + '"}'
 echo ""
 echo "$start_json"
@@ -72,7 +72,7 @@ param (
 )
 
 %[1]s -File $Path; $command_exit_code = [int]$LASTEXITCODE
-$script_path= %[1]s -command "(Get-Item $Path).BaseName"
+$script_path= %[1]s -command "(Get-Item -LiteralPath '$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Path))').BaseName"
 $out_json= '{"command_exit_code": ' + $command_exit_code + ', "script": "' + $script_path + '"}'
 echo ""
 echo "$out_json"
@@ -267,6 +267,11 @@ var psSingleQuoteEscaper = strings.NewReplacer(
 // character that could terminate it.
 func psSingleQuote(text string) string {
 	return "'" + psSingleQuoteEscaper.Replace(text) + "'"
+}
+
+// PsSingleQuote exposes psSingleQuote to executors that build PowerShell command lines.
+func PsSingleQuote(text string) string {
+	return psSingleQuote(text)
 }
 
 // github.com/PowerShell/PowerShell/blob/v7.3.1/src/System.Management.Automation/engine/parser/CharTraits.cs#L276-L282
@@ -954,7 +959,7 @@ func (b *PowerShell) generateSaveScript(w *PsWriter, info common.ShellScriptInfo
 	// $True and binds to StreamWriter(String, Boolean) (append), writing UTF-8 without a BOM.
 	// A BOM-less file is misread on Windows-1252 systems, corrupting multibyte characters
 	// such as the em dash (U+2014) and breaking the PowerShell parser.
-	w.Line(fmt.Sprintf("$sw = [System.IO.StreamWriter]::new(\"%s\", $False, $customEncoding)", scriptPath))
+	w.Line(fmt.Sprintf("$sw = [System.IO.StreamWriter]::new(%s, $False, $customEncoding)", psSingleQuote(scriptPath)))
 	w.Line("$sw.Write([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($in)))")
 	w.Line("$sw.Flush()")
 	w.Line("$sw.Close()")

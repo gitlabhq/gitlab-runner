@@ -92,6 +92,9 @@ var posixModeTable = [256]mode{
 
 	' ': quo, '!': quo, '#': quo, '%': quo, '&': quo, '(': quo, ')': quo,
 	'*': quo, '<': quo, '=': quo, '>': quo, '?': quo, '[': quo, '|': quo,
+	'\'': quo, ';': quo, '~': quo, '\t': quo, '\n': quo,
+	// Not special in POSIX sh, but bash brace expansion splits words on them.
+	'{': quo, '}': quo,
 }
 
 // PosixShellEscape double quotes strings and escapes a string where necessary.

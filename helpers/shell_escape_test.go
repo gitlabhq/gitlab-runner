@@ -84,6 +84,12 @@ func TestPosixShellEscape(t *testing.T) {
 		{"f", "f"},
 		{"\f", "\f"},
 		{"export variable='test' && echo $variable", `"export variable='test' && echo \$variable"`},
+		{"it's", `"it's"`},
+		{"a;b", `"a;b"`},
+		{"~user", `"~user"`},
+		{"a\tb", "\"a\tb\""},
+		{"a\nb", "\"a\nb\""},
+		{"{a,b}", `"{a,b}"`},
 	}
 
 	for _, test := range tests {

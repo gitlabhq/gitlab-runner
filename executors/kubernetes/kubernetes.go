@@ -48,6 +48,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/executors/kubernetes/autoscaler"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/kubernetes/internal/pull"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/kubernetes/internal/watchers"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/helperimage"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/dns"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker/auth"
@@ -74,7 +75,7 @@ const (
 	// detect shell can't even open that script. See getContainerInfo for why this
 	// fallback exists; the predefined-stage case reuses it with "<<<" folded into
 	// the "command" half.
-	fallbackExitStatusMarkerFmt = `'((%s %s; ec=$?; if [ $ec -ne 0 ]; then echo; echo "{\"command_exit_code\": $ec, \"script\": \"%s\"}"; fi) %s) &'`
+	fallbackExitStatusMarkerFmt = `((%s %s; ec=$?; if [ $ec -ne 0 ]; then echo; echo "{\"command_exit_code\": $ec, \"script\": \"%s\"}"; fi) %s) &`
 
 	waitLogFileTimeout = time.Minute
 
@@ -1414,10 +1415,12 @@ func (s *executor) getContainerInfo(cmd common.ExecutorCommand) (string, []strin
 
 	switch shell {
 	case shells.SNPwsh, shells.SNPowershell:
-		// Translates to roughly "/path/to/parse_pwsh_script.ps1 /path/to/stage_script"
+		// Translates to roughly "& '/path/to/parse_pwsh_script.ps1' '/path/to/stage_script'".
+		// The call operator is needed because a quoted path alone is only a string to PowerShell.
 		containerCommand = []string{
-			s.scriptPath(pwshJSONTerminationScriptName),
-			s.scriptPath(cmd.Stage),
+			"&",
+			shells.PsSingleQuote(s.scriptPath(pwshJSONTerminationScriptName)),
+			shells.PsSingleQuote(s.scriptPath(cmd.Stage)),
 			s.buildRedirectionCmd(shell),
 		}
 	default:
@@ -1438,16 +1441,17 @@ func (s *executor) getContainerInfo(cmd common.ExecutorCommand) (string, []strin
 			// is ever produced, so the runner would wait forever. Capture the exit code of
 			// the detect-shell invocation from outside and print a fallback marker whenever
 			// it comes back non-zero - the trap always exits 0 when it did get to run, so
-			// the two cases can't collide. The fallback marker includes the same "script"
-			// field the trap would have printed so StageCommandStatus.BuildStage() can still
+			// the two cases can't collide. The fallback marker includes the stage name as the
+			// "script" field, the only part StageCommandStatus.BuildStage() reads, so it can still
 			// identify the stage - otherwise a concurrent network error on the attach call
 			// would make checkScriptExecution fail to match this stage and retry needlessly.
-			fmt.Sprintf(fallbackExitStatusMarkerFmt,
-				s.scriptPath(detectShellScriptName),
-				s.scriptPath(cmd.Stage),
-				s.scriptPath(cmd.Stage),
+			// The name, unlike the full path, is safe inside the marker's quotes and JSON.
+			helpers.PosixShellEscape(fmt.Sprintf(fallbackExitStatusMarkerFmt,
+				helpers.PosixShellEscape(s.scriptPath(detectShellScriptName)),
+				helpers.PosixShellEscape(s.scriptPath(cmd.Stage)),
+				cmd.Stage,
 				s.buildRedirectionCmd(shell),
-			),
+			)),
 		}
 		if cmd.Predefined {
 			// "gitlab-runner-build" feeds the script path via stdin ("<<<") rather
@@ -1458,12 +1462,13 @@ func (s *executor) getContainerInfo(cmd common.ExecutorCommand) (string, []strin
 			containerCommand = []string{
 				"bash",
 				"-c",
-				fmt.Sprintf(fallbackExitStatusMarkerFmt,
+				helpers.PosixShellEscape(fmt.Sprintf(fallbackExitStatusMarkerFmt,
 					strings.Join(s.helperImageInfo.Cmd, " ")+" <<<",
-					s.scriptPath(cmd.Stage),
-					s.scriptPath(cmd.Stage),
+					// Escaped twice: the here-string content is itself parsed by the helper's bash.
+					helpers.PosixShellEscape(helpers.PosixShellEscape(s.scriptPath(cmd.Stage))),
+					cmd.Stage,
 					s.buildRedirectionCmd(shell),
-				),
+				)),
 			}
 		}
 	}
@@ -1561,13 +1566,13 @@ func (s *executor) buildPermissionsInitContainer(os string) (api.Container, erro
 	default:
 		var initCommand []string
 		if !s.Build.IsFeatureFlagOn(featureflags.UseLegacyKubernetesExecutionStrategy) {
-			initCommand = append(initCommand, fmt.Sprintf("touch %[1]s && (chmod 777 %[1]s || exit 0)", s.logFile()))
+			initCommand = append(initCommand, fmt.Sprintf("touch %[1]s && (chmod 777 %[1]s || exit 0)", helpers.PosixShellEscape(s.logFile())))
 		}
 		if suspendChmodCmd != "" {
 			initCommand = append(initCommand, suspendChmodCmd)
 		}
 		if s.Build.IsFeatureFlagOn(featureflags.UseDumbInitWithKubernetesExecutor) {
-			initCommand = append(initCommand, fmt.Sprintf("cp /usr/bin/dumb-init %s", s.scriptsDir()))
+			initCommand = append(initCommand, fmt.Sprintf("cp /usr/bin/dumb-init %s", helpers.PosixShellEscape(s.scriptsDir())))
 		}
 		container.Command = []string{"sh", "-c", strings.Join(initCommand, ";\n")}
 	}
@@ -1614,7 +1619,7 @@ func (s *executor) buildUiGidCollector(os string) (api.Container, error) {
 	}
 
 	if os == helperimage.OSTypeLinux {
-		container.Command = []string{"sh", "-c", fmt.Sprintf("> %s/%s", s.RootDir(), shells.BuildUidGidFile)}
+		container.Command = []string{"sh", "-c", "> " + helpers.PosixShellEscape(s.RootDir()+"/"+shells.BuildUidGidFile)}
 	}
 
 	return container, nil
@@ -1626,10 +1631,15 @@ func (s *executor) buildRedirectionCmd(shell string) string {
 		// this is important because our json decoder that detects the exit status
 		// of a job requires utf8.Converting command output to strings with %{"$_"}
 		// prevents a powershell complaint about native command output on stderr.
-		return fmt.Sprintf("2>&1 | %%{ \"$_\" } | Out-File -Append -Encoding UTF8 %s", s.logFile())
+		return fmt.Sprintf("2>&1 | %%{ \"$_\" } | Out-File -Append -Encoding UTF8 -LiteralPath %s", shells.PsSingleQuote(s.logFile()))
 	}
 
-	return fmt.Sprintf("2>&1 | tee -a %s", s.logFile())
+	if shell == shells.SNPwsh {
+		// pwsh parses this line, so the path needs PowerShell quoting even though tee is native.
+		return fmt.Sprintf("2>&1 | tee -a %s", shells.PsSingleQuote(s.logFile()))
+	}
+
+	return fmt.Sprintf("2>&1 | tee -a %s", helpers.PosixShellEscape(s.logFile()))
 }
 
 func (s *executor) processLogs(ctx context.Context) {

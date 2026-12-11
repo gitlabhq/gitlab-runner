@@ -57,6 +57,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/executors"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/kubernetes/internal/pull"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/kubernetes/internal/watchers"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/helperimage"
 	dns_test "gitlab.com/gitlab-org/gitlab-runner/helpers/dns/test"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
@@ -9110,6 +9111,33 @@ func TestExecutor_buildPermissionsInitContainer_SuspendResume(t *testing.T) {
 	assert.Contains(t, c.Command[2], fmt.Sprintf("mkdir -p %[1]s && chmod 0777 %[1]s", buildsPath))
 }
 
+func TestExecutor_initContainersWithSpacedDirs(t *testing.T) {
+	test.SkipIfGitLabCIOn(t, test.OSWindows)
+
+	dir := filepath.Join(t.TempDir(), "dir with spaces")
+
+	e := newSuspendableContainerExecutor(t, "test-image:latest")
+	e.Build.Job.Variables = spec.Variables{{Key: "CI_PROJECT_ID", Value: "0"}}
+	e.Config.Kubernetes.LogsBaseDir = dir
+	e.Config.BuildsDir = dir
+	e.pullManager.(*pull.MockManager).On("GetPullPolicyFor", uidGIDCollectorContainerName).Return(api.PullAlways, nil)
+
+	require.NoError(t, os.MkdirAll(e.logsDir(), 0o755))
+
+	initContainer, err := e.buildPermissionsInitContainer(helperimage.OSTypeLinux)
+	require.NoError(t, err)
+	uidGidCollector, err := e.buildUiGidCollector(helperimage.OSTypeLinux)
+	require.NoError(t, err)
+
+	for _, c := range []api.Container{initContainer, uidGidCollector} {
+		out, err := osexec.Command(c.Command[0], c.Command[1:]...).CombinedOutput()
+		require.NoError(t, err, "%s: %s", c.Name, out)
+	}
+
+	assert.FileExists(t, e.logFile())
+	assert.FileExists(t, filepath.Join(e.RootDir(), shells.BuildUidGidFile))
+}
+
 func TestExecutor_buildPermissionsInitContainer_NoSuspendResume_Unaffected(t *testing.T) {
 	e := newSuspendableContainerExecutor(t, "test-image:latest")
 	e.Build.Job.SuspendOptions = spec.SuspendOptions{}
@@ -9226,12 +9254,12 @@ func TestGetContainerInfo(t *testing.T) {
 				return []string{
 					"sh",
 					"-c",
-					fmt.Sprintf(fallbackExitStatusMarkerFmt,
+					helpers.PosixShellEscape(fmt.Sprintf(fallbackExitStatusMarkerFmt,
 						e.scriptPath(detectShellScriptName),
 						e.scriptPath(cmd.Stage),
-						e.scriptPath(cmd.Stage),
+						cmd.Stage,
 						e.buildRedirectionCmd("bash"),
-					),
+					)),
 				}
 			},
 		},
@@ -9246,12 +9274,12 @@ func TestGetContainerInfo(t *testing.T) {
 				return []string{
 					"bash",
 					"-c",
-					fmt.Sprintf(fallbackExitStatusMarkerFmt,
+					helpers.PosixShellEscape(fmt.Sprintf(fallbackExitStatusMarkerFmt,
 						strings.Join(e.helperImageInfo.Cmd, " ")+" <<<",
 						e.scriptPath(cmd.Stage),
-						e.scriptPath(cmd.Stage),
+						cmd.Stage,
 						e.buildRedirectionCmd("bash"),
-					),
+					)),
 				}
 			},
 		},
@@ -9263,8 +9291,9 @@ func TestGetContainerInfo(t *testing.T) {
 			expectedContainerName: buildContainerName,
 			getExpectedCommand: func(e *executor, cmd common.ExecutorCommand) []string {
 				return []string{
-					e.scriptPath(pwshJSONTerminationScriptName),
-					e.scriptPath(cmd.Stage),
+					"&",
+					"'" + e.scriptPath(pwshJSONTerminationScriptName) + "'",
+					"'" + e.scriptPath(cmd.Stage) + "'",
 					e.buildRedirectionCmd("pwsh"),
 				}
 			},
@@ -9278,9 +9307,50 @@ func TestGetContainerInfo(t *testing.T) {
 			expectedContainerName: helperContainerName,
 			getExpectedCommand: func(e *executor, cmd common.ExecutorCommand) []string {
 				return []string{
-					e.scriptPath(pwshJSONTerminationScriptName),
-					e.scriptPath(cmd.Stage),
+					"&",
+					"'" + e.scriptPath(pwshJSONTerminationScriptName) + "'",
+					"'" + e.scriptPath(cmd.Stage) + "'",
 					e.buildRedirectionCmd("pwsh"),
+				}
+			},
+		},
+		"powershell container info with special base dirs": {
+			executor: func() *executor {
+				e := setupExecutor(shells.SNPowershell, successfulResponse)
+				e.Config.Kubernetes.ScriptsBaseDir = "/it's scripts"
+				e.Config.Kubernetes.LogsBaseDir = "/it's $logs [x]"
+				return e
+			}(),
+			command: common.ExecutorCommand{
+				Stage: common.BuildStagePrepare,
+			},
+			expectedContainerName: buildContainerName,
+			getExpectedCommand: func(e *executor, cmd common.ExecutorCommand) []string {
+				return []string{
+					"&",
+					"'/it''s scripts/scripts-0-0/terminate_with_json_script.ps1'",
+					"'/it''s scripts/scripts-0-0/prepare_script.ps1'",
+					`2>&1 | %{ "$_" } | Out-File -Append -Encoding UTF8 -LiteralPath '/it''s $logs [x]/logs-0-0/output.log'`,
+				}
+			},
+		},
+		"pwsh container info with special base dirs": {
+			executor: func() *executor {
+				e := setupExecutor(shells.SNPwsh, successfulResponse)
+				e.Config.Kubernetes.ScriptsBaseDir = "/it's scripts"
+				e.Config.Kubernetes.LogsBaseDir = "/it's $logs [x]"
+				return e
+			}(),
+			command: common.ExecutorCommand{
+				Stage: common.BuildStagePrepare,
+			},
+			expectedContainerName: buildContainerName,
+			getExpectedCommand: func(e *executor, cmd common.ExecutorCommand) []string {
+				return []string{
+					"&",
+					"'/it''s scripts/scripts-0-0/terminate_with_json_script.ps1'",
+					"'/it''s scripts/scripts-0-0/prepare_script.ps1'",
+					`2>&1 | tee -a '/it''s $logs [x]/logs-0-0/output.log'`,
 				}
 			},
 		},
@@ -9319,7 +9389,7 @@ func TestGetContainerInfoReportsExitStatusWhenStageScriptMissing(t *testing.T) {
 	// exercises the same trap text the shell package hands the executor.
 	const jsonTerminationTrap = `runner_script_trap() {
 	exit_code=$?
-	out_json="{\"command_exit_code\": $exit_code, \"script\": \"$0\"}"
+	out_json="{\"command_exit_code\": $exit_code, \"script\": \"${0##*/}\"}"
 
 	echo ""
 	echo "$out_json"
@@ -9329,11 +9399,15 @@ func TestGetContainerInfoReportsExitStatusWhenStageScriptMissing(t *testing.T) {
 trap runner_script_trap EXIT
 `
 
+	// No space, so the quoting has to come from the other characters.
+	const specialBaseDirName = "it's;\"a\"`b`$c\\d"
+
 	successfulResponse, err := common.GetRemoteSuccessfulMultistepBuild()
 	require.NoError(t, err)
 
 	tests := map[string]struct {
 		predefined       bool
+		baseDirName      string
 		writeStageScript bool
 		scriptContent    string
 		wantMarker       bool
@@ -9399,11 +9473,47 @@ trap runner_script_trap EXIT
 			wantMarker:       true,
 			wantExitCode:     1,
 		},
+		"stage script in base dir with spaces": {
+			baseDirName:      "dir with spaces",
+			writeStageScript: true,
+			scriptContent:    jsonTerminationTrap + "echo stage ran\n",
+			wantMarker:       true,
+			wantExitCode:     0,
+		},
+		"predefined stage script in base dir with spaces": {
+			predefined:       true,
+			baseDirName:      "dir with spaces",
+			writeStageScript: true,
+			scriptContent:    jsonTerminationTrap + "echo stage ran\n",
+			wantMarker:       true,
+			wantExitCode:     0,
+		},
+		"stage script in base dir with shell-special characters": {
+			baseDirName:      specialBaseDirName,
+			writeStageScript: true,
+			scriptContent:    jsonTerminationTrap + "echo stage ran\n",
+			wantMarker:       true,
+			wantExitCode:     0,
+		},
+		"predefined stage script in base dir with shell-special characters": {
+			predefined:       true,
+			baseDirName:      specialBaseDirName,
+			writeStageScript: true,
+			scriptContent:    jsonTerminationTrap + "echo stage ran\n",
+			wantMarker:       true,
+			wantExitCode:     0,
+		},
+		"missing stage script in base dir with shell-special characters": {
+			baseDirName:      specialBaseDirName,
+			writeStageScript: false,
+			wantMarker:       true,
+			wantExitCode:     127,
+		},
 	}
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
-			tmp := t.TempDir()
+			tmp := filepath.Join(t.TempDir(), tt.baseDirName)
 
 			e := setupExecutor("bash", successfulResponse)
 			e.Config.RunnerSettings.Kubernetes.ScriptsBaseDir = tmp
@@ -9447,7 +9557,13 @@ trap runner_script_trap EXIT
 			if tt.wantMarker {
 				assert.Equal(t, 1, markerCount, "expected exactly one exit-status marker, got %d (double-report would confuse forwardLogLine): %s", markerCount, logContent)
 				assert.Contains(t, string(logContent), fmt.Sprintf(`"command_exit_code": %d`, tt.wantExitCode))
-				assert.Contains(t, string(logContent), fmt.Sprintf(`"script": "%s"`, e.scriptPath(cmd.Stage)))
+				var status shells.StageCommandStatus
+				for line := range strings.Lines(string(logContent)) {
+					if status.TryUnmarshal(strings.TrimSpace(line)) {
+						break
+					}
+				}
+				assert.Equal(t, cmd.Stage, status.BuildStage(), "marker must name the stage: %s", logContent)
 			} else {
 				assert.Equal(t, 0, markerCount, "unexpected exit-status marker for a successfully executed script: %s", logContent)
 				assert.Contains(t, string(logContent), "stage ran")
