@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -176,6 +179,51 @@ func TestGetKubeClientConfig(t *testing.T) {
 func TestWaitForPodRunning(t *testing.T) {
 	version, codec := testVersionAndCodec()
 	retries := 0
+	sandboxNotReady := []api.PodCondition{{Type: api.PodReadyToStartContainers, Status: api.ConditionFalse}}
+	userNSPod := &api.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"},
+		Spec:       api.PodSpec{HostUsers: new(false)},
+	}
+	// userNSPodPolls answers each poll with a scheduled hostUsers=false pod,
+	// changed by mutate, that is running from poll runningFrom. Polls run
+	// every 3s and the sandbox check is due from 10s after scheduling.
+	userNSPodPolls := func(runningFrom int, mutate func(*api.Pod)) func(*http.Request) (*http.Response, error) {
+		return func(*http.Request) (*http.Response, error) {
+			pod := userNSPod.DeepCopy()
+			pod.Spec.NodeName = "node-1"
+			pod.Status = api.PodStatus{Phase: api.PodPending, Conditions: slices.Clone(sandboxNotReady)}
+			mutate(pod)
+			if retries >= runningFrom {
+				pod.Status = api.PodStatus{Phase: api.PodRunning, ContainerStatuses: []api.ContainerStatus{{Ready: true}}}
+			}
+			retries++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       objBody(codec, pod),
+				Header:     map[string][]string{common.ContentType: {"application/json"}},
+			}, nil
+		}
+	}
+	plainPod := &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}}
+	podPolls := func(scheduledFrom, runningFrom int, mutate func(*api.Pod)) func(*http.Request) (*http.Response, error) {
+		return func(*http.Request) (*http.Response, error) {
+			pod := plainPod.DeepCopy()
+			pod.Status.Phase = api.PodPending
+			if retries >= scheduledFrom {
+				pod.Spec.NodeName = "node-1"
+				mutate(pod)
+			}
+			if retries >= runningFrom {
+				pod.Status = api.PodStatus{Phase: api.PodRunning, ContainerStatuses: []api.ContainerStatus{{Ready: true}}}
+			}
+			retries++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       objBody(codec, pod),
+				Header:     map[string][]string{common.ContentType: {"application/json"}},
+			}, nil
+		}
+	}
 
 	tests := []struct {
 		Name              string
@@ -189,7 +237,18 @@ func TestWaitForPodRunning(t *testing.T) {
 		ExactRetries      bool
 		ExpectContains    []string
 		ExpectNotContains []string
+		ExpectOutput      string
 		VerifyError       func(t *testing.T, err error)
+		// ExpectNoEventsList asserts the namespace-wide events LIST was never
+		// issued. That scan filters on an unindexed field, so the API server
+		// reads the namespace's entire events collection for it; not issuing it
+		// is the behaviour under test, and no assertion on phase or error can
+		// detect it firing.
+		ExpectNoEventsList bool
+		ExpectEventsList   bool
+		EventsListHangs    bool // the events LIST blocks until cancelled
+		// MaxWait, when set, bounds how long waitForPodRunning may take.
+		MaxWait time.Duration
 	}{
 		{
 			Name: "ensure function retries until ready",
@@ -242,8 +301,58 @@ func TestWaitForPodRunning(t *testing.T) {
 					return nil, fmt.Errorf("unexpected request")
 				}
 			},
+			PodEndPhase:       api.PodRunning,
+			Retries:           2,
+			ExpectNotContains: []string{"was scheduled on the node"},
+		},
+		{
+			Name:        "ensure the node is printed for a pod scheduled and ready between two polls",
+			Pod:         plainPod,
+			Config:      &common.KubernetesConfig{},
+			ClientFunc:  podPolls(1, 1, func(*api.Pod) {}),
 			PodEndPhase: api.PodRunning,
-			Retries:     2,
+			ExpectOutput: "Waiting for pod test-ns/test-pod to be running on the node <unknown>, status is Pending\n" +
+				"Pod test-ns/test-pod was scheduled on the node node-1\n",
+		},
+		{
+			Name:         "ensure the node is printed for a pod ready at the first poll",
+			Pod:          plainPod,
+			Config:       &common.KubernetesConfig{},
+			ClientFunc:   podPolls(0, 0, func(*api.Pod) {}),
+			PodEndPhase:  api.PodRunning,
+			ExpectOutput: "Pod test-ns/test-pod was scheduled on the node node-1\n",
+		},
+		{
+			Name:         "ensure the node is printed once",
+			Pod:          plainPod,
+			Config:       &common.KubernetesConfig{},
+			ClientFunc:   podPolls(0, 1, func(*api.Pod) {}),
+			PodEndPhase:  api.PodRunning,
+			ExpectOutput: "Waiting for pod test-ns/test-pod to be running on the node node-1, status is Pending\n",
+		},
+		{
+			Name:   "ensure the node is printed for a pod scheduled and failed between two polls",
+			Pod:    plainPod,
+			Config: &common.KubernetesConfig{},
+			ClientFunc: podPolls(1, math.MaxInt, func(pod *api.Pod) {
+				pod.Status.Phase = api.PodFailed
+			}),
+			PodEndPhase: api.PodFailed,
+			Error:       true,
+			ExpectOutput: "Waiting for pod test-ns/test-pod to be running on the node <unknown>, status is Pending\n" +
+				"Pod test-ns/test-pod was scheduled on the node node-1\n",
+		},
+		{
+			Name:   "ensure the node is printed for a pod whose image pull failed at the first poll",
+			Pod:    plainPod,
+			Config: &common.KubernetesConfig{},
+			ClientFunc: podPolls(0, math.MaxInt, func(pod *api.Pod) {
+				waiting := &api.ContainerStateWaiting{Reason: "ErrImagePull"}
+				pod.Status.ContainerStatuses = []api.ContainerStatus{{State: api.ContainerState{Waiting: waiting}}}
+			}),
+			PodEndPhase:  api.PodUnknown,
+			Error:        true,
+			ExpectOutput: "Pod test-ns/test-pod was scheduled on the node node-1\n",
 		},
 		{
 			Name: "ensure function errors if pod already succeeded",
@@ -452,6 +561,7 @@ func TestWaitForPodRunning(t *testing.T) {
 					Name:      "test-pod",
 					Namespace: "test-ns",
 				},
+				Spec: api.PodSpec{HostUsers: new(false)},
 			},
 			Config: &common.KubernetesConfig{},
 			ClientFunc: func(req *http.Request) (*http.Response, error) {
@@ -462,8 +572,16 @@ func TestWaitForPodRunning(t *testing.T) {
 							Name:      "test-pod",
 							Namespace: "test-ns",
 						},
+						// The sandbox check only runs for a pod that opted into a
+						// private user namespace, which is the only pod a runtime
+						// can reject for lacking user namespace support.
+						Spec: api.PodSpec{
+							HostUsers: new(false),
+							NodeName:  "node-1",
+						},
 						Status: api.PodStatus{
-							Phase: api.PodPending,
+							Phase:      api.PodPending,
+							Conditions: sandboxNotReady,
 						},
 					}
 					return &http.Response{
@@ -500,7 +618,132 @@ func TestWaitForPodRunning(t *testing.T) {
 			},
 		},
 		{
-			Name: "ensure no fast-fail on unrelated or transient FailedCreatePodSandBox events",
+			Name: "ensure fast-fail when runtime fails to join the pod user namespace",
+			Pod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "test-ns",
+				},
+				Spec: api.PodSpec{HostUsers: new(false)},
+			},
+			Config: &common.KubernetesConfig{},
+			ClientFunc: func(req *http.Request) (*http.Response, error) {
+				switch p, m := req.URL.Path, req.Method; {
+				case p == "/api/"+version+"/namespaces/test-ns/pods/test-pod" && m == http.MethodGet:
+					pod := &api.Pod{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "test-pod",
+							Namespace: "test-ns",
+						},
+						Spec: api.PodSpec{
+							HostUsers: new(false),
+							NodeName:  "node-1",
+						},
+						Status: api.PodStatus{
+							Phase:      api.PodPending,
+							Conditions: sandboxNotReady,
+						},
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       objBody(codec, pod),
+						Header:     map[string][]string{common.ContentType: {"application/json"}},
+					}, nil
+				default:
+					t.Errorf("unexpected request: %s %#v\n%#v", req.Method, req.URL, req)
+					return nil, fmt.Errorf("unexpected request")
+				}
+			},
+			Events: &api.EventList{
+				Items: []api.Event{
+					{
+						Reason:  "FailedCreatePodSandBox",
+						Message: "Failed to create pod sandbox: rpc error: code = Unknown desc = failed to start sandbox \"70a1146188fb20688275a0a80d36b0ae739111c87aaa1a04dc13142da74c21c7\": failed to create containerd task: failed to create shim task: OCI runtime create failed: creating container: cannot create gofer process: gofer: error setting namespace of type user and path \"/run/containerd/io.containerd.grpc.v1.cri/sandboxes/70a1146188fb20688275a0a80d36b0ae739111c87aaa1a04dc13142da74c21c7/pinned-namespaces/user\": invalid argument",
+					},
+				},
+			},
+			PodEndPhase: api.PodUnknown,
+			Error:       true,
+			VerifyError: func(t *testing.T, err error) {
+				var buildErr *common.BuildError
+				if !errors.As(err, &buildErr) {
+					t.Fatalf("expected a *common.BuildError, got: %T (%v)", err, err)
+				}
+				if buildErr.FailureReason != common.ConfigurationError {
+					t.Errorf("expected FailureReason %q, got %q", common.ConfigurationError, buildErr.FailureReason)
+				}
+				if !strings.Contains(err.Error(), "error setting namespace of type user") {
+					t.Errorf("expected error to mention the user namespace join failure, got: %s", err.Error())
+				}
+			},
+		},
+		{
+			// The sandbox check is gated on the pod's `hostUsers: false`, not on
+			// print_pod_warning_events. Without this case, restoring the old
+			// `printPodWarningEvents &&` guard would not fail any test.
+			Name: "ensure fast-fail on user namespaces when print_pod_warning_events is disabled",
+			Pod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "test-ns",
+				},
+				Spec: api.PodSpec{HostUsers: new(false)},
+			},
+			Config: &common.KubernetesConfig{
+				PrintPodWarningEvents: new(bool),
+			},
+			ClientFunc: func(req *http.Request) (*http.Response, error) {
+				switch p, m := req.URL.Path, req.Method; {
+				case p == "/api/"+version+"/namespaces/test-ns/pods/test-pod" && m == http.MethodGet:
+					pod := &api.Pod{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "test-pod",
+							Namespace: "test-ns",
+						},
+						Spec: api.PodSpec{
+							HostUsers: new(false),
+							NodeName:  "node-1",
+						},
+						Status: api.PodStatus{
+							Phase:      api.PodPending,
+							Conditions: sandboxNotReady,
+						},
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       objBody(codec, pod),
+						Header:     map[string][]string{common.ContentType: {"application/json"}},
+					}, nil
+				default:
+					t.Errorf("unexpected request: %s %#v\n%#v", req.Method, req.URL, req)
+					return nil, fmt.Errorf("unexpected request")
+				}
+			},
+			Events: &api.EventList{
+				Items: []api.Event{
+					{
+						Reason:  "FailedCreatePodSandBox",
+						Message: "Failed to create pod sandbox: can't set `spec.hostUsers: false`, RuntimeClass handler \"kata-qemu\" does not support user namespaces",
+					},
+				},
+			},
+			PodEndPhase: api.PodUnknown,
+			Error:       true,
+			VerifyError: func(t *testing.T, err error) {
+				var buildErr *common.BuildError
+				if !errors.As(err, &buildErr) {
+					t.Fatalf("expected a *common.BuildError, got: %T (%v)", err, err)
+				}
+				if buildErr.FailureReason != common.ConfigurationError {
+					t.Errorf("expected FailureReason %q, got %q", common.ConfigurationError, buildErr.FailureReason)
+				}
+				if !strings.Contains(err.Error(), "does not support user namespaces") {
+					t.Errorf("expected error to mention user namespaces, got: %s", err.Error())
+				}
+			},
+		},
+		{
+			Name: "ensure no events LIST for a pod that does not use user namespaces",
 			Pod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pod",
@@ -516,12 +759,72 @@ func TestWaitForPodRunning(t *testing.T) {
 							Name:      "test-pod",
 							Namespace: "test-ns",
 						},
+						// HostUsers deliberately unset.
 						Status: api.PodStatus{
 							Phase: api.PodPending,
 						},
 					}
 
 					if retries > 0 {
+						pod.Status.Phase = api.PodRunning
+						pod.Status.ContainerStatuses = []api.ContainerStatus{
+							{Ready: true},
+						}
+					}
+
+					retries++
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       objBody(codec, pod),
+						Header:     map[string][]string{common.ContentType: {"application/json"}},
+					}, nil
+				default:
+					t.Errorf("unexpected request: %s %#v\n%#v", req.Method, req.URL, req)
+					return nil, fmt.Errorf("unexpected request")
+				}
+			},
+			// Seeded, and must still never be fetched.
+			Events: &api.EventList{
+				Items: []api.Event{
+					{
+						Reason:  "FailedCreatePodSandBox",
+						Message: "Failed to create pod sandbox: can't set `spec.hostUsers: false`, RuntimeClass handler \"kata-qemu\" does not support user namespaces",
+					},
+				},
+			},
+			PodEndPhase:        api.PodRunning,
+			Retries:            1,
+			ExpectNoEventsList: true,
+		},
+		{
+			Name: "ensure no fast-fail on unrelated or transient FailedCreatePodSandBox events",
+			Pod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "test-ns",
+				},
+				Spec: api.PodSpec{HostUsers: new(false)},
+			},
+			Config: &common.KubernetesConfig{},
+			ClientFunc: func(req *http.Request) (*http.Response, error) {
+				switch p, m := req.URL.Path, req.Method; {
+				case p == "/api/"+version+"/namespaces/test-ns/pods/test-pod" && m == http.MethodGet:
+					pod := &api.Pod{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "test-pod",
+							Namespace: "test-ns",
+						},
+						Spec: api.PodSpec{
+							HostUsers: new(false),
+							NodeName:  "node-1",
+						},
+						Status: api.PodStatus{
+							Phase:      api.PodPending,
+							Conditions: sandboxNotReady,
+						},
+					}
+
+					if retries > 4 { // pending until after the check at t=12s
 						pod.Status.Phase = api.PodRunning
 						pod.Status.ContainerStatuses = []api.ContainerStatus{
 							{Ready: true},
@@ -549,75 +852,191 @@ func TestWaitForPodRunning(t *testing.T) {
 					},
 				},
 			},
-			PodEndPhase: api.PodRunning,
-			Retries:     1,
+			PodEndPhase:      api.PodRunning,
+			Retries:          1,
+			ExpectEventsList: true,
+		},
+		{
+			Name:   "ensure no events LIST once the pod's sandbox is ready, however long it pends",
+			Pod:    userNSPod,
+			Config: &common.KubernetesConfig{},
+			ClientFunc: userNSPodPolls(60, func(pod *api.Pod) {
+				if retries > 0 {
+					pod.Status.Conditions[0].Status = api.ConditionTrue
+				}
+			}),
+			PodEndPhase:        api.PodRunning,
+			ExpectNoEventsList: true,
+		},
+		{
+			Name:               "ensure no events LIST for an unscheduled pod",
+			Pod:                userNSPod,
+			Config:             &common.KubernetesConfig{},
+			ClientFunc:         userNSPodPolls(60, func(pod *api.Pod) { pod.Spec.NodeName = "" }),
+			PodEndPhase:        api.PodRunning,
+			ExpectNoEventsList: true,
+		},
+		{
+			// The LIST at t=12s is cut off at t=42s and the wait goes on. The
+			// next LIST waits 10s from then (t=54s), not from when the first
+			// one started, which would be the next poll at t=45s.
+			Name:             "ensure a hanging events LIST is bounded and paced from its end",
+			Pod:              userNSPod,
+			Config:           &common.KubernetesConfig{},
+			ClientFunc:       userNSPodPolls(10, func(*api.Pod) {}),
+			EventsListHangs:  true,
+			PodEndPhase:      api.PodRunning,
+			ExpectEventsList: true,
+		},
+		{
+			// Each poll that runs the LIST counts as one attempt but takes up
+			// to 30s, so unless its time is charged as attempts the 61 attempts
+			// take ~10m.
+			Name:             "ensure a hanging events LIST does not stretch the wait past poll_timeout",
+			Pod:              userNSPod,
+			Config:           &common.KubernetesConfig{},
+			ClientFunc:       userNSPodPolls(math.MaxInt, func(*api.Pod) {}),
+			EventsListHangs:  true,
+			PodEndPhase:      api.PodUnknown,
+			Error:            true,
+			ExpectEventsList: true,
+			// poll_timeout plus at most one poll_interval of overshoot.
+			MaxWait: time.Duration(common.KubernetesPollTimeout+common.KubernetesPollInterval) * time.Second,
+			VerifyError: func(t *testing.T, err error) {
+				assert.ErrorContains(t, err, "timed out waiting for pod to start (last phase: Pending)")
+			},
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.Name, func(t *testing.T) {
-			retries = 0
-			clientFunc := func(req *http.Request) (*http.Response, error) {
-				if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/events") {
-					events := test.Events
-					if events == nil {
-						events = &api.EventList{}
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       objBody(codec, events),
-						Header:     map[string][]string{common.ContentType: {"application/json"}},
-					}, nil
-				}
-				return test.ClientFunc(req)
-			}
-			c := testKubernetesClient(version, fake.CreateHTTPClient(clientFunc))
-
-			var output strings.Builder
-			fw := testWriter{
-				call: func(b []byte) (int, error) {
-					output.Write(b)
-					if retries < test.Retries {
-						if !strings.Contains(string(b), "Waiting for pod") {
-							t.Errorf("[%s] Expected to continue waiting for pod. Got: '%s'", test.Name, string(b))
+			synctest.Test(t, func(t *testing.T) {
+				retries = 0
+				eventsLists := 0
+				var lastListEnd time.Time
+				clientFunc := func(req *http.Request) (*http.Response, error) {
+					if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/events") {
+						eventsLists++
+						if !lastListEnd.IsZero() {
+							assert.GreaterOrEqual(t, time.Since(lastListEnd), sandboxCheckInterval,
+								"events LIST paced from when the previous one returned")
 						}
+						defer func() { lastListEnd = time.Now() }()
+						if test.EventsListHangs {
+							start := time.Now()
+							<-req.Context().Done()
+							assert.LessOrEqual(t, time.Since(start), 30*time.Second, "events LIST cut off")
+							return nil, req.Context().Err()
+						}
+						events := test.Events
+						if events == nil {
+							events = &api.EventList{}
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       objBody(codec, events),
+							Header:     map[string][]string{common.ContentType: {"application/json"}},
+						}, nil
 					}
-					return len(b), nil
-				},
-			}
-			phase, err := waitForPodRunning(t.Context(), c, test.Pod, fw, test.Config)
-
-			if err != nil && !test.Error {
-				t.Errorf("[%s] Expected success. Got: %s", test.Name, err.Error())
-				return
-			}
-
-			if phase != test.PodEndPhase {
-				t.Errorf("[%s] Invalid end state. Expected '%v', got: '%v'", test.Name, test.PodEndPhase, phase)
-				return
-			}
-
-			if test.ExactRetries && retries < test.Retries {
-				t.Errorf("[%s] Not enough retries. Expected: %d, got: %d", test.Name, test.Retries, retries)
-				return
-			}
-
-			for _, s := range test.ExpectContains {
-				if !strings.Contains(output.String(), s) {
-					t.Errorf("[%s] Expected output to contain %q. Got: %s", test.Name, s, output.String())
+					return test.ClientFunc(req)
 				}
-			}
-			for _, s := range test.ExpectNotContains {
-				if strings.Contains(output.String(), s) {
-					t.Errorf("[%s] Expected output not to contain %q. Got: %s", test.Name, s, output.String())
-				}
-			}
+				c := testKubernetesClient(version, fake.CreateHTTPClient(clientFunc))
 
-			if test.VerifyError != nil {
-				test.VerifyError(t, err)
-			}
+				var output strings.Builder
+				fw := testWriter{
+					call: func(b []byte) (int, error) {
+						output.Write(b)
+						if retries < test.Retries {
+							if !strings.Contains(string(b), "Waiting for pod") {
+								t.Errorf("[%s] Expected to continue waiting for pod. Got: '%s'", test.Name, string(b))
+							}
+						}
+						return len(b), nil
+					},
+				}
+				waitStart := time.Now()
+				phase, err := waitForPodRunning(t.Context(), c, test.Pod, fw, test.Config, nil)
+				if test.MaxWait > 0 {
+					assert.LessOrEqual(t, time.Since(waitStart), test.MaxWait, "[%s] wait bounded by poll_timeout", test.Name)
+				}
+
+				if err != nil && !test.Error {
+					t.Errorf("[%s] Expected success. Got: %s", test.Name, err.Error())
+					return
+				}
+
+				if phase != test.PodEndPhase {
+					t.Errorf("[%s] Invalid end state. Expected '%v', got: '%v'", test.Name, test.PodEndPhase, phase)
+					return
+				}
+
+				if test.ExactRetries && retries < test.Retries {
+					t.Errorf("[%s] Not enough retries. Expected: %d, got: %d", test.Name, test.Retries, retries)
+					return
+				}
+
+				for _, s := range test.ExpectContains {
+					if !strings.Contains(output.String(), s) {
+						t.Errorf("[%s] Expected output to contain %q. Got: %s", test.Name, s, output.String())
+					}
+				}
+				if test.ExpectOutput != "" {
+					assert.Equal(t, test.ExpectOutput, output.String())
+				}
+				for _, s := range test.ExpectNotContains {
+					if strings.Contains(output.String(), s) {
+						t.Errorf("[%s] Expected output not to contain %q. Got: %s", test.Name, s, output.String())
+					}
+				}
+
+				if test.ExpectNoEventsList {
+					assert.Zero(t, eventsLists, "[%s] Expected no events LIST to be issued", test.Name)
+				}
+				if test.ExpectEventsList {
+					assert.NotZero(t, eventsLists, "[%s] Expected an events LIST", test.Name)
+				}
+
+				if test.VerifyError != nil {
+					test.VerifyError(t, err)
+				}
+			})
 		})
 	}
+}
+
+func TestWaitForPodLogsNodeName(t *testing.T) {
+	pod := &api.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"},
+		Spec:       api.PodSpec{NodeName: "node-1"},
+		Status: api.PodStatus{
+			Phase:             api.PodRunning,
+			ContainerStatuses: []api.ContainerStatus{{Name: buildContainerName, Ready: true}},
+		},
+	}
+	e := newExecutor()
+	e.pod = pod
+	e.kubeClient = testclient.NewClientset(pod)
+	e.Build = &common.Build{
+		Runner:       &common.RunnerConfig{},
+		ExecutorData: &executorData{PodName: pod.Name},
+	}
+
+	require.NoError(t, e.waitForPod(t.Context(), nopWriteCloser{}))
+	fields := common.GetExecutorLogFields(e.Build.ExecutorData)
+	assert.Equal(t, map[string]string{"pod_name": "test-pod", "node_name": "node-1"}, fields)
+}
+
+func TestGetPodLogUsesBuildContainer(t *testing.T) {
+	version, _ := testVersionAndCodec()
+	var container string
+	httpClient := fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		container = req.URL.Query().Get("container")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	pod := &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}}
+
+	require.NoError(t, getPodLog(t.Context(), testKubernetesClient(version, httpClient), pod))
+	assert.Equal(t, buildContainerName, container)
 }
 
 func TestCreateResourceList(t *testing.T) {

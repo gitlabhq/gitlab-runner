@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 description: "Téléchargez, installez et configurez GitLab Runner en tant que service en mode utilisateur sur les systèmes Apple Silicon et Intel x86-64."
 title: Installer GitLab Runner sur macOS
 ---
@@ -270,7 +270,9 @@ gitlab-runner start
 
 ### Erreur : `couldn't build CA Chain` {#error-couldnt-build-ca-chain}
 
-Cette erreur peut se produire après une mise à jour vers GitLab Runner v15.5.0. Le message d'erreur complet est :
+Cette erreur affecte GitLab Runner 15.5.0 à 16.3. Dans GitLab Runner 16.4 et versions ultérieures, `FF_RESOLVE_FULL_TLS_CHAIN` prend par défaut la valeur `false` et l'erreur ne se produit plus. Le feature flag est obsolète et sera supprimé dans GitLab Runner 20.0.
+
+Le message d'erreur complet est :
 
 ```plaintext
 ERROR: Error on fetching TLS Data from API response... error  error=couldn't build CA Chain:
@@ -283,8 +285,8 @@ runner=x7kDEc9Q
 
 Pour résoudre cette erreur :
 
-1. Mettez à jour vers GitLab Runner v15.5.1 ou ultérieur.
-1. Si vous ne pouvez pas effectuer la mise à jour, définissez `FF_RESOLVE_FULL_TLS_CHAIN` sur `false` dans la [configuration `[runners.feature_flags]`](../configuration/feature-flags.md#enable-feature-flag-in-runner-configuration) :
+1. Mettez à niveau vers GitLab Runner 16.4 ou une version ultérieure, où le flag prend par défaut la valeur `false`.
+1. Dans GitLab Runner 15.5.1 à 16.3, définissez `FF_RESOLVE_FULL_TLS_CHAIN` sur `false` dans la [configuration `[runners.feature_flags]`](../configuration/feature-flags.md#enable-feature-flag-in-runner-configuration) :
 
    ```toml
    [[runners]]

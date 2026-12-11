@@ -33,6 +33,9 @@ const (
 var (
 	errServiceUnavailable = errors.New("service unavailable")
 	errTooLarge           = errors.New("too large")
+	errArtifactConflict   = errors.New(
+		"GitLab already has a different file stored for this job and artifact type (409 Conflict)",
+	)
 )
 
 type ArtifactsUploaderCommand struct {
@@ -165,6 +168,9 @@ func (c *ArtifactsUploaderCommand) Run() error {
 		return os.ErrPermission
 	case common.UploadTooLarge:
 		return errTooLarge
+	case common.UploadConflict:
+		// A plain error, not retryableError, so shouldRetry stops after this attempt.
+		return errArtifactConflict
 	case common.UploadFailed:
 		if err != nil {
 			return retryableError{err: err}

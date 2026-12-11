@@ -173,6 +173,12 @@ type Build struct {
 	// Unique ID for all running builds on this runner and this project
 	ProjectRunnerID int `json:"project_runner_id"`
 
+	// storageSlot replaces ProjectRunnerID in the names of volumes and shared
+	// directories. The goroutine that prepares the executor sets it at the start of
+	// each Prepare attempt, before StartBuild.
+	storageSlot    int
+	hasStorageSlot bool
+
 	// CurrentStage(), CurrentState() and CurrentExecutorStage() are called
 	// from the metrics go routine whilst a build is in-flight, so access
 	// to these variables requires a lock.
@@ -199,6 +205,10 @@ type Build struct {
 
 	Referees         []referees.Referee
 	ArtifactUploader func(config JobCredentials, bodyProvider ContentProvider, options ArtifactsOptions) (UploadState, string, error)
+
+	// ReleaseExecutorCapacity, when set, is called once the executor is no
+	// longer needed, before the final job update is sent.
+	ReleaseExecutorCapacity func()
 
 	urlHelper *url_helpers.GitAuthHelper
 
@@ -325,23 +335,7 @@ func (b *Build) FailureReason() spec.JobFailureReason {
 }
 
 func (b *Build) Log() *logrus.Entry {
-	fields := logrus.Fields{
-		"job":               b.ID,
-		"job_name":          b.JobInfo.Name,
-		"pipeline_id":       b.JobInfo.PipelineID,
-		"project":           b.JobInfo.ProjectID,
-		"project_full_path": b.JobInfo.ProjectFullPath,
-		"namespace_id":      b.JobInfo.NamespaceID,
-		"root_namespace_id": b.JobInfo.RootNamespaceID,
-		"gitlab_user_id":    b.JobInfo.UserID,
-		"runner_uuid":       b.RunnerInfo.UUID,
-	}
-	log.AddDeprecatedField(fields, "organization_id", b.JobInfo.OrganizationID)
-	l := b.Runner.Log().WithFields(fields)
-
-	if b.JobInfo.ScopedUserID != nil {
-		l = l.WithField("gitlab_scoped_user_id", *b.JobInfo.ScopedUserID)
-	}
+	l := b.Runner.Log().WithFields(b.LogFields())
 
 	// this is only set after the prepare stage has run
 	if b.Hostname != "" {
@@ -354,6 +348,40 @@ func (b *Build) Log() *logrus.Entry {
 	}
 
 	return l
+}
+
+func (b *Build) LogFields() logrus.Fields {
+	fields := logrus.Fields{
+		"job":               b.ID,
+		"job_name":          b.JobInfo.Name,
+		"job_stage":         b.JobInfo.Stage,
+		"ref":               b.GitInfo.Ref,
+		"job_tags":          b.JobInfo.TagList,
+		"pipeline_id":       b.JobInfo.PipelineID,
+		"project":           b.JobInfo.ProjectID,
+		"project_full_path": b.JobInfo.ProjectFullPath,
+		"namespace_id":      b.JobInfo.NamespaceID,
+		"root_namespace_id": b.JobInfo.RootNamespaceID,
+		"gitlab_user_id":    b.JobInfo.UserID,
+		"runner_uuid":       b.RunnerInfo.UUID,
+	}
+	log.AddDeprecatedField(fields, "organization_id", b.JobInfo.OrganizationID)
+
+	// Builds without a repo URL (the boot-verify canary) have no GitLab job
+	// behind them, so there is no meaningful URL to log.
+	if b.GitInfo.RepoURL != "" {
+		fields["job_url"] = b.JobURL()
+	}
+
+	if b.JobInfo.ScopedUserID != nil {
+		fields["gitlab_scoped_user_id"] = *b.JobInfo.ScopedUserID
+	}
+
+	if b.GitInfo.Protected != nil {
+		fields["ref_protected"] = *b.GitInfo.Protected
+	}
+
+	return fields
 }
 
 // ProjectUniqueShortName returns a unique name for the current build.
@@ -404,11 +432,28 @@ func (b *Build) ProjectRealUniqueName() string {
 		b.Runner.GetToken(),
 		b.Runner.GetSystemID(),
 		b.JobInfo.ProjectID,
-		b.ProjectRunnerID,
+		b.storageID(),
 	)
 
 	sum := sha256.Sum256([]byte(data))
 	return "runner-" + hex.EncodeToString(sum[:byteLen])
+}
+
+// UseSlotForStorage makes the names of volumes and shared directories depend on
+// the instance slot of the build, not on ProjectRunnerID. A slot is unique on
+// its instance and the same for every job that runs in it, so those jobs share
+// the same volumes and directories. ProjectRunnerID and CI_CONCURRENT_PROJECT_ID
+// do not change.
+func (b *Build) UseSlotForStorage(slot int) {
+	b.storageSlot = slot
+	b.hasStorageSlot = true
+}
+
+func (b *Build) storageID() int {
+	if b.hasStorageSlot {
+		return b.storageSlot
+	}
+	return b.ProjectRunnerID
 }
 
 func (b *Build) GetNetworkName() string {
@@ -448,7 +493,7 @@ func (b *Build) ProjectUniqueDir(sharedDir bool) string {
 	if sharedDir {
 		dir = path.Join(
 			b.Runner.ShortDescription(),
-			fmt.Sprintf("%d", b.ProjectRunnerID),
+			fmt.Sprintf("%d", b.storageID()),
 			dir,
 		)
 	}
@@ -563,6 +608,7 @@ func (b *Build) executeStepStage(ctx context.Context, connector steps.Connector,
 	section := helpers.BuildSection{
 		Name:        string(buildStage),
 		SkipMetrics: !b.Job.Features.TraceSections,
+		Collapsed:   b.shouldCollapseBuildSection(buildStage),
 		Run: func() error {
 			msg := fmt.Sprintf(
 				"%s%s%s",
@@ -652,19 +698,48 @@ func wrapStepStageErr(err error) error {
 		}
 	}
 
-	// If no exit code was found via "exit status" parsing, propagate the exit
-	// code from an inner BuildError if one exists. This handles the case where
-	// Docker's Connect() returns BuildError{ExitCode: N} (container exits before
-	// step-runner is ready) — that path already uses "exit code N" format so the
-	// string-cut above does not match.
-	if berr.ExitCode == 0 {
-		var innerBuildErr *BuildError
-		if errors.As(err, &innerBuildErr) && innerBuildErr.ExitCode != 0 {
+	applyConnectClassification(berr, err)
+
+	return berr
+}
+
+// applyConnectClassification fills in berr from what the executor's Connect()
+// reported: the exit code and failure reason of an inner BuildError, when the
+// checks in wrapStepStageErr did not set them, or RunnerSystemFailure for a
+// Connect() failure the executor did not classify.
+func applyConnectClassification(berr *BuildError, err error) {
+	// Propagate the exit code and failure reason of an inner BuildError, if
+	// one exists, when wrapStepStageErr's checks did not set them. This handles
+	// the case where Docker's Connect() returns BuildError{ExitCode: N}
+	// (container exits before step-runner is ready) — that path already uses
+	// "exit code N" format so the "exit status" parsing does not match — and
+	// keeps a reason the executor already chose, such as ImagePullFailure.
+	var innerBuildErr *BuildError
+	hasInnerBuildErr := errors.As(err, &innerBuildErr)
+	if hasInnerBuildErr {
+		if berr.ExitCode == 0 {
 			berr.ExitCode = innerBuildErr.ExitCode
+		}
+		if berr.FailureReason == "" {
+			berr.FailureReason = innerBuildErr.FailureReason
 		}
 	}
 
-	return berr
+	// A Connect() failure the executor did not classify happened before
+	// step-runner was reachable, so it is reported as a runner-side failure.
+	// Job code can run before that point (Docker's "job script as entrypoint"
+	// mode), so an executor must classify any failure that job output can
+	// cause, such as a malformed step-runner ready line. An inner BuildError
+	// counts as a classification only when it carries an exit code or a
+	// failure reason. The Kubernetes executor wraps a pod that left Running
+	// for a phase other than Failed (such as Unknown, when its node is lost)
+	// in a bare BuildError, which classifies nothing: that is a runner-side
+	// failure too.
+	classified := hasInnerBuildErr && (innerBuildErr.ExitCode != 0 || innerBuildErr.FailureReason != "")
+	var connErr *steps.ConnectError
+	if !classified && errors.As(err, &connErr) {
+		berr.FailureReason = RunnerSystemFailure
+	}
 }
 
 //nolint:gocognit
@@ -732,6 +807,7 @@ func (b *Build) executeStage(ctx context.Context, buildStage BuildStage, executo
 	section := helpers.BuildSection{
 		Name:        string(buildStage),
 		SkipMetrics: !b.Job.Features.TraceSections,
+		Collapsed:   b.shouldCollapseBuildSection(buildStage),
 		Run: func() error {
 			msg := fmt.Sprintf(
 				"%s%s%s",
@@ -1072,9 +1148,14 @@ func (b *Build) executeUploadReferees(ctx context.Context, startTime, endTime ti
 	}
 
 	jobCredentials := JobCredentials{
-		ID:    b.Job.ID,
-		Token: b.Job.Token,
-		URL:   b.Runner.RunnerCredentials.URL,
+		ID:          b.Job.ID,
+		JobURL:      b.Job.JobURL(),
+		Token:       b.Job.Token,
+		URL:         b.Runner.RunnerCredentials.GetAPIURL(),
+		TLSCAFile:   b.Runner.RunnerCredentials.TLSCAFile,
+		TLSCertFile: b.Runner.RunnerCredentials.TLSCertFile,
+		TLSKeyFile:  b.Runner.RunnerCredentials.TLSKeyFile,
+		AllowHTTP2:  b.Runner.RunnerCredentials.AllowHTTP2,
 	}
 
 	// execute and upload the results of each referee
@@ -1333,7 +1414,10 @@ func (b *Build) run(ctx, prepareCtx context.Context, trace JobTrace, executor Ex
 // process exists.
 func (b *Build) waitForBuildFinish(buildFinish <-chan error, timeout time.Duration) {
 	select {
-	case <-buildFinish:
+	case err := <-buildFinish:
+		if err != nil {
+			b.logger.Debugln("Build finished after it was canceled:", err)
+		}
 		return
 	case <-time.After(timeout):
 		b.logger.Warningln("Timed out waiting for the build to finish")
@@ -1553,6 +1637,13 @@ func (b *Build) Run(ctx context.Context, globalConfig *Config, trace JobTrace) (
 		}
 	}()
 
+	// Deferred here so it runs after the executor cleanup on every path.
+	defer func() {
+		if b.ReleaseExecutorCapacity != nil {
+			b.ReleaseExecutorCapacity()
+		}
+	}()
+
 	err = b.expandInputs()
 	if err != nil {
 		return &BuildError{FailureReason: ConfigurationError, Inner: err}
@@ -1607,6 +1698,10 @@ func (b *Build) Run(ctx context.Context, globalConfig *Config, trace JobTrace) (
 	if withContext, ok := b.ExecutorData.(WithContext); ok {
 		ctx, cancel = withContext.WithContext(ctx)
 		defer cancel()
+	}
+
+	if cs, ok := executor.(ContextSetter); ok {
+		cs.SetContext(ctx)
 	}
 
 	err = b.run(ctx, prepareCtx, trace, executor)
@@ -1775,6 +1870,7 @@ func (b *Build) executeResolveSecretsStage(trace JobTrace) error {
 	section := helpers.BuildSection{
 		Name:        string(BuildStageResolveSecrets),
 		SkipMetrics: !b.Job.Features.TraceSections,
+		Collapsed:   b.shouldCollapseBuildSection(BuildStageResolveSecrets),
 		Run: func() error {
 			logger := b.getNewLogger(trace, b.Log(), false)
 			defer logger.Close()
@@ -1809,6 +1905,7 @@ func (b *Build) executeBuildSection(options ExecutorPrepareOptions, provider Exe
 	section := helpers.BuildSection{
 		Name:        string(BuildStagePrepareExecutor),
 		SkipMetrics: !b.Job.Features.TraceSections,
+		Collapsed:   b.shouldCollapseBuildSection(BuildStagePrepareExecutor),
 		Run: func() error {
 			msg := fmt.Sprintf(
 				"%sPreparing the %q executor%s",
@@ -1952,6 +2049,27 @@ func (b *Build) GetCITLSVariables() spec.Variables {
 	return variables
 }
 
+// GetCIHTTP2Variables exposes the manager's resolved HTTP/2 setting to helper processes
+// that construct their own GitLab API client inside the build container.
+func (b *Build) GetCIHTTP2Variables() spec.Variables {
+	if b.Runner == nil {
+		return nil
+	}
+
+	allowHTTP2 := false
+	if b.Runner.RunnerCredentials.AllowHTTP2 != nil {
+		allowHTTP2 = *b.Runner.RunnerCredentials.AllowHTTP2
+	}
+
+	return spec.Variables{{
+		Key:      "RUNNER_ALLOW_HTTP2",
+		Value:    strconv.FormatBool(allowHTTP2),
+		Public:   true,
+		Internal: true,
+		File:     false,
+	}}
+}
+
 func (b *Build) IsSharedEnv() bool {
 	return b.ExecutorFeatures.Shared
 }
@@ -1986,6 +2104,7 @@ func (b *Build) getBaseVariablesBeforeJob() spec.Variables {
 func (b *Build) getBaseVariablesAfterJob() spec.Variables {
 	variables := make(spec.Variables, 0)
 
+	variables = append(variables, b.GetCIHTTP2Variables()...)
 	variables = append(variables, b.GetSharedEnvVariable())
 	variables = append(variables, AppVersion.Variables()...)
 	variables = append(variables, b.secretsVariables...)
@@ -2043,16 +2162,16 @@ func (b *Build) getResolvedFeatureFlags() spec.Variables {
 	return variables
 }
 
-// getNonFeatureFlagJobVariables gets job variables, excluding feature flags to prevent double inclusion
-// and to maintain the precedence of TOML-configured feature flags over job variables.
-func (b *Build) getNonFeatureFlagJobVariables() spec.Variables {
+// withoutFeatureFlags returns variables without the ones named after a feature flag, to prevent
+// double inclusion and to maintain the precedence of TOML-configured feature flags over them.
+func withoutFeatureFlags(variables spec.Variables) spec.Variables {
 	featureFlagNames := make(map[string]bool)
 	for _, ff := range featureflags.GetAll() {
 		featureFlagNames[ff.Name] = true
 	}
 
-	filtered := make(spec.Variables, 0, len(b.Variables))
-	for _, variable := range b.Variables {
+	filtered := make(spec.Variables, 0, len(variables))
+	for _, variable := range variables {
 		if !featureFlagNames[variable.Key] {
 			filtered = append(filtered, variable)
 		}
@@ -2063,9 +2182,10 @@ func (b *Build) getNonFeatureFlagJobVariables() spec.Variables {
 
 // GetAllVariables() returns final variables with a consistent precedence order:
 // 1. Resolved feature flags (TOML takes precedence over job variables)
-// 2. Base variables that come before job variables
+// 2. Base variables that come before job variables (excluding feature flags set in the runner's
+// environment, which are already part of the resolved values)
 // 3. Job variables (excluding feature flags to prevent overriding resolved values)
-// 4. Base variables that come after job variables
+// 4. Base variables that come after job variables (excluding feature flags, for example from secrets)
 func (b *Build) GetAllVariables() spec.Variables {
 	if b.allVariables != nil {
 		return b.allVariables
@@ -2078,11 +2198,13 @@ func (b *Build) GetAllVariables() spec.Variables {
 
 	variables := make(spec.Variables, 0)
 
-	// Phase 2: Add resolved feature flags first (maintains original precedence order)
+	// Phase 2: Add resolved feature flags first (maintains original precedence order).
+	// The feature flags are filtered here rather than in getBaseVariablesBeforeJob, because
+	// phase 1 reads the runner's environment through it to resolve them.
 	variables = append(variables, b.getResolvedFeatureFlags()...)
-	variables = append(variables, b.getBaseVariablesBeforeJob()...)
-	variables = append(variables, b.getNonFeatureFlagJobVariables()...)
-	variables = append(variables, b.getBaseVariablesAfterJob()...)
+	variables = append(variables, withoutFeatureFlags(b.getBaseVariablesBeforeJob())...)
+	variables = append(variables, withoutFeatureFlags(b.Variables)...)
+	variables = append(variables, withoutFeatureFlags(b.getBaseVariablesAfterJob())...)
 
 	b.allVariables = variables.Expand()
 
@@ -2195,11 +2317,11 @@ func (b *Build) getStageTimeoutContexts(parent context.Context, timeouts ...stag
 			// no relative durations for now...
 			b.logger.Warningln(fmt.Sprintf("Ignoring relative %s timeout: %v", timeout.configName, rawTimeout))
 
-		case hasDeadline && duration > jobTimeout:
-			// clamping timeouts to the job timeout happens automatically in `context.WithParent()`, mention it here
-			b.logger.Warningln(fmt.Sprintf("%s timeout: %v is longer than job timeout. Setting to job timeout", timeout.configName, rawTimeout))
-
-		case duration != 0:
+		case duration > 0:
+			if hasDeadline && duration > jobTimeout {
+				// context.WithTimeout uses the earlier parent deadline.
+				b.logger.Warningln(fmt.Sprintf("%s timeout: %v is longer than job timeout. Setting to job timeout", timeout.configName, rawTimeout))
+			}
 			stack[idx] = duration
 		}
 	}
@@ -2280,6 +2402,10 @@ func (b *Build) GetGitFetchFlags() []string {
 
 func (b *Build) GetGitSubmoduleUpdateFlags() []string {
 	return b.Settings().GitSubmoduleUpdateFlags
+}
+
+func (b *Build) GetGitLFSPullFlags() []string {
+	return b.Settings().GitLFSPullFlags
 }
 
 func (b *Build) IsDebugTraceEnabled() bool {
@@ -2373,6 +2499,15 @@ func NewBuild(
 func (b *Build) IsFeatureFlagOn(name string) bool {
 	val, ok := b.Settings().FeatureFlags[name]
 	return ok && val
+}
+
+func (b *Build) shouldCollapseBuildSection(stage BuildStage) bool {
+	if !b.IsFeatureFlagOn(featureflags.CollapseBuildSections) {
+		return false
+	}
+
+	// User-defined step stages, the concrete whole-job section and after_script should remain visible.
+	return stage != BuildStageAfterScript && stage != "concrete" && !strings.HasPrefix(string(stage), "step_")
 }
 
 // getFeatureFlagInfo returns the status of feature flags that differ

@@ -6,14 +6,20 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -21,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/gitlab-org/gitlab-runner/commands/internal/configfile"
+	"gitlab.com/gitlab-org/gitlab-runner/commands/internal/process_state"
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/executors"
@@ -29,6 +36,93 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/usage_log"
 	"gitlab.com/gitlab-org/gitlab-runner/log/test"
 )
+
+func TestProcessRunner_ReleasesExecutorOnceBeforeFinalUpdate(t *testing.T) {
+	logrus.SetOutput(io.Discard)
+
+	expected := []string{"cleanup", "release", "final update"}
+
+	for name, releasePanics := range map[string]bool{"release succeeds": false, "release panics": true} {
+		t.Run(name, func(t *testing.T) {
+			cfg := common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{Executor: "release-before-final-update"},
+			}
+
+			var sequence []string
+			record := func(event string) func(mock.Arguments) {
+				return func(mock.Arguments) { sequence = append(sequence, event) }
+			}
+
+			trace := common.NewMockLightJobTrace(t)
+			trace.On("SetFailuresCollector", mock.Anything)
+			trace.On("IsStdout").Return(false)
+			trace.On("SetCancelFunc", mock.Anything)
+			trace.On("SetAbortFunc", mock.Anything)
+			trace.On("SetDebugModeEnabled", mock.Anything)
+			trace.On("SetSupportedFailureReasonMapper", mock.Anything).Maybe()
+
+			// Build.Run sends the final update first; traceOutcome repeats a terminal call afterwards.
+			finalUpdate := sync.OnceFunc(func() { sequence = append(sequence, "final update") })
+			recordFinalUpdate := func(mock.Arguments) { finalUpdate() }
+			trace.On("Success").Run(recordFinalUpdate).Return(nil).Maybe()
+			trace.On("Fail", mock.Anything, mock.Anything).Run(recordFinalUpdate).Return(nil).Maybe()
+
+			network := common.NewMockNetwork(t)
+			network.On("RequestJob", mock.Anything, mock.Anything, mock.Anything).Return(func(context.Context, common.RunnerConfig, *common.SessionInfo) (*spec.Job, bool) {
+				return &spec.Job{ID: 1, Steps: []spec.Step{{Name: "script", Script: spec.StepScript{"true"}}}}, true
+			}).Once()
+			network.On("UpdateJob", mock.Anything, mock.Anything, mock.Anything).Return(common.UpdateJobResult{State: common.UpdateSucceeded})
+			network.On("ProcessJob", mock.Anything, mock.Anything).Return(trace, nil).Once()
+
+			executor := common.NewMockExecutor(t)
+			executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			executor.On("Shell").Return(&common.ShellScriptInfo{Shell: "script-shell"})
+			executor.On("Run", mock.Anything).Return(nil)
+			executor.On("Finish", mock.Anything).Once()
+			executor.On("Cleanup").Run(record("cleanup")).Once()
+
+			data := new(struct{ id int })
+			provider := common.NewMockExecutorProvider(t)
+			provider.On("Acquire", mock.Anything).Return(data, nil).Once()
+			provider.On("Release", &cfg, data).Run(func(mock.Arguments) {
+				sequence = append(sequence, "release")
+				if releasePanics {
+					panic("release failed")
+				}
+			}).Once()
+			provider.On("GetFeatures", mock.Anything).Return(nil)
+			provider.On("Create").Return(executor)
+
+			cmd := RunCommand{
+				network:           network,
+				executorProviders: executors.NewProviderRegistry(map[string]common.ExecutorProvider{cfg.Executor: provider}),
+				buildsHelper:      newBuildsHelper(),
+				configfile: configfile.New("", configfile.WithExistingConfig(
+					&common.Config{User: "git"},
+				), configfile.WithSystemID(common.UnknownSystemID)),
+			}
+			cmd.buildsHelper.getRunnerCounter(&cfg).adaptiveConcurrencyLimit = 100
+
+			hook, cleanup := test.NewHook()
+			defer cleanup()
+
+			var err error
+			require.NotPanics(t, func() {
+				err = cmd.processRunner(0, &cfg, make(chan *common.RunnerConfig, 1))
+			})
+
+			// A panicking release is logged and leaves the job result alone.
+			require.NoError(t, err)
+			trace.AssertNotCalled(t, "Fail", mock.Anything, mock.Anything)
+			assert.Equal(t, expected, sequence)
+
+			panicLogged := slices.ContainsFunc(hook.AllEntries(), func(entry *logrus.Entry) bool {
+				return entry.Level == logrus.ErrorLevel && strings.Contains(entry.Message, "release failed")
+			})
+			assert.Equal(t, releasePanics, panicLogged)
+		})
+	}
+}
 
 func TestProcessRunner_BuildLimit(t *testing.T) {
 	hook, cleanup := test.NewHook()
@@ -445,6 +539,7 @@ func TestRunCommand_doJobRequest(t *testing.T) {
 	tests := map[string]struct {
 		requestJob             func(ctx context.Context)
 		passSignal             func(c *RunCommand)
+		timeout                time.Duration
 		expectedContextTimeout bool
 	}{
 		"requestJob returns immediately": {
@@ -457,10 +552,25 @@ func TestRunCommand_doJobRequest(t *testing.T) {
 			passSignal:             func(_ *RunCommand) {},
 			expectedContextTimeout: true,
 		},
-		"requestJob interrupted by interrupt signal": {
+		"requestJob kept open through graceful shutdown": {
 			requestJob: waitForContext,
 			passSignal: func(c *RunCommand) {
-				c.runInterruptSignal <- os.Interrupt
+				c.runInterruptSignal <- syscall.SIGQUIT
+			},
+			expectedContextTimeout: true,
+		},
+		"requestJob cancelled when graceful shutdown wait expires": {
+			requestJob: waitForContext,
+			passSignal: func(c *RunCommand) {
+				c.runInterruptSignal <- syscall.SIGQUIT
+			},
+			timeout:                2 * gracefulJobRequestWait,
+			expectedContextTimeout: false,
+		},
+		"requestJob cancelled by forceful shutdown": {
+			requestJob: waitForContext,
+			passSignal: func(c *RunCommand) {
+				close(c.forcefulShutdown)
 			},
 			expectedContextTimeout: false,
 		},
@@ -475,39 +585,131 @@ func TestRunCommand_doJobRequest(t *testing.T) {
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
-			runner := new(common.RunnerConfig)
+			synctest.Test(t, func(t *testing.T) {
+				runner := new(common.RunnerConfig)
 
-			network := common.NewMockNetwork(t)
-			network.On("RequestJob", mock.Anything, *runner, mock.Anything).
-				Run(func(args mock.Arguments) {
-					ctx, ok := args.Get(0).(context.Context)
-					require.True(t, ok)
+				network := common.NewMockNetwork(t)
+				network.On("RequestJob", mock.Anything, *runner, mock.Anything).
+					Run(func(args mock.Arguments) {
+						ctx, ok := args.Get(0).(context.Context)
+						require.True(t, ok)
 
-					tt.requestJob(ctx)
-				}).
-				Return(returnedJob, true).
-				Once()
+						tt.requestJob(ctx)
+					}).
+					Return(returnedJob, true).
+					Once()
 
+				c := &RunCommand{
+					network:            network,
+					runInterruptSignal: make(chan os.Signal, 1),
+					runFinished:        make(chan bool),
+					forcefulShutdown:   make(chan struct{}),
+				}
+
+				timeout := tt.timeout
+				if timeout == 0 {
+					timeout = 1 * time.Second
+				}
+				ctx, cancelFn := context.WithTimeout(t.Context(), timeout)
+				defer cancelFn()
+
+				go tt.passSignal(c)
+
+				job, _ := c.doJobRequest(ctx, runner, nil)
+
+				assert.Equal(t, returnedJob, job)
+
+				if tt.expectedContextTimeout {
+					assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+					return
+				}
+				assert.NoError(t, ctx.Err())
+			})
+		})
+	}
+}
+
+func TestRunCommand_handleForcefulShutdown_CancelsOpenJobRequest(t *testing.T) {
+	runner := new(common.RunnerConfig)
+
+	requestOpen := make(chan struct{})
+	network := common.NewMockNetwork(t)
+	network.On("RequestJob", mock.Anything, *runner, mock.Anything).
+		Run(func(args mock.Arguments) {
+			ctx, ok := args.Get(0).(context.Context)
+			require.True(t, ok)
+
+			close(requestOpen)
+			<-ctx.Done()
+		}).
+		Return(nil, false).
+		Once()
+
+	c := &RunCommand{
+		network:             network,
+		buildsHelper:        newBuildsHelper(),
+		processStateTracker: process_state.NewTracker(),
+		configfile: configfile.New("", configfile.WithExistingConfig(
+			&common.Config{},
+		), configfile.WithSystemID(common.UnknownSystemID)),
+		runInterruptSignal: make(chan os.Signal, 1),
+		runFinished:        make(chan bool),
+		forcefulShutdown:   make(chan struct{}),
+		stopSignals:        make(chan os.Signal),
+		abortBuilds:        make(chan os.Signal),
+	}
+
+	requestDone := make(chan struct{})
+	go func() {
+		defer close(requestDone)
+		_, _ = c.doJobRequest(t.Context(), runner, nil)
+	}()
+	<-requestOpen
+
+	shutdownErr := make(chan error, 1)
+	go func() { shutdownErr <- c.handleForcefulShutdown() }()
+
+	select {
+	case <-requestDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleForcefulShutdown did not cancel the open job request")
+	}
+
+	// End the shutdown with runFinished: a stop signal would make it write
+	// mr.stopSignal while abortAllBuilds reads it.
+	close(c.runFinished)
+	assert.NoError(t, <-shutdownErr)
+}
+
+func TestRunCommand_requeueRunner(t *testing.T) {
+	tests := map[string]struct {
+		stopSignal       os.Signal
+		expectedRequeued bool
+	}{
+		"requeued while running": {
+			stopSignal:       nil,
+			expectedRequeued: true,
+		},
+		"not requeued after stop signal": {
+			stopSignal:       syscall.SIGQUIT,
+			expectedRequeued: false,
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
 			c := &RunCommand{
-				network:            network,
-				runInterruptSignal: make(chan os.Signal),
-				runFinished:        make(chan bool),
+				buildsHelper: newBuildsHelper(),
+				configfile: configfile.New("", configfile.WithExistingConfig(
+					&common.Config{},
+				), configfile.WithSystemID(common.UnknownSystemID)),
+				stopSignal: tt.stopSignal,
 			}
+			runners := make(chan *common.RunnerConfig, 1)
 
-			ctx, cancelFn := context.WithTimeout(t.Context(), 1*time.Second)
-			defer cancelFn()
+			c.requeueRunner(new(common.RunnerConfig), runners)
 
-			go tt.passSignal(c)
-
-			job, _ := c.doJobRequest(ctx, runner, nil)
-
-			assert.Equal(t, returnedJob, job)
-
-			if tt.expectedContextTimeout {
-				assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
-				return
-			}
-			assert.NoError(t, ctx.Err())
+			assert.Equal(t, tt.expectedRequeued, len(runners) == 1)
 		})
 	}
 }
@@ -1205,6 +1407,42 @@ func TestRunCommand_resetOneRunnerToken(t *testing.T) {
 				assert.Equal(t, "token1", runner.Token)
 				assert.Equal(t, time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC), runner.TokenObtainedAt)
 				assert.Equal(t, time.Date(2022, 1, 9, 0, 0, 0, 0, time.UTC), runner.TokenExpiresAt)
+			},
+		},
+		"one expiring runner with automatic rotation disabled": {
+			runners: []common.RunnerCredentials{
+				{
+					ID:              1,
+					Token:           "token1",
+					TokenObtainedAt: time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC),
+					TokenExpiresAt:  time.Date(2022, 1, 9, 0, 0, 0, 0, time.UTC),
+				},
+			},
+			testProcedure: func(t *testing.T, d *resetRunnerTokenTestController) {
+				runner := d.runCommand.configfile.Config().Runners[0]
+				runner.FeatureFlags = map[string]bool{featureflags.DisableAutomaticTokenRotation: true}
+
+				hook, cleanup := test.NewHook()
+				defer cleanup()
+
+				d.pushToWaitGroup(func() {
+					assert.False(t, d.runCommand.resetOneRunnerToken())
+					d.assertResetTokenNotCalled(t)
+					d.assertConfigSaveNotCalled(t)
+				})
+				d.handleRunAtCall(t, time.Date(2022, 1, 7, 0, 0, 0, 0, time.UTC))
+				d.wait()
+
+				var warning *logrus.Entry
+				for _, entry := range hook.AllEntries() {
+					if entry.Level == logrus.WarnLevel {
+						warning = entry
+					}
+				}
+				require.NotNil(t, warning, "expected a warning about the expiring token")
+				assert.Equal(t, "Automatic token rotation is disabled; the runner token is about to expire", warning.Message)
+				assert.Equal(t, runner.ShortDescription(), warning.Data["runner"])
+				assert.Equal(t, runner.GetSystemID(), warning.Data["system_id"])
 			},
 		},
 	}
@@ -1965,6 +2203,45 @@ func TestRunCommand_requestJob_HandlesUpdateAbort(t *testing.T) {
 	mockTrace.AssertExpectations(t)
 }
 
+func TestRunCommand_requestJob_PassesJobCredentialsToProcessJob(t *testing.T) {
+	runner := &common.RunnerConfig{
+		RunnerCredentials: common.RunnerCredentials{
+			Token: "test-token",
+		},
+	}
+
+	jobData := &spec.Job{
+		ID:                   123,
+		Token:                "job-token",
+		JobScopedRunnerToken: "gljsrt-test",
+	}
+
+	network := common.NewMockNetwork(t)
+	mockTrace := common.NewMockJobTrace(t)
+	mockTrace.On("SetFailuresCollector", mock.Anything).Return()
+	mockTrace.On("Finish").Return()
+
+	jobCredentials := mock.MatchedBy(func(c *common.JobCredentials) bool {
+		return c.ID == 123 && c.Token == "job-token" && c.JobScopedRunnerToken == "gljsrt-test"
+	})
+
+	network.On("RequestJob", mock.Anything, *runner, mock.Anything).Return(jobData, true)
+	network.On("ProcessJob", *runner, jobCredentials).Return(mockTrace, nil)
+	// UpdateAbort ends requestJob once the credentials have been passed on
+	network.On("UpdateJob", *runner, jobCredentials, mock.Anything).
+		Return(common.UpdateJobResult{State: common.UpdateAbort})
+
+	cmd := &RunCommand{
+		network: network,
+	}
+
+	trace, response, _, err := cmd.requestJob(runner, nil)
+
+	assert.Nil(t, trace)
+	assert.Nil(t, response)
+	assert.NoError(t, err)
+}
+
 func TestRunCommand_requestJob_HandlesCancelRequested(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
@@ -2251,4 +2528,302 @@ func TestRunCommand_requestJob_UpdateAbortStillFinishesWithoutFinalState(t *test
 
 	network.AssertExpectations(t)
 	mockTrace.AssertExpectations(t)
+}
+
+type warmupTestProvider struct {
+	*common.MockExecutorProvider
+	ready   bool
+	pending string
+	served  []*common.RunnerConfig
+}
+
+func (p *warmupTestProvider) WarmupReady(runners []*common.RunnerConfig) (bool, string) {
+	p.served = runners
+	return p.ready, p.pending
+}
+
+func TestServeHealthReady(t *testing.T) {
+	machineRunner := &common.RunnerConfig{
+		RunnerCredentials: common.RunnerCredentials{Token: "machine-token"},
+		RunnerSettings:    common.RunnerSettings{Executor: "docker+machine"},
+	}
+	shellRunner := &common.RunnerConfig{
+		RunnerCredentials: common.RunnerCredentials{Token: "shell-token"},
+		RunnerSettings:    common.RunnerSettings{Executor: "shell"},
+	}
+
+	newCmd := func(t *testing.T, provider common.ExecutorProvider) *RunCommand {
+		return &RunCommand{
+			executorProviders: executors.NewProviderRegistry(map[string]common.ExecutorProvider{
+				"docker+machine": provider,
+				"shell":          common.NewMockExecutorProvider(t),
+			}),
+			configfile: configfile.New("", configfile.WithExistingConfig(
+				&common.Config{Runners: []*common.RunnerConfig{machineRunner, shellRunner}},
+			), configfile.WithSystemID(common.UnknownSystemID)),
+		}
+	}
+
+	probe := func(mr *RunCommand) (int, string) {
+		rec := httptest.NewRecorder()
+		mr.serveHealthReady(rec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+		return rec.Code, rec.Body.String()
+	}
+
+	t.Run("503 while boot-verify is pending", func(t *testing.T) {
+		provider := &warmupTestProvider{MockExecutorProvider: common.NewMockExecutorProvider(t), ready: true}
+		mr := newCmd(t, provider)
+
+		code, body := probe(mr)
+		assert.Equal(t, http.StatusServiceUnavailable, code)
+		assert.Equal(t, "boot-verify pending\n", body)
+		assert.Nil(t, provider.served)
+	})
+
+	t.Run("200 when the provider has no warm-up", func(t *testing.T) {
+		mr := newCmd(t, common.NewMockExecutorProvider(t))
+		mr.bootVerifyReady.Store(true)
+
+		code, body := probe(mr)
+		assert.Equal(t, http.StatusOK, code)
+		assert.Equal(t, "ready\n", body)
+	})
+
+	t.Run("503 with the warm-up body while the pool is short", func(t *testing.T) {
+		provider := &warmupTestProvider{
+			MockExecutorProvider: common.NewMockExecutorProvider(t),
+			pending:              "warm-up: booted 61/120 (machine-t)",
+		}
+		mr := newCmd(t, provider)
+		mr.bootVerifyReady.Store(true)
+
+		code, body := probe(mr)
+		assert.Equal(t, http.StatusServiceUnavailable, code)
+		assert.Equal(t, "warm-up: booted 61/120 (machine-t)\n", body)
+		assert.Equal(t, []*common.RunnerConfig{machineRunner}, provider.served)
+	})
+
+	t.Run("200 once warm-up reports ready and after it stops reporting ready", func(t *testing.T) {
+		provider := &warmupTestProvider{MockExecutorProvider: common.NewMockExecutorProvider(t), pending: "warm-up: booted 0/120 (machine-t)"}
+		mr := newCmd(t, provider)
+		mr.bootVerifyReady.Store(true)
+
+		code, _ := probe(mr)
+		assert.Equal(t, http.StatusServiceUnavailable, code)
+
+		provider.ready = true
+		code, body := probe(mr)
+		assert.Equal(t, http.StatusOK, code)
+		assert.Equal(t, "ready\n", body)
+
+		provider.ready = false
+		provider.served = nil
+		code, _ = probe(mr)
+		assert.Equal(t, http.StatusOK, code)
+		assert.Nil(t, provider.served)
+	})
+}
+
+func TestRunCommand_beginShutdownOfExecutorProviders(t *testing.T) {
+	config := &common.Config{User: "git"}
+
+	aware := common.NewMockShutdownAwareExecutorProvider(t)
+	aware.EXPECT().BeginShutdown(config).Once()
+
+	// Managed and plain providers are not asked; an unexpected call fails the mock.
+	managed := common.NewMockManagedExecutorProvider(t)
+	plain := common.NewMockExecutorProvider(t)
+
+	type awareProvider struct {
+		common.ExecutorProvider
+		*common.MockShutdownAwareExecutorProvider
+	}
+	type managedProvider struct {
+		common.ExecutorProvider
+		*common.MockManagedExecutorProvider
+	}
+
+	cmd := RunCommand{
+		executorProviders: executors.NewProviderRegistry(map[string]common.ExecutorProvider{
+			"aware":   awareProvider{plain, aware},
+			"managed": managedProvider{plain, managed},
+			"plain":   plain,
+		}),
+		configfile: configfile.New("", configfile.WithExistingConfig(config), configfile.WithSystemID(common.UnknownSystemID)),
+	}
+
+	cmd.beginShutdownOfExecutorProviders()
+}
+
+// TestRunCommand_updateWorkers_ZeroConcurrent covers the fatal line emitted when `concurrent` is
+// below 1. The message must be the explanation, not the return values of fmt.Printf.
+func TestRunCommand_updateWorkers_ZeroConcurrent(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	origOut := logrus.StandardLogger().Out
+	origExit := logrus.StandardLogger().ExitFunc
+	logrus.SetOutput(io.Discard)
+	exitCode := -1
+	logrus.StandardLogger().ExitFunc = func(code int) { exitCode = code }
+	t.Cleanup(func() {
+		logrus.SetOutput(origOut)
+		logrus.StandardLogger().ExitFunc = origExit
+	})
+
+	cmd := RunCommand{
+		buildsHelper:      newBuildsHelper(),
+		configfile:        configfile.New("", configfile.WithExistingConfig(&common.Config{Concurrent: 0})),
+		runnerWorkerSlots: prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_worker_slots"}),
+	}
+
+	workerIndex := 0
+	assert.Nil(t, cmd.updateWorkers(&workerIndex, make(chan int), make(chan bool)))
+	assert.Equal(t, 1, exitCode)
+
+	entry := hook.LastEntry()
+	require.NotNil(t, entry)
+	assert.Equal(t, logrus.FatalLevel, entry.Level)
+	assert.Contains(t, entry.Message, "'concurrent = 0' means that no jobs will be processed")
+	assert.EqualValues(t, 0, entry.Data["max_builds"])
+}
+
+// TestRunCommand_checkConfig_LogsLoadError covers a config file that changed on disk but cannot
+// be loaded. The failure must be logged with the error as a field, not appended to the message.
+func TestRunCommand_checkConfig_LogsLoadError(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	origOut := logrus.StandardLogger().Out
+	logrus.SetOutput(io.Discard)
+	t.Cleanup(func() { logrus.SetOutput(origOut) })
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte("concurrent = [not toml"), 0o600))
+
+	cmd := RunCommand{
+		ConfigFile:   cfgPath,
+		healthHelper: newHealthHelper(),
+		buildsHelper: newBuildsHelper(),
+		configfile:   configfile.New(cfgPath, configfile.WithExistingConfig(&common.Config{})),
+	}
+
+	require.Error(t, cmd.checkConfig())
+
+	entry := hook.LastEntry()
+	require.NotNil(t, entry)
+	assert.Equal(t, logrus.ErrorLevel, entry.Level)
+	assert.Equal(t, "Failed to load config", entry.Message)
+	loggedErr, ok := entry.Data[logrus.ErrorKey].(error)
+	require.True(t, ok, "load error must be an error field, not message text: %v", entry.Data)
+	assert.Error(t, loggedErr)
+}
+
+func TestRunCommand_processRunner_LogsJobURL(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	origLevel := logrus.GetLevel()
+	origOut := logrus.StandardLogger().Out
+	logrus.SetLevel(logrus.DebugLevel)
+	logrus.SetOutput(io.Discard)
+	t.Cleanup(func() {
+		logrus.SetLevel(origLevel)
+		logrus.SetOutput(origOut)
+	})
+
+	const (
+		expectedJobURL  = "https://gitlab.example.com/group/project/-/jobs/42"
+		expectedRepoURL = "https://gitlab.example.com/group/project.git"
+	)
+
+	cfg := common.RunnerConfig{
+		RequestConcurrency: 1,
+		RunnerSettings: common.RunnerSettings{
+			Executor: "multi-runner-job-url",
+		},
+	}
+
+	mJobTrace := common.NewMockLightJobTrace(t)
+	mJobTrace.On("SetFailuresCollector", mock.Anything)
+	mJobTrace.On("IsStdout").Return(false)
+	mJobTrace.On("SetCancelFunc", mock.Anything)
+	mJobTrace.On("SetAbortFunc", mock.Anything)
+	mJobTrace.On("SetDebugModeEnabled", mock.Anything)
+	mJobTrace.On("Success").Return(nil)
+
+	mNetwork := common.NewMockNetwork(t)
+	mNetwork.On("RequestJob", mock.Anything, mock.Anything, mock.Anything).Return(&spec.Job{
+		ID:      42,
+		JobInfo: spec.JobInfo{Name: "test-job"},
+		GitInfo: spec.GitInfo{RepoURL: "https://user:pass@gitlab.example.com/group/project.git"},
+		Steps: []spec.Step{
+			{Name: "script", Script: spec.StepScript{"echo"}, Timeout: 15},
+		},
+	}, true)
+	mNetwork.On("UpdateJob", mock.Anything, mock.Anything, mock.Anything).
+		Return(common.UpdateJobResult{State: common.UpdateSucceeded})
+	mNetwork.On("ProcessJob", mock.Anything, mock.MatchedBy(func(c *common.JobCredentials) bool {
+		return c.ID == 42 && c.JobURL == expectedJobURL
+	})).Return(mJobTrace, nil)
+
+	e := common.NewMockExecutor(t)
+	e.On("Prepare", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	e.On("Cleanup").Maybe()
+	e.On("Shell").Return(&common.ShellScriptInfo{Shell: "script-shell"})
+	e.On("Finish", mock.Anything).Maybe()
+	e.On("Run", mock.Anything).Return(nil)
+
+	p := common.NewMockExecutorProvider(t)
+	p.On("Acquire", mock.Anything).Return(nil, nil)
+	p.On("Release", mock.Anything, mock.Anything).Return(nil).Maybe()
+	p.On("GetFeatures", mock.Anything).Return(nil)
+	p.On("Create").Return(e)
+
+	cmd := RunCommand{
+		network:           mNetwork,
+		executorProviders: executors.NewProviderRegistry(map[string]common.ExecutorProvider{"multi-runner-job-url": p}),
+		buildsHelper:      newBuildsHelper(),
+		configfile: configfile.New("", configfile.WithExistingConfig(
+			&common.Config{User: "git"},
+		), configfile.WithSystemID(common.UnknownSystemID)),
+	}
+	cmd.buildsHelper.getRunnerCounter(&cfg).adaptiveConcurrencyLimit = 100
+
+	require.NoError(t, cmd.processRunner(0, &cfg, make(chan *common.RunnerConfig)))
+
+	for _, message := range []string{"Added job to processing list", "Removed job from processing list"} {
+		var found *logrus.Entry
+		for _, entry := range hook.AllEntries() {
+			if entry.Message == message {
+				found = entry
+				break
+			}
+		}
+
+		require.NotNil(t, found, "missing log entry %q", message)
+		assert.EqualValues(t, 42, found.Data["job"], message)
+		assert.Equal(t, expectedJobURL, found.Data["job_url"], message)
+		assert.Equal(t, "test-job", found.Data["job_name"], message)
+		assert.Equal(t, expectedRepoURL, found.Data["repo_url"], message)
+	}
+}
+
+func TestRunCommand_Collect_concurrentCarriesSystemID(t *testing.T) {
+	cmd := RunCommand{
+		healthHelper: newHealthHelper(),
+		buildsHelper: newBuildsHelper(),
+		configfile: configfile.New("", configfile.WithExistingConfig(
+			&common.Config{Concurrent: 5},
+		), configfile.WithSystemID("test-system-id")),
+	}
+	cmd.setupInternalMetrics()
+
+	expected := `
+# HELP gitlab_runner_concurrent The current value of concurrent setting
+# TYPE gitlab_runner_concurrent gauge
+gitlab_runner_concurrent{system_id="test-system-id"} 5
+`
+
+	require.NoError(t, testutil.CollectAndCompare(&cmd, strings.NewReader(expected), "gitlab_runner_concurrent"))
 }

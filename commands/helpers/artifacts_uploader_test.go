@@ -5,10 +5,11 @@ package helpers
 import (
 	"errors"
 	"io"
-	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	mock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -56,8 +57,8 @@ func TestArtifactsUploaderTooLarge(t *testing.T) {
 		},
 	}
 
+	cdTempDir(t)
 	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
 
 	removeHook := helpers.MakeFatalToPanic()
 	defer removeHook()
@@ -81,8 +82,8 @@ func TestArtifactsUploaderForbidden(t *testing.T) {
 		},
 	}
 
+	cdTempDir(t)
 	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
 
 	removeHook := helpers.MakeFatalToPanic()
 	defer removeHook()
@@ -94,30 +95,63 @@ func TestArtifactsUploaderForbidden(t *testing.T) {
 	assert.Equal(t, 1, testNet.uploadCalled)
 }
 
+func TestArtifactsUploaderConflict(t *testing.T) {
+	testNet := &testNetwork{
+		uploadState: common.UploadConflict,
+	}
+	cmd := ArtifactsUploaderCommand{
+		JobCredentials: UploaderCredentials,
+		newNetwork:     createTestNewNetwork(testNet),
+		fileArchiver: fileArchiver{
+			Paths: []string{artifactsTestArchivedFile},
+		},
+	}
+
+	cdTempDir(t)
+	writeTestFile(t, artifactsTestArchivedFile)
+
+	removeHook := helpers.MakeFatalToPanic()
+	defer removeHook()
+
+	var fatalEntry *logrus.Entry
+	func() {
+		defer func() {
+			fatalEntry, _ = recover().(*logrus.Entry)
+		}()
+		cmd.Execute(nil)
+	}()
+
+	require.NotNil(t, fatalEntry, "expected the upload to fail fatally")
+	assert.Equal(t, errArtifactConflict.Error(), fatalEntry.Message)
+	assert.Equal(t, 1, testNet.uploadCalled)
+}
+
 func TestArtifactsUploaderRetry(t *testing.T) {
 	OnEachZipArchiver(t, func(t *testing.T) {
-		testNet := &testNetwork{
-			uploadState: common.UploadFailed,
-		}
-		cmd := ArtifactsUploaderCommand{
-			JobCredentials: UploaderCredentials,
-			newNetwork:     createTestNewNetwork(testNet),
-			fileArchiver: fileArchiver{
-				Paths: []string{artifactsTestArchivedFile},
-			},
-		}
+		synctest.Test(t, func(t *testing.T) {
+			testNet := &testNetwork{
+				uploadState: common.UploadFailed,
+			}
+			cmd := ArtifactsUploaderCommand{
+				JobCredentials: UploaderCredentials,
+				newNetwork:     createTestNewNetwork(testNet),
+				fileArchiver: fileArchiver{
+					Paths: []string{artifactsTestArchivedFile},
+				},
+			}
 
-		writeTestFile(t, artifactsTestArchivedFile)
-		defer os.Remove(artifactsTestArchivedFile)
+			cdTempDir(t)
+			writeTestFile(t, artifactsTestArchivedFile)
 
-		removeHook := helpers.MakeFatalToPanic()
-		defer removeHook()
+			removeHook := helpers.MakeFatalToPanic()
+			defer removeHook()
 
-		assert.Panics(t, func() {
-			cmd.Execute(nil)
+			assert.Panics(t, func() {
+				cmd.Execute(nil)
+			})
+
+			assert.Equal(t, defaultTries, testNet.uploadCalled)
 		})
-
-		assert.Equal(t, defaultTries, testNet.uploadCalled)
 	})
 }
 
@@ -134,8 +168,8 @@ func TestArtifactsUploaderDefaultSucceeded(t *testing.T) {
 			},
 		}
 
+		cdTempDir(t)
 		writeTestFile(t, artifactsTestArchivedFile)
-		defer os.Remove(artifactsTestArchivedFile)
 
 		cmd.Execute(nil)
 		assert.Equal(t, 1, testNet.uploadCalled)
@@ -161,8 +195,8 @@ func TestArtifactsUploaderZipSucceeded(t *testing.T) {
 			},
 		}
 
+		cdTempDir(t)
 		writeTestFile(t, artifactsTestArchivedFile)
-		defer os.Remove(artifactsTestArchivedFile)
 
 		cmd.Execute(nil)
 		assert.Equal(t, 1, testNet.uploadCalled)
@@ -188,11 +222,10 @@ func TestArtifactsUploaderGzipSendsMultipleFiles(t *testing.T) {
 		},
 	}
 
+	cdTempDir(t)
 	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
 
 	writeTestFile(t, artifactsTestArchivedFile2)
-	defer os.Remove(artifactsTestArchivedFile)
 
 	cmd.Execute(nil)
 	assert.Equal(t, 1, testNet.uploadCalled)
@@ -218,8 +251,8 @@ func TestArtifactsUploaderRawSucceeded(t *testing.T) {
 		},
 	}
 
+	cdTempDir(t)
 	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
 
 	cmd.Execute(nil)
 	assert.Equal(t, 1, testNet.uploadCalled)
@@ -230,31 +263,32 @@ func TestArtifactsUploaderRawSucceeded(t *testing.T) {
 }
 
 func TestArtifactsUploaderRawDoesNotSendMultipleFiles(t *testing.T) {
-	testNet := &testNetwork{
-		uploadState: common.UploadSucceeded,
-	}
-	cmd := ArtifactsUploaderCommand{
-		JobCredentials: UploaderCredentials,
-		Format:         spec.ArtifactFormatRaw,
-		Name:           "junit.xml",
-		Type:           "junit",
-		newNetwork:     createTestNewNetwork(testNet),
-		fileArchiver: fileArchiver{
-			Paths: []string{artifactsTestArchivedFile, artifactsTestArchivedFile2},
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		testNet := &testNetwork{
+			uploadState: common.UploadSucceeded,
+		}
+		cmd := ArtifactsUploaderCommand{
+			JobCredentials: UploaderCredentials,
+			Format:         spec.ArtifactFormatRaw,
+			Name:           "junit.xml",
+			Type:           "junit",
+			newNetwork:     createTestNewNetwork(testNet),
+			fileArchiver: fileArchiver{
+				Paths: []string{artifactsTestArchivedFile, artifactsTestArchivedFile2},
+			},
+		}
 
-	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
+		cdTempDir(t)
+		writeTestFile(t, artifactsTestArchivedFile)
 
-	writeTestFile(t, artifactsTestArchivedFile2)
-	defer os.Remove(artifactsTestArchivedFile2)
+		writeTestFile(t, artifactsTestArchivedFile2)
 
-	removeHook := helpers.MakeFatalToPanic()
-	defer removeHook()
+		removeHook := helpers.MakeFatalToPanic()
+		defer removeHook()
 
-	assert.Panics(t, func() {
-		cmd.Execute(nil)
+		assert.Panics(t, func() {
+			cmd.Execute(nil)
+		})
 	})
 }
 
@@ -277,28 +311,30 @@ func TestArtifactsUploaderNoFilesDoNotGenerateError(t *testing.T) {
 }
 
 func TestArtifactsUploaderServiceUnavailable(t *testing.T) {
-	testNet := &testNetwork{
-		uploadState: common.UploadServiceUnavailable,
-	}
-	cmd := ArtifactsUploaderCommand{
-		JobCredentials: UploaderCredentials,
-		newNetwork:     createTestNewNetwork(testNet),
-		fileArchiver: fileArchiver{
-			Paths: []string{artifactsTestArchivedFile},
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		testNet := &testNetwork{
+			uploadState: common.UploadServiceUnavailable,
+		}
+		cmd := ArtifactsUploaderCommand{
+			JobCredentials: UploaderCredentials,
+			newNetwork:     createTestNewNetwork(testNet),
+			fileArchiver: fileArchiver{
+				Paths: []string{artifactsTestArchivedFile},
+			},
+		}
 
-	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
+		cdTempDir(t)
+		writeTestFile(t, artifactsTestArchivedFile)
 
-	removeHook := helpers.MakeFatalToPanic()
-	defer removeHook()
+		removeHook := helpers.MakeFatalToPanic()
+		defer removeHook()
 
-	assert.Panics(t, func() {
-		cmd.Execute(nil)
+		assert.Panics(t, func() {
+			cmd.Execute(nil)
+		})
+
+		assert.Equal(t, serviceUnavailableTries, testNet.uploadCalled)
 	})
-
-	assert.Equal(t, serviceUnavailableTries, testNet.uploadCalled)
 }
 
 func TestArtifactsExcludedPaths(t *testing.T) {
@@ -316,8 +352,8 @@ func TestArtifactsExcludedPaths(t *testing.T) {
 		},
 	}
 
+	cdTempDir(t)
 	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
 
 	cmd.Execute(nil)
 
@@ -325,8 +361,8 @@ func TestArtifactsExcludedPaths(t *testing.T) {
 }
 
 func TestFileArchiverCompressionLevel(t *testing.T) {
+	cdTempDir(t)
 	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
 
 	testNet := &testNetwork{
 		uploadState: common.UploadSucceeded,
@@ -373,30 +409,32 @@ func TestFileArchiverCompressionLevel(t *testing.T) {
 }
 
 func TestArtifactsUploaderFailedWithError(t *testing.T) {
-	testErr := errors.New("open /path/to/artifact: permission denied")
-	testNet := &testNetwork{
-		uploadState: common.UploadFailed,
-		uploadErr:   testErr,
-	}
-	cmd := ArtifactsUploaderCommand{
-		JobCredentials: UploaderCredentials,
-		newNetwork:     createTestNewNetwork(testNet),
-		fileArchiver: fileArchiver{
-			Paths: []string{artifactsTestArchivedFile},
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		testErr := errors.New("open /path/to/artifact: permission denied")
+		testNet := &testNetwork{
+			uploadState: common.UploadFailed,
+			uploadErr:   testErr,
+		}
+		cmd := ArtifactsUploaderCommand{
+			JobCredentials: UploaderCredentials,
+			newNetwork:     createTestNewNetwork(testNet),
+			fileArchiver: fileArchiver{
+				Paths: []string{artifactsTestArchivedFile},
+			},
+		}
 
-	writeTestFile(t, artifactsTestArchivedFile)
-	defer os.Remove(artifactsTestArchivedFile)
+		cdTempDir(t)
+		writeTestFile(t, artifactsTestArchivedFile)
 
-	removeHook := helpers.MakeFatalToPanic()
-	defer removeHook()
+		removeHook := helpers.MakeFatalToPanic()
+		defer removeHook()
 
-	assert.Panics(t, func() {
-		cmd.Execute(nil)
+		assert.Panics(t, func() {
+			cmd.Execute(nil)
+		})
+
+		assert.Equal(t, defaultTries, testNet.uploadCalled)
 	})
-
-	assert.Equal(t, defaultTries, testNet.uploadCalled)
 }
 
 func TestArtifactUploaderCommandShouldRetry(t *testing.T) {
@@ -414,6 +452,12 @@ func TestArtifactUploaderCommandShouldRetry(t *testing.T) {
 		},
 		"random error, first try": {
 			err:   errors.New("err"),
+			tries: 1,
+
+			expectedShouldRetry: false,
+		},
+		"artifact conflict, first try": {
+			err:   errArtifactConflict,
 			tries: 1,
 
 			expectedShouldRetry: false,
@@ -575,8 +619,8 @@ func TestArtifactsUploaderCommandTimeouts(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			cdTempDir(t)
 			writeTestFile(t, artifactsTestArchivedFile)
-			defer os.Remove(artifactsTestArchivedFile)
 
 			cmd := tt.fixture.setupCommand()
 

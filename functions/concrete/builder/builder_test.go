@@ -230,6 +230,22 @@ func TestBuild_GetSources(t *testing.T) {
 		assert.Empty(t, config.GetSources.SubmoduleUpdateFlags)
 	})
 
+	t.Run("lfs pull flags", func(t *testing.T) {
+		vars := newTestVars(t, map[string]string{
+			"GIT_LFS_PULL_FLAGS": "--include=*.bin --exclude=large/**",
+		})
+		config := buildConfig(t, baseJob(), vars)
+		assert.Equal(t, []string{"--include=*.bin", "--exclude=large/**"}, config.GetSources.LFSPullFlags)
+	})
+
+	t.Run("GIT_LFS_PULL_FLAGS=none clears flags", func(t *testing.T) {
+		vars := newTestVars(t, map[string]string{
+			"GIT_LFS_PULL_FLAGS": "none",
+		})
+		config := buildConfig(t, baseJob(), vars)
+		assert.Empty(t, config.GetSources.LFSPullFlags)
+	})
+
 	t.Run("feature flags", func(t *testing.T) {
 		ff := func(name string) bool {
 			switch name {
@@ -245,6 +261,14 @@ func TestBuild_GetSources(t *testing.T) {
 		assert.True(t, config.GetSources.UseNativeClone)
 		assert.True(t, config.GetSources.UseBundleURIs)
 		assert.True(t, config.GetSources.UseProactiveAuth)
+	})
+
+	t.Run("packfile URIs", func(t *testing.T) {
+		config := buildConfig(t, baseJob(), newTestVars(t, nil))
+		assert.False(t, config.GetSources.UsePackfileURIs)
+
+		config = buildConfig(t, baseJob(), newTestVars(t, nil), WithPackfileURIs(true))
+		assert.True(t, config.GetSources.UsePackfileURIs)
 	})
 
 	t.Run("pre/post clone scripts", func(t *testing.T) {
@@ -1201,6 +1225,24 @@ func TestBuild_ArtifactDownloads(t *testing.T) {
 
 		config := buildConfig(t, job, newTestVars(t, nil))
 		assert.Empty(t, config.ArtifactExtract)
+	})
+
+	t.Run("direct download", func(t *testing.T) {
+		job := baseJob()
+		job.Dependencies = []spec.Dependency{
+			{ID: 456, Name: "build-job", ArtifactsFile: spec.DependencyArtifactsFile{Filename: "artifacts.zip"}},
+		}
+
+		config := buildConfig(t, job, newTestVars(t, nil))
+		require.Len(t, config.ArtifactExtract, 1)
+		assert.Nil(t, config.ArtifactExtract[0].DirectDownload, "not set without the option")
+
+		for _, direct := range []bool{true, false} {
+			config := buildConfig(t, job, newTestVars(t, nil), WithArtifactDirectDownload(direct))
+			require.Len(t, config.ArtifactExtract, 1)
+			require.NotNil(t, config.ArtifactExtract[0].DirectDownload)
+			assert.Equal(t, direct, *config.ArtifactExtract[0].DirectDownload)
+		}
 	})
 }
 

@@ -84,6 +84,7 @@ func (s *commandExecutor) Connect(ctx context.Context) (func() (io.ReadWriteClos
 	// stream container log to job
 	go func() {
 		_, _ = stdcopy.StdCopy(stdout, readyWriter, hijacked.Reader)
+		_ = readyWriter.Close()
 	}()
 
 	// Build containers usually have to provide a shell to execute scripts on,
@@ -102,15 +103,11 @@ func (s *commandExecutor) Connect(ctx context.Context) (func() (io.ReadWriteClos
 	//   was a clean exit, we tell step-runner to not bother connecting by
 	//   returning ErrNoStepRunnerButOkay.
 	var socketPath string
-	var readyChOk bool
 
 	select {
-	case socketPath, readyChOk = <-readyCh:
-		if !readyChOk {
-			return nil, fmt.Errorf("step-runner ready channel closed")
-		}
-		if socketPath == "" {
-			return nil, fmt.Errorf("step-runner ready message missing socket path")
+	case path, ok := <-readyCh:
+		if socketPath, err = readySocketPath(path, ok); err != nil {
+			return nil, err
 		}
 
 	case err := <-errCh:
@@ -148,14 +145,7 @@ func (s *commandExecutor) Connect(ctx context.Context) (func() (io.ReadWriteClos
 		}
 
 		r, w := io.Pipe()
-		go func() {
-			stderr := omitwriter.New()
-			_, err := stdcopy.StdCopy(w, stderr, hijacked.Reader)
-			if err != nil {
-				err = fmt.Errorf("%w: %w", err, stderr.Error())
-			}
-			w.CloseWithError(err)
-		}()
+		go copyStepsProxyOutput(w, hijacked.Reader)
 
 		return &conn{
 			resp:   hijacked,
@@ -167,6 +157,46 @@ func (s *commandExecutor) Connect(ctx context.Context) (func() (io.ReadWriteClos
 			},
 		}, nil
 	}, nil
+}
+
+// copyStepsProxyOutput splits the attached stream of `steps proxy`: stdout
+// goes to w, which the step-runner client reads, and stderr is kept for the
+// error w is closed with.
+func copyStepsProxyOutput(w *io.PipeWriter, src io.Reader) {
+	stderr := omitwriter.New()
+	_, err := stdcopy.StdCopy(w, stderr, src)
+	if stderrErr := stderr.Error(); stderrErr != nil {
+		if err == nil {
+			// The stream ended. `steps proxy` writes to stderr only when it
+			// fails, so what it wrote is the only account of why, and
+			// closing the pipe without an error would drop it.
+			err = fmt.Errorf("steps proxy: %w", stderrErr)
+		} else {
+			err = fmt.Errorf("%w: steps proxy: %w", err, stderrErr)
+		}
+	}
+	w.CloseWithError(err)
+}
+
+// readySocketPath checks what the ready channel delivered. The ready line is
+// read from build container output, and in "job script as entrypoint" mode the
+// job's image writes there before step-runner starts, so a malformed one is a
+// script failure: left unclassified, it would be reported as a runner system
+// failure.
+func readySocketPath(socketPath string, ok bool) (string, error) {
+	if !ok {
+		return "", &common.BuildError{
+			Inner:         fmt.Errorf("step-runner ready channel closed"),
+			FailureReason: common.ScriptFailure,
+		}
+	}
+	if socketPath == "" {
+		return "", &common.BuildError{
+			Inner:         fmt.Errorf("step-runner ready message missing socket path"),
+			FailureReason: common.ScriptFailure,
+		}
+	}
+	return socketPath, nil
 }
 
 func (e *executor) bootstrap() error {

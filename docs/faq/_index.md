@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Troubleshooting GitLab Runner
 ---
 
@@ -69,7 +69,19 @@ the `coordinator` (GitLab installation through GitLab API).
 
 ## Where are logs stored when run as a service on Windows?
 
-- If GitLab Runner is running as a service on Windows, it creates system event logs. To view them, open the Event Viewer (from the Run menu, type `eventvwr.msc` or search for "Event Viewer"). Then go to **Windows Logs > Application**. The **Source** for Runner logs is `gitlab-runner`. If you are using Windows Server Core, run this PowerShell command to get the last 20 log entries: `get-eventlog Application -Source gitlab-runner -Newest 20 | format-table -wrap -auto`.
+If GitLab Runner is running as a service on Windows, it creates system event logs.
+
+To view them:
+
+1. Open the Event Viewer. From the Run menu, type `eventvwr.msc` or search for "Event Viewer".
+1. Go to **Windows Logs** > **Application**.
+
+The **Source** for Runner logs is `gitlab-runner`. If you are using Windows Server Core,
+run this PowerShell command to get the last 20 log entries:
+
+```shell
+get-eventlog Application -Source gitlab-runner -Newest 20 | format-table -wrap -auto
+```
 
 ## Enable debug logging mode
 
@@ -118,7 +130,8 @@ GitLab Runner generates a correlation ID for each API request to trace interacti
 When the API response from GitLab includes a correlation ID in the `X-Request-Id` header,
 the value (typically in ULID format) is used in logs. If the response doesn't include a correlation ID,
 GitLab Runner uses the UUID it generated for the request (lowercase hex format without dashes).
-A fallback correlation ID indicates the request did not reach GitLab Workhorse.
+A fallback correlation ID usually indicates that GitLab Runner did not receive a response from GitLab Workhorse.
+Either the request did not reach GitLab Workhorse, or the response was lost or replaced on the way back.
 The issue likely occurred at an intermediate hop (such as a WAF, CDN, load balancer, or proxy).
 
 You can use correlation IDs to match log entries across components and trace request flows.
@@ -160,6 +173,25 @@ You can tell Docker which DNS server to use by using the `dns` configuration in 
 ```toml
 dns = ["192.168.xxx.xxx","192.168.xxx.xxx"]
 ```
+
+## Docker service health check fails with `No HOST or PORT found`
+
+When the Docker executor starts a service, you might see `FATAL: No HOST or PORT found`
+in the health check container logs. The helper did not receive a host address or TCP port
+to check, so it exited before attempting a connection.
+
+If this starts after upgrading to Docker 29:
+
+1. Check the GitLab Runner version and the version of the Docker Engine used by the executor.
+   With Docker-in-Docker, the engine used by the executor can differ from the engine
+   reported by `docker version` inside the CI/CD job.
+1. If you are using GitLab Runner earlier than 18.7, upgrade to a supported version.
+   GitLab Runner 18.7 changed how the default bridge network handles
+   [legacy container links](../executors/docker.md#configure-a-network-with-container-links).
+1. If the error persists, check
+   [issue 39131](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39131).
+   Include the runner and engine versions, the networking mode, the service image tag,
+   and the health check container logs when reporting a reproduction.
 
 ## I'm seeing `x509: certificate signed by unknown authority`
 
@@ -304,10 +336,11 @@ See [an example of a user issue](https://gitlab.com/gitlab-org/gitlab-runner/-/i
 It's possible to configure the time zone in which `[[docker.machine.autoscaling]]` periods
 are described. This feature should work on most Unix systems out of the box. However, on some
 Unix systems and most non-Unix systems (like Windows, where GitLab Runner binaries are available),
-the runner might crash at start with an error:
+the runner might crash at start with an error like the following. The runner pads
+the message before its fields, so the real log line has more spaces before `error=`:
 
 ```plaintext
-Failed to load config Invalid OffPeakPeriods value: open /usr/local/go/lib/time/zoneinfo.zip: no such file or directory
+FATAL: Service run failed  error=loading configuration for <runner-name> runner: compiling docker machine autoscaling periods: invalid time periods [* * 10-17 * * mon-fri *], caused by: open /usr/local/go/lib/time/zoneinfo.zip: no such file or directory
 ```
 
 The error is caused by the `time` package in Go. Go uses the IANA Time Zone database to load
@@ -390,7 +423,8 @@ This issue occurs when GitLab Runner workers get stuck in long polling requests 
 which prevents other jobs from being processed promptly. These issues range from performance
 bottlenecks to complete deadlocks, depending on the configuration. The issue is related to the
 GitLab CI/CD long polling feature controlled by the GitLab Workhorse `apiCiLongPollingDuration`
-setting (default: 50s).
+setting. Long polling is effectively turned off by default, so this issue occurs only when
+an administrator sets a longer duration, such as `50s`.
 
 **Solution:**
 

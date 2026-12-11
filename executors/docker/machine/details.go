@@ -33,7 +33,8 @@ type machineDetails struct {
 	// Zero means the field wasn't set (e.g. machine recovered from on-disk
 	// state across a runner-manager restart); finalizeRemoval falls back to
 	// defaultMaxRemovalAttempts in that case.
-	maxRemovalAttempts int `yaml:"-"`
+	maxRemovalAttempts int  `yaml:"-"`
+	removeWithoutStop  bool `yaml:"-"`
 
 	// inFlight is closed when the async create/remove goroutine mutating
 	// this machine finishes. create() and remove() set it before spawning
@@ -46,6 +47,10 @@ type machineDetails struct {
 	// leaves the remote VM possibly orphaned. A concurrent drain reads it
 	// to tell an abandoned removal apart from a successful one.
 	removalGaveUp bool `yaml:"-"`
+
+	// pendingUse: created by createAndAcquireMachine, which has not yet taken or given up on it.
+	pendingUse     bool `yaml:"-"`
+	missedListings int  `yaml:"-"`
 
 	lock sync.Mutex
 }
@@ -82,6 +87,17 @@ func (m *machineDetails) info() machineInfo {
 	}
 }
 
+// capacityInfo is info() as autoscaling sees it: an Idle machine reserved by createAndAcquireMachine (pendingUse)
+// counts as Acquired, as it is neither free for another job nor an idle machine to remove. info() itself is kept
+// as-is because metrics and the debug output report the machine's real state.
+func (m *machineDetails) capacityInfo() machineInfo {
+	info := m.info()
+	if m.pendingUse && info.State == machineStateIdle {
+		info.State = machineStateAcquired
+	}
+	return info
+}
+
 func (m *machineDetails) isPersistedOnDisk() bool {
 	// Machines in creating phase might or might not be persisted on disk
 	// this is due to async nature of machine creation process
@@ -96,11 +112,6 @@ func (m *machineDetails) isUsed() bool {
 
 func (m machineInfo) isStuckOnRemove() bool {
 	return m.State == machineStateRemoving && m.RetryCount >= removeRetryTries
-}
-
-func (m machineInfo) isDead() bool {
-	return m.State == machineStateIdle &&
-		time.Since(m.LastSeen) > machineDeadInterval
 }
 
 func (m *machineDetails) canBeUsed() bool {

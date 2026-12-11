@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,9 +26,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"gitlab.com/gitlab-org/labkit/v2/fields"
 
+	"gitlab.com/gitlab-org/gitlab-runner/commands/helpers/meter"
 	. "gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
+	logtest "gitlab.com/gitlab-org/gitlab-runner/log/test"
 )
 
 const (
@@ -47,6 +53,27 @@ const (
 
 var brokenCredentials = RunnerCredentials{
 	URL: "broken",
+}
+
+func TestTokenIsCreatedRunnerToken(t *testing.T) {
+	tests := map[string]struct {
+		token string
+		want  bool
+	}{
+		"created runner token":                      {token: "glrt-t1_t9Wkyj-HGRkqQ-VWTGAr", want: true},
+		"created runner token with instance prefix": {token: "acme-glrt-t1_t9Wkyj-HGRkqQ-VWTGAr", want: true},
+		"registration-type runner token":            {token: "glrtr-t9Wkyj-HGRkqQ-VWTGAr", want: false},
+		"legacy registration token":                 {token: "GR1348941Z196cJVywzZpx_Ki_Cn2", want: false},
+		"job token with instance prefix":            {token: "acme-glcbt-t9Wkyj-HGRkqQ-VWTGAr", want: false},
+		"non-alphanumeric instance prefix":          {token: "ac_me-glrt-t9Wkyj-HGRkqQ-VWTGAr", want: false},
+		"empty token":                               {token: "", want: false},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, TokenIsCreatedRunnerToken(tc.token))
+		})
+	}
 }
 
 func TestClients(t *testing.T) {
@@ -78,7 +105,14 @@ func TestClients(t *testing.T) {
 		TLSKeyFile:  "key_file2",
 	})
 	c8, c8err := c.getClient(&brokenCredentials)
+	c9, c9err := c.getClient(&RunnerCredentials{
+		URL:    "http://test/",
+		APIURL: "http://api-test/",
+	})
 	assert.NotEqual(t, c1, c2)
+	assert.NotEqual(t, c1, c9)
+	require.NoError(t, c9err)
+	assert.Equal(t, "api-test", c9.url.Host)
 	assert.NotEqual(t, c1, c4)
 	assert.Equal(t, c4, c5)
 	assert.NotEqual(t, c5, c6)
@@ -347,7 +381,11 @@ func (s *logHook) Fire(entry *logrus.Entry) error {
 
 func mockUnregisterRunnerHandler(tb testing.TB, w http.ResponseWriter, r *http.Request) {
 	tb.Helper()
-	require.NotEmpty(tb, r.Header.Get(correlationIDHeader))
+	// This handler runs in the server goroutine, so it only ever asserts: a
+	// require here would end the goroutine without writing a response, and the
+	// client would report the resulting EOF as a failed unregistration, which
+	// is what most of the cases below expect anyway.
+	assert.NotEmpty(tb, r.Header.Get(correlationIDHeader))
 	if r.URL.Path != "/api/v4/runners" {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -359,15 +397,19 @@ func mockUnregisterRunnerHandler(tb testing.TB, w http.ResponseWriter, r *http.R
 	}
 
 	body, err := io.ReadAll(r.Body)
-	assert.NoError(tb, err)
+	if !assert.NoError(tb, err) {
+		return
+	}
 
 	var req map[string]any
-	err = json.Unmarshal(body, &req)
-	assert.NoError(tb, err)
+	if !assert.NoError(tb, json.Unmarshal(body, &req)) {
+		return
+	}
 
-	token := req["token"].(string)
-	require.NotEmpty(tb, r.Header.Get(RunnerToken), "runner-token header is required")
-	require.Equal(tb, token, r.Header.Get("runner-token"), "token in header and body must match")
+	// An empty runner token is omitted from both the body and the header, so
+	// read it without asserting its type.
+	token, _ := req["token"].(string)
+	assert.Equal(tb, token, r.Header.Get(RunnerToken), "token in header and body must match")
 
 	switch token {
 	case validGlrtToken, validToken:
@@ -625,7 +667,9 @@ func TestVerifyRunnerOnLegacyServer(t *testing.T) {
 			name:        "valid glrt token",
 			token:       validGlrtToken,
 			url:         s.URL,
-			expectedLog: `level=info msg="Verifying runner... is valid"`,
+			expectedNil: true,
+			expectedErr: true,
+			expectedLog: `level=error msg="Verifying runner... failed"`,
 		},
 		{
 			name:  "invalid token",
@@ -685,6 +729,52 @@ func TestVerifyRunnerOnLegacyServer(t *testing.T) {
 			logMsg, err := hook.LastEntry().String()
 			require.NoError(t, err)
 			assert.Contains(t, logMsg, tc.expectedLog)
+		})
+	}
+}
+
+func TestVerifyRunnerLegacyFallbackRequestCount(t *testing.T) {
+	t.Parallel()
+
+	testCases := map[string]struct {
+		token            string
+		expectedRequests int32
+		expectedErr      string
+	}{
+		"non-created token falls back to plain text": {
+			token:            validToken,
+			expectedRequests: 2,
+		},
+		"created token does not fall back": {
+			token:            validGlrtToken,
+			expectedRequests: 1,
+			expectedErr:      "application/json",
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var requests atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				mockVerifyRunnerHandler(t, w, r, true)
+			}))
+			defer s.Close()
+
+			_, err := NewGitLabClient().VerifyRunner(
+				t.Context(),
+				RunnerConfig{RunnerCredentials: RunnerCredentials{URL: s.URL, Token: tc.token}},
+				"",
+			)
+
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.expectedErr)
+			}
+			assert.Equal(t, tc.expectedRequests, requests.Load())
 		})
 	}
 }
@@ -1286,6 +1376,7 @@ func mockRequestJobHandler(tb testing.TB, w http.ResponseWriter, r *http.Request
 
 func TestGitLabClient_RequestJob(t *testing.T) {
 	t.Parallel()
+	var tooManyRequests atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		response := getRequestJobResponse(t, true)
 		if strings.Contains(r.URL.Path, "/unsupported") {
@@ -1300,7 +1391,9 @@ func TestGitLabClient_RequestJob(t *testing.T) {
 			return
 		}
 		if strings.Contains(r.URL.Path, "/too-many") {
-			w.Header().Set(retryAfterHeader, "1")
+			tooManyRequests.Add(1)
+			w.Header().Set(retryAfterHeader, "60")
+			w.Header().Set(rateLimitResetTimeHeader, "Wed, 21 Oct 2015 07:28:00 GMT")
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
@@ -1329,7 +1422,7 @@ func TestGitLabClient_RequestJob(t *testing.T) {
 			expected: expected{
 				responseOK: true,
 			},
-			expectedLog: `level=info msg="Checking for jobs... received" correlation_id=foobar job=10 job_name=test-job repo_url="https://gitlab.example.com/test/test-project.git" runner=valid`,
+			expectedLog: `level=info msg="Checking for jobs... received" correlation_id=foobar job=10 job_name=test-job job_url="https://gitlab.example.com/test/test-project/-/jobs/10" repo_url="https://gitlab.example.com/test/test-project.git" runner=valid`,
 		},
 		{
 			name:      "no jobs token",
@@ -1366,7 +1459,7 @@ func TestGitLabClient_RequestJob(t *testing.T) {
 			expected: expected{
 				responseOK: true,
 			},
-			expectedLog: `level=info msg="Checking for jobs... received" correlation_id=foobar job=10 job_name=test-job repo_url="https://gitlab.example.com/test/test-project.git" runner=valid`,
+			expectedLog: `level=info msg="Checking for jobs... received" correlation_id=foobar job=10 job_name=test-job job_url="https://gitlab.example.com/test/test-project/-/jobs/10" repo_url="https://gitlab.example.com/test/test-project.git" runner=valid`,
 		},
 		{
 			name:      "service unavailable",
@@ -1386,7 +1479,7 @@ func TestGitLabClient_RequestJob(t *testing.T) {
 				responseOK:  true,
 				responseNil: true,
 			},
-			expectedLog: `level=warning msg="Checking for jobs\.\.\. failed" correlation_id=\S* runner=valid status="429 Too Many Requests"`,
+			expectedLog: `level=warning msg="Checking for jobs\.\.\. rate limited" correlation_id=\S* ratelimit_reset_time="Wed, 21 Oct 2015 07:28:00 GMT" retry_after=60 runner=valid status="429 Too Many Requests"`,
 		},
 	}
 
@@ -1427,6 +1520,10 @@ func TestGitLabClient_RequestJob(t *testing.T) {
 
 			if tc.expectedLog != "" {
 				assert.Regexp(t, tc.expectedLog, outBuffer.String())
+			}
+
+			if strings.HasSuffix(tc.gitlabURL, "/too-many") {
+				assert.Equal(t, int32(1), tooManyRequests.Load(), "a rate limited job request must not be retried")
 			}
 		})
 	}
@@ -1698,7 +1795,8 @@ func TestUpdateJobAsKeepAlive(t *testing.T) {
 	}
 
 	jobCredentials := &JobCredentials{
-		Token: "token",
+		JobURL: "https://gitlab.example.com/group/project/-/jobs/10",
+		Token:  "token",
 	}
 
 	c := NewGitLabClient()
@@ -1727,6 +1825,7 @@ func TestUpdateJobAsKeepAlive(t *testing.T) {
 						"code":            200,
 						"correlation_id":  "foobar",
 						"job":             int64(10),
+						"job_url":         "https://gitlab.example.com/group/project/-/jobs/10",
 						"job-status":      "",
 						"update-interval": time.Duration(0),
 					},
@@ -1750,6 +1849,7 @@ func TestUpdateJobAsKeepAlive(t *testing.T) {
 						"code":            200,
 						"correlation_id":  "foobar",
 						"job":             int64(11),
+						"job_url":         "https://gitlab.example.com/group/project/-/jobs/10",
 						"job-status":      "canceled",
 						"status":          "200 OK",
 						"update-interval": time.Duration(0),
@@ -1774,6 +1874,7 @@ func TestUpdateJobAsKeepAlive(t *testing.T) {
 						"code":            200,
 						"correlation_id":  "foobar",
 						"job":             int64(12),
+						"job_url":         "https://gitlab.example.com/group/project/-/jobs/10",
 						"job-status":      "failed",
 						"status":          "200 OK",
 						"update-interval": time.Duration(0),
@@ -1798,6 +1899,7 @@ func TestUpdateJobAsKeepAlive(t *testing.T) {
 						"code":            200,
 						"correlation_id":  "foobar",
 						"job":             int64(13),
+						"job_url":         "https://gitlab.example.com/group/project/-/jobs/10",
 						"job-status":      "canceling",
 						"update-interval": time.Duration(0),
 					},
@@ -2070,8 +2172,22 @@ func TestPatchTraceCantConnect(t *testing.T) {
 	server, client, config := getPatchServer(t, handler)
 	server.Close()
 
+	logger, hook := test.NewNullLogger()
+	config.Logger = logger
+
 	result := client.PatchTrace(config, &JobCredentials{ID: 1, Token: patchToken}, patchTraceContent, 0, false)
 	assert.Equal(t, PatchFailed, result.State)
+
+	entry := hook.LastEntry()
+	require.NotNil(t, entry)
+	assert.Equal(t, logrus.ErrorLevel, entry.Level)
+	assert.EqualValues(t, 1, entry.Data["job"])
+	assert.Equal(t, fmt.Sprintf("0-%d", len(patchTraceContent)-1), entry.Data["sent-log"])
+	assert.NotEmpty(t, entry.Data[correlationIDLogField])
+	assert.Equal(t, "Appending trace to coordinator... error", entry.Message)
+	loggedErr, ok := entry.Data[logrus.ErrorKey].(error)
+	require.True(t, ok, "transport error must be an error field, not message text: %v", entry.Data)
+	assert.Error(t, loggedErr)
 }
 
 func TestPatchTraceUpdatedTrace(t *testing.T) {
@@ -2554,6 +2670,14 @@ func checkTestArtifactsUploadHandlerContent(w http.ResponseWriter, r *http.Reque
 			statusCode: http.StatusBadRequest,
 			body:       `not JSON response`,
 		},
+		"already-exists": {
+			statusCode: http.StatusBadRequest,
+			body:       `{"message": "another artifact of the same type already exists"}`,
+		},
+		"conflict": {
+			statusCode: http.StatusConflict,
+			body:       `{"message": "another artifact of the same type already exists"}`,
+		},
 	}
 
 	testCase, ok := cases[body]
@@ -2813,6 +2937,34 @@ func TestArtifactsUpload(t *testing.T) {
 				isLogMessage(t, logs.entries[i], "Uploading artifacts to coordinator... 400 Bad Request", logrus.WarnLevel)
 			},
 		},
+		// GitLab without 409 support reports any duplicate as 400 and cannot tell a retry
+		// from a conflict, so the runner keeps the default retry for it.
+		"already-exists": {
+			content:             []byte("already-exists"),
+			config:              defaultConfig,
+			expectedUploadState: UploadFailed,
+			verifyLogs: func(t *testing.T, logResponseDetail bool, logs *logHook) {
+				i := 0
+				if logResponseDetail {
+					isResponseBodyLog(t, logs.entries[i])
+					i += 1
+				}
+				isLogMessage(t, logs.entries[i], "Uploading artifacts to coordinator... POST .*: 400 Bad Request \\(another artifact of the same type already exists\\)", logrus.WarnLevel)
+			},
+		},
+		"conflict": {
+			content:             []byte("conflict"),
+			config:              defaultConfig,
+			expectedUploadState: UploadConflict,
+			verifyLogs: func(t *testing.T, logResponseDetail bool, logs *logHook) {
+				i := 0
+				if logResponseDetail {
+					isResponseBodyLog(t, logs.entries[i])
+					i += 1
+				}
+				isLogMessage(t, logs.entries[i], "Uploading artifacts to coordinator... POST .*: 409 Conflict \\(another artifact of the same type already exists\\)", logrus.ErrorLevel)
+			},
+		},
 		// redirects are handled transparently with the use of http.Request's GetBody()
 		"redirect": {
 			content:             []byte("content"),
@@ -2983,7 +3135,13 @@ func (wc *nopWriteCloser) Close() error {
 }
 
 func TestArtifactsDownload(t *testing.T) {
+	var gotDownloadModes []string
+	var gotDirectDownloadQueries []string
 	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/direct-download" {
+			gotDownloadModes = append(gotDownloadModes, r.URL.Query().Get("download_mode"))
+			gotDirectDownloadQueries = append(gotDirectDownloadQueries, r.URL.Query().Get("direct_download"))
+		}
 		testArtifactsDownloadHandler(w, r)
 	}
 
@@ -3035,62 +3193,99 @@ func TestArtifactsDownload(t *testing.T) {
 	falseValue := false
 
 	testCases := map[string]struct {
-		credentials      JobCredentials
-		directDownload   *bool
-		expectedState    DownloadState
-		expectedArtifact string
+		credentials                   JobCredentials
+		directDownload                *bool
+		expectedState                 DownloadState
+		expectedArtifact              string
+		expectedDownloadModes         []string
+		expectedDirectDownloadQueries []string
 	}{
 		"successful download": {
-			credentials:      validCredentials,
-			expectedState:    DownloadSucceeded,
-			expectedArtifact: "Artifact: direct_download=missing",
+			credentials:                   validCredentials,
+			expectedState:                 DownloadSucceeded,
+			expectedArtifact:              "Artifact: direct_download=missing",
+			expectedDownloadModes:         []string{""},
+			expectedDirectDownloadQueries: []string{""},
 		},
 		"properly handles direct_download=false": {
-			credentials:      validCredentials,
-			directDownload:   &falseValue,
-			expectedState:    DownloadSucceeded,
-			expectedArtifact: "Artifact: direct_download=false",
+			credentials:                   validCredentials,
+			directDownload:                &falseValue,
+			expectedState:                 DownloadSucceeded,
+			expectedArtifact:              "Artifact: direct_download=false",
+			expectedDownloadModes:         []string{""},
+			expectedDirectDownloadQueries: []string{"false"},
 		},
 		"properly handles direct_download=true": {
-			credentials:      validCredentials,
-			directDownload:   &trueValue,
-			expectedState:    DownloadSucceeded,
-			expectedArtifact: "Artifact: direct_download=true",
+			credentials:                   validCredentials,
+			directDownload:                &trueValue,
+			expectedState:                 DownloadSucceeded,
+			expectedArtifact:              "Artifact: direct_download=true",
+			expectedDownloadModes:         []string{"direct", "direct"},
+			expectedDirectDownloadQueries: []string{"true", "true"},
+		},
+		"standard download does not override direct_download=false": {
+			credentials:                   validCredentials,
+			directDownload:                &falseValue,
+			expectedState:                 DownloadSucceeded,
+			expectedArtifact:              "Artifact: direct_download=false",
+			expectedDownloadModes:         []string{""},
+			expectedDirectDownloadQueries: []string{"false"},
+		},
+		"retry request uses configured download mode": {
+			credentials:                   validCredentials,
+			expectedState:                 DownloadSucceeded,
+			expectedArtifact:              "Artifact: direct_download=missing",
+			expectedDownloadModes:         []string{""},
+			expectedDirectDownloadQueries: []string{""},
 		},
 		"forbidden should be generated for invalid credentials": {
-			credentials:    invalidTokenCredentials,
-			directDownload: &trueValue,
-			expectedState:  DownloadForbidden,
+			credentials:                   invalidTokenCredentials,
+			directDownload:                &trueValue,
+			expectedState:                 DownloadForbidden,
+			expectedDownloadModes:         []string{"direct"},
+			expectedDirectDownloadQueries: []string{"true"},
 		},
 		"unauthorized should be generated for unauthorized credentials": {
-			credentials:    unauthorizedTokenCredentials,
-			directDownload: &trueValue,
-			expectedState:  DownloadUnauthorized,
+			credentials:                   unauthorizedTokenCredentials,
+			directDownload:                &trueValue,
+			expectedState:                 DownloadUnauthorized,
+			expectedDownloadModes:         []string{"direct"},
+			expectedDirectDownloadQueries: []string{"true"},
 		},
 		"file should not be downloaded if not existing": {
-			credentials:    fileNotFoundTokenCredentials,
-			directDownload: &trueValue,
-			expectedState:  DownloadNotFound,
+			credentials:                   fileNotFoundTokenCredentials,
+			directDownload:                &trueValue,
+			expectedState:                 DownloadNotFound,
+			expectedDownloadModes:         []string{"direct"},
+			expectedDirectDownloadQueries: []string{"true"},
 		},
 		"forbidden should be generated for object storage forbidden error": {
-			credentials:    objectStorageForbiddenCredentials,
-			directDownload: &falseValue,
-			expectedState:  DownloadForbidden,
+			credentials:                   objectStorageForbiddenCredentials,
+			directDownload:                &falseValue,
+			expectedState:                 DownloadForbidden,
+			expectedDownloadModes:         []string{""},
+			expectedDirectDownloadQueries: []string{"false"},
 		},
 		"forbidden should be generated for object storage forbidden with bad JSON error": {
-			credentials:    objectStorageForbiddenJSONCredentials,
-			directDownload: &falseValue,
-			expectedState:  DownloadForbidden,
+			credentials:                   objectStorageForbiddenJSONCredentials,
+			directDownload:                &falseValue,
+			expectedState:                 DownloadForbidden,
+			expectedDownloadModes:         []string{""},
+			expectedDirectDownloadQueries: []string{"false"},
 		},
 		"forbidden should be generated for object storage forbidden with bad XML error": {
-			credentials:    objectStorageForbiddenBadXMLCredentials,
-			directDownload: &falseValue,
-			expectedState:  DownloadForbidden,
+			credentials:                   objectStorageForbiddenBadXMLCredentials,
+			directDownload:                &falseValue,
+			expectedState:                 DownloadForbidden,
+			expectedDownloadModes:         []string{""},
+			expectedDirectDownloadQueries: []string{"false"},
 		},
 		"forbidden should be generated for object storage forbidden with no error code in XML": {
-			credentials:    objectStorageForbiddenNoCodeInXMLCredentials,
-			directDownload: &falseValue,
-			expectedState:  DownloadForbidden,
+			credentials:                   objectStorageForbiddenNoCodeInXMLCredentials,
+			directDownload:                &falseValue,
+			expectedState:                 DownloadForbidden,
+			expectedDownloadModes:         []string{""},
+			expectedDirectDownloadQueries: []string{"false"},
 		},
 	}
 
@@ -3107,8 +3302,12 @@ func TestArtifactsDownload(t *testing.T) {
 
 			buf := bufio.NewWriter(file)
 
+			gotDownloadModes = nil
+			gotDirectDownloadQueries = nil
 			state := c.DownloadArtifacts(tc.credentials, &nopWriteCloser{w: buf}, tc.directDownload)
 			require.Equal(t, tc.expectedState, state)
+			assert.Equal(t, tc.expectedDownloadModes, gotDownloadModes)
+			assert.Equal(t, tc.expectedDirectDownloadQueries, gotDirectDownloadQueries)
 
 			if tc.expectedArtifact == "" {
 				return
@@ -3121,6 +3320,419 @@ func TestArtifactsDownload(t *testing.T) {
 
 			assert.NoError(t, err)
 			assert.Equal(t, string(artifact), tc.expectedArtifact)
+		})
+	}
+}
+
+// artifactRangePayload returns size bytes whose parallel chunks start with different bytes, so a
+// chunk written at the wrong offset shows in the file.
+func artifactRangePayload(size int) []byte {
+	payload := make([]byte, size)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	return payload
+}
+
+// parseArtifactRange reads the bytes=start-end Range header of a request.
+func parseArtifactRange(r *http.Request) (start, end int, ok bool) {
+	_, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+	return start, end, err == nil
+}
+
+// writeArtifactRange answers with a 206 that holds bytes start-end of payload.
+func writeArtifactRange(w http.ResponseWriter, payload []byte, start, end int) {
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write(payload[start : end+1])
+}
+
+// tryArtifactParallelDownloadFrom runs tryArtifactParallelDownload for an object of size bytes at
+// serverURL/artifacts.zip and writes it into dest.
+func tryArtifactParallelDownloadFrom(t *testing.T, serverURL string, size int, dest *os.File) bool {
+	t.Helper()
+
+	c := NewGitLabClient()
+	credentials := &JobCredentials{URL: serverURL}
+	log, _ := test.NewNullLogger()
+
+	// DownloadArtifacts sends the Range probe on this client before the chunk requests, which
+	// creates its transport. Do the same so the concurrent chunk requests only read it.
+	cli, err := c.getClient(credentials)
+	require.NoError(t, err)
+	cli.ensureTLSConfig()
+
+	done, err := c.tryArtifactParallelDownload(t.Context(), credentials, serverURL+"/artifacts.zip", int64(size), "", log, dest)
+	require.NoError(t, err)
+	return done
+}
+
+// TestTryArtifactParallelDownload covers an object store that answers every chunk Range GET with a
+// 206 for that range: the parallel download succeeds and the file holds the whole object.
+func TestTryArtifactParallelDownload(t *testing.T) {
+	payload := artifactRangePayload(2*artifactParallelChunkSize + 1024)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, end, ok := parseArtifactRange(r)
+		if !ok {
+			http.Error(w, "missing or invalid Range", http.StatusBadRequest)
+			return
+		}
+		writeArtifactRange(w, payload, start, end)
+	}))
+	defer server.Close()
+
+	path := filepath.Join(t.TempDir(), "artifacts.zip")
+	dest, err := os.Create(path)
+	require.NoError(t, err)
+	defer dest.Close()
+
+	require.True(t, tryArtifactParallelDownloadFrom(t, server.URL, len(payload), dest), "the parallel download should succeed")
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(payload, got), "the file differs from the object (%d bytes, want %d)", len(got), len(payload))
+}
+
+// TestTryArtifactParallelDownloadRejectsChunkOutsideRange covers an object store that honors the
+// first chunk Range GET but answers every chunk after the first with bytes from elsewhere in the
+// object, or with the requested range of an object whose size is not the one the probe read, as a
+// store with no strong ETag does once the object was replaced by one of another size. Written at
+// the chunk offset, they would corrupt the artifact, so the parallel download must report failure
+// and leave the object to the single download stream.
+func TestTryArtifactParallelDownloadRejectsChunkOutsideRange(t *testing.T) {
+	tests := map[string]func(w http.ResponseWriter, payload []byte, start, end int){
+		"200 with the whole object": func(w http.ResponseWriter, payload []byte, _, _ int) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		},
+		"206 for another range": func(w http.ResponseWriter, payload []byte, start, end int) {
+			writeArtifactRange(w, payload, 0, end-start)
+		},
+		"206 for this range of an object of another size": func(w http.ResponseWriter, payload []byte, start, end int) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)+1))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+		},
+		// Ten times the size is the probe's total followed by a 0, which a prefix match would accept.
+		"206 for this range of an object ten times the size": func(w http.ResponseWriter, payload []byte, start, end int) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)*10))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+		},
+		"206 without Content-Range": func(w http.ResponseWriter, payload []byte, start, end int) {
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:end-start+1])
+		},
+	}
+
+	for name, respond := range tests {
+		t.Run(name, func(t *testing.T) {
+			payload := artifactRangePayload(artifactParallelChunkSize + 1024)
+
+			var outsideRange atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				start, end, ok := parseArtifactRange(r)
+				switch {
+				case !ok:
+					http.Error(w, "missing or invalid Range", http.StatusBadRequest)
+				case start > 0:
+					outsideRange.Add(1)
+					respond(w, payload, start, end)
+				default:
+					writeArtifactRange(w, payload, start, end)
+				}
+			}))
+			defer server.Close()
+
+			dest, err := os.Create(filepath.Join(t.TempDir(), "artifacts.zip"))
+			require.NoError(t, err)
+			defer dest.Close()
+
+			ok := tryArtifactParallelDownloadFrom(t, server.URL, len(payload), dest)
+
+			require.Positive(t, outsideRange.Load(), "the server should have answered a chunk outside its range")
+			assert.False(t, ok, "a chunk response outside the requested range must fail the parallel download")
+
+			info, err := dest.Stat()
+			require.NoError(t, err)
+			assert.Zero(t, info.Size(), "the failed parallel download should leave the file empty for the single download stream")
+		})
+	}
+}
+
+// TestDownloadArtifactsParallelFallsBackOnChunkOutsideRange covers a direct download whose object
+// store answers the middle chunk of three with 200 and the whole object, while the others arrive
+// as requested. DownloadArtifacts must drop the parallel download, make one GET without Range and
+// write the whole object.
+func TestDownloadArtifactsParallelFallsBackOnChunkOutsideRange(t *testing.T) {
+	t.Setenv(featureflags.UseParallelArtifactTransfer, "true")
+
+	payload := artifactRangePayload(2*artifactParallelChunkSize + 1024)
+
+	var fullGets, outsideRange atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/jobs/10/artifacts" {
+			http.Redirect(w, r, "http://"+r.Host+"/artifacts.zip", http.StatusFound)
+			return
+		}
+		if r.URL.Path != "/artifacts.zip" {
+			http.NotFound(w, r)
+			return
+		}
+
+		start, end, ok := parseArtifactRange(r)
+		switch {
+		case r.Header.Get("Range") == "":
+			fullGets.Add(1)
+			_, _ = w.Write(payload)
+		case !ok:
+			http.Error(w, "invalid Range", http.StatusBadRequest)
+		case start == artifactParallelChunkSize:
+			outsideRange.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		default:
+			writeArtifactRange(w, payload, start, end)
+		}
+	}))
+	defer server.Close()
+
+	path := filepath.Join(t.TempDir(), "artifacts.zip")
+	dest, err := os.Create(path)
+	require.NoError(t, err)
+	defer dest.Close()
+
+	directDownload := true
+	state := NewGitLabClient().DownloadArtifacts(JobCredentials{ID: 10, URL: server.URL, Token: "token"}, dest, &directDownload)
+
+	require.Equal(t, DownloadSucceeded, state)
+	assert.Equal(t, int64(1), outsideRange.Load(), "the middle chunk should have been answered with 200")
+	assert.Equal(t, int64(1), fullGets.Load(), "DownloadArtifacts should fall back to one GET without Range")
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(payload, got), "the file differs from the object (%d bytes, want %d)", len(got), len(payload))
+}
+
+// serveArtifactFailingMiddleChunk serves a direct download of an object of three parallel chunks
+// whose middle chunk Range GET is answered with 503, so the parallel attempt fails after writing
+// the other two. The chunk Range GETs, which leave out the bytes=0-0 probe, are counted in chunks.
+// A GET without Range is answered with body, counted in fullGets.
+func serveArtifactFailingMiddleChunk(t *testing.T, body []byte, chunks, fullGets *atomic.Int64) *httptest.Server {
+	t.Helper()
+
+	payload := artifactRangePayload(2*artifactParallelChunkSize + 1024)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/jobs/10/artifacts" {
+			http.Redirect(w, r, "http://"+r.Host+"/artifacts.zip", http.StatusFound)
+			return
+		}
+
+		if rangeHeader := r.Header.Get("Range"); rangeHeader != "" && rangeHeader != "bytes=0-0" {
+			chunks.Add(1)
+		}
+		start, end, ok := parseArtifactRange(r)
+		switch {
+		case r.Header.Get("Range") == "":
+			fullGets.Add(1)
+			_, _ = w.Write(body)
+		case !ok:
+			http.Error(w, "invalid Range", http.StatusBadRequest)
+		case start == artifactParallelChunkSize:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			writeArtifactRange(w, payload, start, end)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// TestDownloadArtifactsParallelFallbackStartsFromEmptyFile covers a direct download whose parallel
+// attempt fails on the middle chunk of three after writing the other two, and whose single GET
+// then answers with a shorter object, as it does when the object was replaced in between. The
+// single download stream writes from the start of the same file, so the file must hold its body
+// and nothing the failed attempt wrote after it. artifacts-downloader passes the file itself, or
+// the transfer meter around it when TRANSFER_METER_FREQUENCY is set, and both must take the
+// parallel path.
+func TestDownloadArtifactsParallelFallbackStartsFromEmptyFile(t *testing.T) {
+	tests := map[string]func(f *os.File) io.WriteCloser{
+		"file": func(f *os.File) io.WriteCloser { return f },
+		"transfer meter around the file": func(f *os.File) io.WriteCloser {
+			return meter.NewWriter(f, time.Second, func(uint64, time.Duration, bool) {})
+		},
+	}
+
+	for name, destFor := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(featureflags.UseParallelArtifactTransfer, "true")
+
+			body := []byte("the object as the single download stream gets it")
+			var chunks, fullGets atomic.Int64
+			server := serveArtifactFailingMiddleChunk(t, body, &chunks, &fullGets)
+
+			path := filepath.Join(t.TempDir(), "artifacts.zip")
+			f, err := os.Create(path)
+			require.NoError(t, err)
+			dest := destFor(f)
+			defer dest.Close()
+
+			directDownload := true
+			state := NewGitLabClient().DownloadArtifacts(JobCredentials{ID: 10, URL: server.URL, Token: "token"}, dest, &directDownload)
+
+			require.Equal(t, DownloadSucceeded, state)
+			assert.Positive(t, chunks.Load(), "DownloadArtifacts should have tried the parallel download")
+			assert.Equal(t, int64(1), fullGets.Load(), "DownloadArtifacts should fall back to one GET without Range")
+
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.True(t, bytes.Equal(body, got), "the file differs from the body of the single download stream (%d bytes, want %d)", len(got), len(body))
+		})
+	}
+}
+
+// untruncatableFile is an artifacts file whose Truncate fails.
+type untruncatableFile struct {
+	*os.File
+}
+
+func (untruncatableFile) Truncate(int64) error {
+	return assert.AnError
+}
+
+// TestDownloadArtifactsParallelFailsWhenFileCannotBeEmptied covers the same failed parallel attempt
+// with a file that cannot be truncated. The single download stream would leave what the attempt
+// wrote after its body, so DownloadArtifacts fails instead and makes no GET without Range; the
+// caller retries with a new file.
+func TestDownloadArtifactsParallelFailsWhenFileCannotBeEmptied(t *testing.T) {
+	t.Setenv(featureflags.UseParallelArtifactTransfer, "true")
+
+	var chunks, fullGets atomic.Int64
+	server := serveArtifactFailingMiddleChunk(t, []byte("short"), &chunks, &fullGets)
+
+	f, err := os.Create(filepath.Join(t.TempDir(), "artifacts.zip"))
+	require.NoError(t, err)
+	defer f.Close()
+
+	directDownload := true
+	state := NewGitLabClient().DownloadArtifacts(JobCredentials{ID: 10, URL: server.URL, Token: "token"}, untruncatableFile{f}, &directDownload)
+
+	assert.Equal(t, DownloadFailed, state)
+	assert.Positive(t, chunks.Load(), "DownloadArtifacts should have tried the parallel download")
+	assert.Zero(t, fullGets.Load(), "DownloadArtifacts should not write a single download stream over the failed attempt")
+}
+
+// TestDownloadArtifactsParallelIfMatch covers the ETag the bytes=0-0 probe of a direct download
+// reads. A strong ETag goes in If-Match on every chunk request, so an object store that replaced
+// the object after the probe answers 412 instead of the new version's bytes: the parallel download
+// fails and DownloadArtifacts makes one GET without Range, which downloads a single version. A
+// weak ETag never matches If-Match and a store that sends none gives nothing to match, so then no
+// chunk carries If-Match and the parallel download works as before.
+func TestDownloadArtifactsParallelIfMatch(t *testing.T) {
+	tests := map[string]struct {
+		etag string
+		// replaced answers every chunk after the first, and a GET without Range, from a new
+		// version of the object with ETag "v2", as a store does once the object was replaced.
+		replaced bool
+		// shorter makes the new version 1024 bytes long.
+		shorter     bool
+		wantIfMatch string
+		wantFullGet int64
+	}{
+		"strong ETag": {
+			etag:        `"v1"`,
+			wantIfMatch: `"v1"`,
+		},
+		"strong ETag, object replaced during the download": {
+			etag:        `"v1"`,
+			replaced:    true,
+			wantIfMatch: `"v1"`,
+			wantFullGet: 1,
+		},
+		"strong ETag, object replaced by a shorter one during the download": {
+			etag:        `"v1"`,
+			replaced:    true,
+			shorter:     true,
+			wantIfMatch: `"v1"`,
+			wantFullGet: 1,
+		},
+		"weak ETag": {
+			etag: `W/"v1"`,
+		},
+		"no ETag": {},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(featureflags.UseParallelArtifactTransfer, "true")
+
+			original := artifactRangePayload(2*artifactParallelChunkSize + 1024)
+			replacement := bytes.Repeat([]byte{'2'}, len(original))
+			if tc.shorter {
+				replacement = replacement[:1024]
+			}
+			want := original
+			if tc.replaced {
+				want = replacement
+			}
+
+			var chunks, chunksAsWanted, fullGets atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v4/jobs/10/artifacts" {
+					http.Redirect(w, r, "http://"+r.Host+"/artifacts.zip", http.StatusFound)
+					return
+				}
+
+				body, etag := original, tc.etag
+				start, end, ok := parseArtifactRange(r)
+				if tc.replaced && (r.Header.Get("Range") == "" || start > 0) {
+					body, etag = replacement, `"v2"`
+				}
+				if etag != "" {
+					w.Header().Set("ETag", etag)
+				}
+
+				switch {
+				case r.Header.Get("Range") == "":
+					fullGets.Add(1)
+					_, _ = w.Write(body)
+					return
+				case !ok:
+					http.Error(w, "invalid Range", http.StatusBadRequest)
+					return
+				}
+				if r.Header.Get("Range") != "bytes=0-0" {
+					chunks.Add(1)
+					if r.Header.Get("If-Match") == tc.wantIfMatch {
+						chunksAsWanted.Add(1)
+					}
+				}
+				// If-Match compares entity tags strongly, so a weak one never matches.
+				if m := r.Header.Get("If-Match"); m != "" && (m != etag || strings.HasPrefix(etag, "W/")) {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				writeArtifactRange(w, body, start, end)
+			}))
+			defer server.Close()
+
+			path := filepath.Join(t.TempDir(), "artifacts.zip")
+			dest, err := os.Create(path)
+			require.NoError(t, err)
+			defer dest.Close()
+
+			directDownload := true
+			state := NewGitLabClient().DownloadArtifacts(JobCredentials{ID: 10, URL: server.URL, Token: "token"}, dest, &directDownload)
+
+			require.Equal(t, DownloadSucceeded, state)
+			require.Positive(t, chunks.Load(), "DownloadArtifacts should have made chunk requests")
+			assert.Equal(t, chunks.Load(), chunksAsWanted.Load(), "every chunk request should carry If-Match %q", tc.wantIfMatch)
+			assert.Equal(t, tc.wantFullGet, fullGets.Load(), "GETs without Range")
+
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.True(t, bytes.Equal(want, got), "the file is not the expected version of the object (%d bytes, want %d)", len(got), len(want))
 		})
 	}
 }
@@ -3534,6 +4146,366 @@ func TestUpdateJob_RuntimeEnvironmentKey(t *testing.T) {
 				assert.Equal(t, tt.wantValue, req["runtime_environment_key"])
 			} else {
 				assert.NotContains(t, req, "runtime_environment_key")
+			}
+		})
+	}
+}
+
+func TestGitLabClient_GetClient_HTTP2(t *testing.T) {
+	t.Parallel()
+
+	trueVal := true
+	falseVal := false
+
+	glc := NewGitLabClient()
+
+	credsDefault := &RunnerCredentials{URL: "https://example.com", Token: "token1"}
+	credsDisabled := &RunnerCredentials{URL: "https://example.com", Token: "token1", AllowHTTP2: &falseVal}
+	credsEnabled := &RunnerCredentials{URL: "https://example.com", Token: "token1", AllowHTTP2: &trueVal}
+
+	cDefault, err := glc.getClient(credsDefault)
+	require.NoError(t, err)
+
+	cDisabled, err := glc.getClient(credsDisabled)
+	require.NoError(t, err)
+
+	cEnabled, err := glc.getClient(credsEnabled)
+	require.NoError(t, err)
+
+	assert.NotSame(t, cDefault, cDisabled)
+	assert.NotSame(t, cDisabled, cEnabled)
+
+	cDefault2, err := glc.getClient(credsDefault)
+	require.NoError(t, err)
+	assert.Same(t, cDefault, cDefault2)
+
+	cDefault.createTransport()
+	cDisabled.createTransport()
+	cEnabled.createTransport()
+
+	assert.False(t, cDefault.Client.Transport.(*http.Transport).ForceAttemptHTTP2)
+	assert.False(t, cDisabled.Client.Transport.(*http.Transport).ForceAttemptHTTP2)
+	assert.True(t, cEnabled.Client.Transport.(*http.Transport).ForceAttemptHTTP2)
+}
+
+// TestDownloadArtifactsDirectCantConnect covers the direct-download path when the no-redirect GET
+// cannot reach GitLab. The error line must carry the correlation ID that was sent on the request,
+// so the failure can be matched against server-side logs.
+func TestDownloadArtifactsDirectCantConnect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	server.Close()
+
+	hook, cleanup := logtest.NewHook()
+	defer cleanup()
+
+	directDownload := true
+	state := NewGitLabClient().DownloadArtifacts(
+		JobCredentials{ID: 10, URL: server.URL, Token: "token"},
+		&nopWriteCloser{w: &bytes.Buffer{}},
+		&directDownload,
+	)
+	require.Equal(t, DownloadFailed, state)
+
+	entry := hook.LastEntry()
+	require.NotNil(t, entry)
+	assert.Equal(t, logrus.ErrorLevel, entry.Level)
+	assert.EqualValues(t, 10, entry.Data["id"])
+	assert.Error(t, entry.Data[logrus.ErrorKey].(error))
+	assert.NotEmpty(t, entry.Data[correlationIDLogField], "transport error logged without correlation_id: %v", entry.Data)
+}
+
+// TestDownloadArtifactsCantConnect covers the standard (non-direct) download path when GitLab
+// cannot be reached. The transport error must be an `error` field on a constant message, matching
+// the direct-download branch, so a JSON log query on `error` finds both.
+func TestDownloadArtifactsCantConnect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	server.Close()
+
+	hook, cleanup := logtest.NewHook()
+	defer cleanup()
+
+	state := NewGitLabClient().DownloadArtifacts(
+		JobCredentials{ID: 10, URL: server.URL, Token: "token"},
+		&nopWriteCloser{w: &bytes.Buffer{}},
+		nil,
+	)
+	require.Equal(t, DownloadFailed, state)
+
+	entry := hook.LastEntry()
+	require.NotNil(t, entry)
+	assert.Equal(t, logrus.ErrorLevel, entry.Level)
+	assert.EqualValues(t, 10, entry.Data["id"])
+	assert.NotEmpty(t, entry.Data[correlationIDLogField])
+	assert.Equal(t, "Downloading artifacts from coordinator... error", entry.Message)
+	loggedErr, ok := entry.Data[logrus.ErrorKey].(error)
+	require.True(t, ok, "transport error must be an error field, not message text: %v", entry.Data)
+	assert.Error(t, loggedErr)
+}
+
+// TestDownloadArtifactsFallbackLogsOwnCorrelationID covers the direct-download path when the
+// no-redirect GET answers 302 and the fallback GET is then made with a fresh correlation ID.
+// Lines logged for the fallback response must carry that fresh ID and status, not the ones from
+// the earlier no-redirect request, or support ends up searching server logs for the wrong request.
+func TestDownloadArtifactsFallbackLogsOwnCorrelationID(t *testing.T) {
+	var mu sync.Mutex
+	var apiRequestIDs []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/jobs/10/artifacts":
+			mu.Lock()
+			apiRequestIDs = append(apiRequestIDs, r.Header.Get(correlationIDHeader))
+			mu.Unlock()
+			http.Redirect(w, r, "http://"+r.Host+"/artifacts.zip", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	hook, cleanup := logtest.NewHook()
+	defer cleanup()
+
+	directDownload := true
+	state := NewGitLabClient().DownloadArtifacts(
+		JobCredentials{ID: 10, URL: server.URL, Token: "token"},
+		&nopWriteCloser{w: &bytes.Buffer{}},
+		&directDownload,
+	)
+	require.Equal(t, DownloadNotFound, state)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, apiRequestIDs, 2, "expected the no-redirect GET and one fallback GET")
+	require.NotEmpty(t, apiRequestIDs[1])
+	require.NotEqual(t, apiRequestIDs[0], apiRequestIDs[1])
+
+	entry := hook.LastEntry()
+	require.NotNil(t, entry)
+	assert.Equal(t, logrus.ErrorLevel, entry.Level)
+	assert.Equal(t, apiRequestIDs[1], entry.Data[correlationIDLogField], "log line carries the no-redirect request's correlation ID instead of the fallback's")
+	assert.EqualValues(t, http.StatusNotFound, entry.Data[fields.HTTPStatusCode], "log line carries the no-redirect response's status instead of the fallback's")
+}
+
+// TestDownloadArtifactsFallbackCantConnect covers the direct-download path when the no-redirect
+// GET answers 302 but the fallback GET then fails at the transport level. The error line must
+// carry the fallback's correlation ID and no status code: the only status seen so far is the 302
+// from the no-redirect request, and reporting it would describe the wrong request.
+func TestDownloadArtifactsFallbackCantConnect(t *testing.T) {
+	const apiPath = "/api/v4/jobs/10/artifacts"
+
+	var mu sync.Mutex
+	var apiRequestIDs []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Record only the API requests. With FF_USE_PARALLEL_ARTIFACT_TRANSFER on,
+		// DownloadArtifacts also sends a Range probe to the redirect target. That
+		// request carries no correlation header, so counting it would shift the
+		// indexes asserted below and hand the 302 to the wrong request.
+		first := false
+		if r.URL.Path == apiPath {
+			mu.Lock()
+			apiRequestIDs = append(apiRequestIDs, r.Header.Get(correlationIDHeader))
+			first = len(apiRequestIDs) == 1
+			mu.Unlock()
+		}
+
+		if first {
+			http.Redirect(w, r, "http://"+r.Host+"/artifacts.zip", http.StatusFound)
+			return
+		}
+		// Drop the connection without writing a response so the client sees
+		// a transport error. net/http may retry once on a reused connection;
+		// every attempt is dropped the same way.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		// Runs in the handler goroutine: FailNow here would end only the handler,
+		// not the test, so assert and return.
+		if !assert.NoError(t, err) {
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	hook, cleanup := logtest.NewHook()
+	defer cleanup()
+
+	directDownload := true
+	state := NewGitLabClient().DownloadArtifacts(
+		JobCredentials{ID: 10, URL: server.URL, Token: "token"},
+		&nopWriteCloser{w: &bytes.Buffer{}},
+		&directDownload,
+	)
+	require.Equal(t, DownloadFailed, state)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, len(apiRequestIDs), 2, "expected the no-redirect GET and at least one fallback GET")
+	fallbackID := apiRequestIDs[1]
+	require.NotEmpty(t, fallbackID)
+	require.NotEqual(t, apiRequestIDs[0], fallbackID)
+	for _, id := range apiRequestIDs[2:] {
+		require.Equal(t, fallbackID, id, "transport retries must reuse the fallback's correlation ID")
+	}
+
+	entry := hook.LastEntry()
+	require.NotNil(t, entry)
+	assert.Equal(t, logrus.ErrorLevel, entry.Level)
+	assert.Equal(t, "Downloading artifacts from coordinator... error", entry.Message)
+	assert.Error(t, entry.Data[logrus.ErrorKey].(error))
+	assert.Equal(t, fallbackID, entry.Data[correlationIDLogField], "log line carries the no-redirect request's correlation ID instead of the fallback's")
+	_, hasStatus := entry.Data[fields.HTTPStatusCode]
+	assert.False(t, hasStatus, "transport error line carries a status code from the no-redirect response: %v", entry.Data)
+}
+
+func TestPatchTrace_LogsJobURL(t *testing.T) {
+	const jobURL = "https://gitlab.example.com/group/project/-/jobs/1"
+
+	handler := func(w http.ResponseWriter, r *http.Request, body []byte, offset, limit int) {
+		w.Header().Add("Range", fmt.Sprintf("0-%d", offset+len(body)))
+		w.WriteHeader(http.StatusAccepted)
+	}
+
+	server, client, config := getPatchServer(t, handler)
+	defer server.Close()
+
+	logger, hook := test.NewNullLogger()
+	config.Logger = logger
+
+	tests := map[string]struct {
+		content []byte
+	}{
+		"patch sent":       {content: patchTraceContent},
+		"empty patch skip": {content: nil},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			hook.Reset()
+
+			client.PatchTrace(
+				config,
+				&JobCredentials{ID: 1, JobURL: jobURL, Token: patchToken},
+				tc.content, 0, false,
+			)
+
+			entries := hook.AllEntries()
+			require.NotEmpty(t, entries)
+			for _, entry := range entries {
+				assert.EqualValues(t, 1, entry.Data["job"], entry.Message)
+				assert.Equal(t, jobURL, entry.Data["job_url"], entry.Message)
+			}
+		})
+	}
+}
+
+func TestProcessJob_TraceLoggerHasJobURL(t *testing.T) {
+	const jobURL = "https://gitlab.example.com/group/project/-/jobs/10"
+
+	trace, err := NewGitLabClient().ProcessJob(
+		RunnerConfig{},
+		&JobCredentials{ID: 10, JobURL: jobURL, Token: "token"},
+	)
+	require.NoError(t, err)
+	t.Cleanup(trace.Finish)
+
+	jobTrace, ok := trace.(*clientJobTrace)
+	require.True(t, ok)
+
+	entry, ok := jobTrace.log.(*logrus.Entry)
+	require.True(t, ok)
+	assert.EqualValues(t, 10, entry.Data["job"])
+	assert.Equal(t, jobURL, entry.Data["job_url"])
+}
+
+func TestGitLabClient_getFeatures_JobScopedRunnerToken(t *testing.T) {
+	features := &FeaturesInfo{}
+
+	NewGitLabClient().getFeatures(features)
+
+	assert.True(t, features.JobScopedRunnerToken)
+}
+
+func TestGitLabClient_RequestJob_JobScopedRunnerToken(t *testing.T) {
+	tests := map[string]struct {
+		response      string
+		expectedToken string
+	}{
+		"token issued": {
+			response:      `{"id":10,"token":"job-token","job_scoped_runner_token":"gljsrt-test"}`,
+			expectedToken: "gljsrt-test",
+		},
+		// GitLab issues no token when the feature is off or unknown to it
+		"token absent": {
+			response: `{"id":10,"token":"job-token"}`,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(ContentType, "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer server.Close()
+
+			config := RunnerConfig{RunnerCredentials: RunnerCredentials{URL: server.URL, Token: validToken}}
+
+			job, ok := NewGitLabClient().RequestJob(t.Context(), config, nil)
+
+			require.True(t, ok)
+			require.NotNil(t, job)
+			assert.Equal(t, int64(10), job.ID)
+			assert.Equal(t, "job-token", job.Token)
+			assert.Equal(t, tc.expectedToken, job.JobScopedRunnerToken)
+		})
+	}
+}
+
+func TestGitLabClient_JobScopedRunnerTokenHeader(t *testing.T) {
+	tests := map[string]struct {
+		jobScopedRunnerToken string
+		expectedHeader       []string
+	}{
+		"token issued": {
+			jobScopedRunnerToken: "gljsrt-test",
+			expectedHeader:       []string{"gljsrt-test"},
+		},
+		"token absent": {},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			requests := map[string]http.Header{}
+			var updateBody UpdateJobRequest
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests[r.Method] = r.Header.Clone()
+
+				switch r.Method {
+				case http.MethodPut:
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&updateBody))
+					w.WriteHeader(http.StatusOK)
+				case http.MethodPatch:
+					w.WriteHeader(http.StatusAccepted)
+				}
+			}))
+			defer server.Close()
+
+			config := RunnerConfig{RunnerCredentials: RunnerCredentials{URL: server.URL, Token: validToken}}
+			jobCredentials := &JobCredentials{ID: 1, Token: "job-token", JobScopedRunnerToken: tc.jobScopedRunnerToken}
+			client := NewGitLabClient()
+
+			updateResult := client.UpdateJob(config, jobCredentials, UpdateJobInfo{ID: 1, State: Running})
+			patchResult := client.PatchTrace(config, jobCredentials, []byte("trace"), 0, false)
+
+			assert.Equal(t, UpdateSucceeded, updateResult.State)
+			assert.Equal(t, PatchSucceeded, patchResult.State)
+			// The job token is still sent, for GitLab versions that don't accept the new token
+			assert.Equal(t, "job-token", updateBody.Token)
+			for _, method := range []string{http.MethodPut, http.MethodPatch} {
+				require.Contains(t, requests, method)
+				assert.Equal(t, "job-token", requests[method].Get(JobToken), method)
+				assert.Equal(t, tc.expectedHeader, requests[method].Values(JobScopedRunnerToken), method)
 			}
 		})
 	}

@@ -21,11 +21,18 @@ Do not post comments to issues or merge requests during the fix process.
 
 ## Deprecated features — do not invest in fixes
 
-- **docker+machine executor** — deprecated GitLab 17.5, removal GitLab 20.0 (May 2027)
 - **`gitlab-runner exec` command** — deprecated, scheduled for removal
 
 When asked to fix a bug in these features: log the deprecation status and
 migration path to stdout, then exit. Do not create branches or MRs.
+
+## docker+machine executor — actively maintained
+
+The docker+machine executor (`executors/docker/machine/`) is formally deprecated
+(GitLab 17.5, removal GitLab 20.0) but runs all GitLab.com SaaS Linux runners
+in production today. Treat it as a fully supported executor: fix bugs, improve
+autoscaling and capacity behaviour, and open MRs for it like any other package.
+The deprecation notice is not a reason to skip or deprioritise work on it.
 
 ## Coding standards
 
@@ -69,12 +76,17 @@ non-nil zero-value struct where callers expect nil on error can trigger downstre
 ## Verification
 
 After making changes, always run these in order before pushing. All must pass:
-- `make tools` — installs golangci-lint and other dev tools into `.tmp/bin/` (required before linting)
-- `make development_setup` — sets up local git repo fixtures needed by some tests (idempotent)
+- `make tools` — installs protoc, mage, gitlab-changelog and other dev tools; not needed for `make lint`
+- `make development_setup` — clones the fixture repository that some integration tests use (idempotent, optional: see "Fixture repositories" in `docs/development/_index.md` for serving the fixtures locally)
 - `go build ./...` — must compile clean
 - `go vet ./...` — must pass clean
 - `go test -race ./... -count=1 -timeout 30m` — fix any failures your changes introduced; `-race` adds ~10× overhead so the timeout must be generous
-- `make lint` — runs golangci-lint via the Makefile (version is pinned in `GOLANGLINT_VERSION` in the Makefile; always use `make lint` rather than calling the binary directly so the pinned version is used)
+- `make lint` — runs golangci-lint from `PATH` (mise locally, the runner-linters image in CI and Duo sessions); `GOLANGLINT_VERSION` in `.gitlab/ci/_common.gitlab-ci.yml` sets the version and `mise.toml` must match
+- If you change the Go version, run `scripts/check-go-version-consistency`.
+- For changes under `docs/`, run `make lint-docs`. It runs vale, markdownlint-cli2, rumdl, and lychee,
+  with versions pinned in `mise.toml`. If a tool is not installed, the script skips it, prints
+  `✔ Linting passed`, and exits `0`. Check the output for "is missing" lines and install those tools
+  (for example, with `mise install`).
 
 Do not log `CI_JOB_TOKEN`, API tokens, or any secret value to stdout. If you need to
 diagnose an authentication failure, log the HTTP status code and response body only.
@@ -86,9 +98,13 @@ Do not treat pre-existing infrastructure-dependent failures as blockers.
 ## Commit and branch conventions
 
 - Branch name: `fix/issue-{IID}-short-kebab-description`
-- Commit message: `fix: Imperative description (closes #{IID})`. The word after
-  the `fix:` prefix must be capitalized; Danger fails the MR on a lowercase
-  subject (`fix: use ...` fails, `fix: Use ...` passes).
+- Commit subject: a plain imperative sentence starting with a capital letter, with no
+  type prefix such as `fix:`. Use the same rule for the MR title, which becomes the
+  `CHANGELOG.md` entry. The entry's section comes from the MR's labels. Put
+  `Closes <issue URL>` in the commit body, not the subject.
+- In commit messages, reference issues and merge requests by full URL (for example,
+  `https://gitlab.com/gitlab-org/gitlab-runner/-/issues/123`), never `#123`,
+  `!123`, or `group/project#123`. Danger fails the merge request on short references.
 - MR description must explain root cause and the fix, not just what changed
 
 ## Merge request conventions
@@ -107,7 +123,7 @@ Do not treat pre-existing infrastructure-dependent failures as blockers.
 ## Bug triage — when to stop
 
 Stop and log reasoning without creating an MR when:
-- The bug affects a deprecated executor or command (see above)
+- The bug affects a deprecated command (see above; this does not include docker+machine)
 - The root cause cannot be determined from available context
 - The fix would require changes across more than 5 files or touches core architecture
 - The issue has a `security` label — these require human review

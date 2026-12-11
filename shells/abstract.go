@@ -37,8 +37,18 @@ const (
 	gitlabCacheEnvFileName    = "gitlab_runner_cache_env"
 	gitDir                    = ".git"
 	gitTemplateDir            = "git-template"
+	defaultFetchRefspec       = "+refs/heads/*:refs/remotes/origin/*"
 	gitMinVersionCloneWithRef = "2.49"
 )
+
+// probedGitConfigs are the settings git probes from the filesystem when it creates a repository, with the value that
+// differs from git's default when the key is missing.
+var probedGitConfigs = [][2]string{
+	{"core.filemode", "false"},
+	{"core.ignorecase", "true"},
+	{"core.symlinks", "false"},
+	{"core.precomposeunicode", "true"},
+}
 
 const (
 	// externalGitConfigFile is the base name for externalized git config.
@@ -484,6 +494,7 @@ func (b *AbstractShell) downloadArtifacts(w ShellWriter, job spec.Dependency, in
 		job.Token,
 		"--id",
 		strconv.FormatInt(job.ID, 10),
+		"--direct-download=" + strconv.FormatBool(info.Build.Settings().ArtifactDirectDownload),
 	}
 
 	w.Noticef("Downloading artifacts for %s (%d)...", job.Name, job.ID)
@@ -797,7 +808,7 @@ func (b *AbstractShell) writeClearGitCredentials(w ShellWriter, build *common.Bu
 		return
 	}
 
-	w.CommandWithStdin(true, "url="+remote.String()+"\nusername=gitlab-ci-token", "git", "credential", "reject")
+	w.CommandWithStdin(true, "url="+remote.String()+"\nusername=gitlab-ci-token", "git", "-c", "credential.interactive=never", "credential", "reject")
 }
 
 func (b *AbstractShell) writeClearWorktreeScript(_ context.Context, w ShellWriter, info common.ShellScriptInfo) error {
@@ -978,16 +989,22 @@ func (b *AbstractShell) writeCloneFetchCmds(w ShellWriter, info common.ShellScri
 		// Please read https://gitlab.com/gitlab-org/gitlab-runner/issues/3366 and
 		// https://github.com/git-lfs/git-lfs/issues/3524 for context.
 		if !build.IsLFSSmudgeDisabled() {
-			w.IfCmd("git", "lfs", "version")
-			w.Command("git", "lfs", "pull")
-			w.EmptyLine()
-			w.EndIf()
+			b.writeLFSPullCmd(w, build)
 		}
 	} else {
 		w.Noticef("Skipping Git checkout")
 	}
 
 	return nil
+}
+
+// writeLFSPullCmd writes `git lfs pull`, guarded by a check that Git LFS is installed.
+// GIT_LFS_PULL_FLAGS can be used to limit which objects are pulled.
+func (b *AbstractShell) writeLFSPullCmd(w ShellWriter, build *common.Build) {
+	w.IfCmd("git", "lfs", "version")
+	w.Command("git", append([]string{"lfs", "pull"}, build.GetGitLFSPullFlags()...)...)
+	w.EmptyLine()
+	w.EndIf()
 }
 
 func (b *AbstractShell) changeFilesOwnership(w ShellWriter, info common.ShellScriptInfo, dir ...string) {
@@ -1012,6 +1029,8 @@ func (b *AbstractShell) changeFilesOwnership(w ShellWriter, info common.ShellScr
 
 	// unquotedUidGidFile file is only created when FF_DISABLE_UMASK_FOR_KUBERNETES_EXECUTOR is enabled
 	w.IfFile(unquotedUidGidFile) // IfFIle does use `%q` internally
+	// Non-root helpers (e.g. a non-root pod security context) can't chown, so only do it as root.
+	w.IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0")
 	for _, d := range dir {
 		if strings.TrimSpace(d) == "" {
 			continue
@@ -1023,6 +1042,7 @@ func (b *AbstractShell) changeFilesOwnership(w ShellWriter, info common.ShellScr
 		}
 		w.EndIf()
 	}
+	w.EndIf()
 	w.EndIf()
 }
 
@@ -1092,6 +1112,15 @@ func (b *AbstractShell) setupExternalGitConfig(w ShellWriter, build *common.Buil
 		w.CommandArgExpand("git", "config", "-f", extConfigFile, "transfer.bundleURI", "true")
 	}
 
+	// Keep in sync with the concrete path in
+	// functions/concrete/run/stages/get_sources.go.
+	// Packfile URIs: let the server hand back packfiles as URIs for the client to
+	// download directly. Git ignores such an offer unless the protocol is allowlisted
+	// here, so an empty fetch.uriProtocols (git's default) disables the feature.
+	if build.Runner.IsGitPackfileURIsEnabled() {
+		w.CommandArgExpand("git", "config", "-f", extConfigFile, "fetch.uriProtocols", "https")
+	}
+
 	if build.IsSharedEnv() {
 		b.writeGitSSLConfig(w, build, []string{"-f", extConfigFile})
 	}
@@ -1152,6 +1181,12 @@ func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, info common.ShellScr
 
 	objectFormat := build.GetRepositoryObjectFormat()
 
+	// git probes core.symlinks, core.ignorecase and core.precomposeunicode only when HEAD is missing. Their values
+	// were removed with the cleaned config, so we make git init treat the repository as new and probe them again.
+	if shouldCleanGitConfig(build) {
+		w.RmFile(w.Join(projectDir, gitDir, "HEAD"))
+	}
+
 	if objectFormat != common.DefaultObjectFormat {
 		w.Command("git", "init", projectDir, "--template", templateDir, "--object-format", objectFormat)
 	} else {
@@ -1170,20 +1205,7 @@ func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, info common.ShellScr
 	b.setupExistingRepoConfig(w)
 	w.EndIf()
 
-	v := common.AppVersion
-	userAgent := fmt.Sprintf("http.userAgent=%s %s %s/%s", v.Name, v.Version, v.OS, v.Architecture)
-
-	fetchArgs := []string{"-c", userAgent}
-	// Force Git to send credentials proactively instead of waiting for a 401.
-	// This ensures the username is propagated to Gitaly for public projects.
-	fetchArgs = append(fetchArgs, b.proactiveAuthArgs(w, build)...)
-	fetchArgs = append(fetchArgs, "fetch", "origin", "--no-recurse-submodules")
-	fetchArgs = append(fetchArgs, build.GitInfo.Refspecs...)
-	if depth > 0 {
-		fetchArgs = append(fetchArgs, "--depth", strconv.Itoa(depth))
-	}
-
-	fetchArgs = append(fetchArgs, build.GetGitFetchFlags()...) //nolint:gocritic
+	fetchArgs := b.refspecFetchArgs(w, build)
 
 	if depth <= 0 {
 		fetchUnshallowArgs := append(fetchArgs, "--unshallow") //nolint:gocritic
@@ -1196,6 +1218,23 @@ func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, info common.ShellScr
 	} else {
 		w.Command("git", fetchArgs...)
 	}
+}
+
+func (b *AbstractShell) refspecFetchArgs(w ShellWriter, build *common.Build) []string {
+	v := common.AppVersion
+	userAgent := fmt.Sprintf("http.userAgent=%s %s %s/%s", v.Name, v.Version, v.OS, v.Architecture)
+
+	args := []string{"-c", userAgent}
+	// Force Git to send credentials proactively instead of waiting for a 401.
+	// This ensures the username is propagated to Gitaly for public projects.
+	args = append(args, b.proactiveAuthArgs(w, build)...)
+	args = append(args, "fetch", "origin", "--no-recurse-submodules")
+	args = append(args, build.GitInfo.Refspecs...)
+	if build.GitInfo.Depth > 0 {
+		args = append(args, "--depth", strconv.Itoa(build.GitInfo.Depth))
+	}
+
+	return append(args, build.GetGitFetchFlags()...)
 }
 
 func (b *AbstractShell) writeCloneCmdIfPossible(w ShellWriter, info common.ShellScriptInfo, templateDir, remoteURL string) {
@@ -1222,11 +1261,18 @@ func (b *AbstractShell) writeCloneRevisionCmd(w ShellWriter, info common.ShellSc
 	projectDir := build.FullProjectDir()
 	depth := build.GitInfo.Depth
 
+	revision := cloneRevision(build.GitInfo.Ref, build.GitInfo.Sha)
+
+	cloneTarget := build.GitInfo.Ref
+	if revision != "" {
+		cloneTarget = revision
+	}
+
 	switch {
 	case depth > 0:
-		w.Noticef("Cloning repository for %s with git depth set to %d...", build.GitInfo.Ref, depth)
-	case build.GitInfo.Ref != "":
-		w.Noticef("Cloning repository for %s...", build.GitInfo.Ref)
+		w.Noticef("Cloning repository for %s with git depth set to %d...", cloneTarget, depth)
+	case cloneTarget != "":
+		w.Noticef("Cloning repository for %s...", cloneTarget)
 	default:
 		w.Noticef("Cloning repository...")
 	}
@@ -1235,6 +1281,10 @@ func (b *AbstractShell) writeCloneRevisionCmd(w ShellWriter, info common.ShellSc
 	userAgent := fmt.Sprintf("http.userAgent=%s %s %s/%s", v.Name, v.Version, v.OS, v.Architecture)
 
 	cloneArgs := []string{"-c", userAgent}
+	// git parses --revision before it knows the remote's object format
+	if objectFormat := build.GetRepositoryObjectFormat(); objectFormat != common.DefaultObjectFormat {
+		cloneArgs = append(cloneArgs, "-c", "init.defaultObjectFormat="+objectFormat)
+	}
 	// Force Git to send credentials proactively instead of waiting for a 401.
 	// This ensures the username is propagated to Gitaly for public projects.
 	cloneArgs = append(cloneArgs, b.proactiveAuthArgs(w, build)...)
@@ -1244,17 +1294,58 @@ func (b *AbstractShell) writeCloneRevisionCmd(w ShellWriter, info common.ShellSc
 		cloneArgs = append(cloneArgs, "--depth", strconv.Itoa(depth))
 	}
 
-	if strings.HasPrefix(build.GitInfo.Ref, "refs/") {
-		cloneArgs = append(cloneArgs, "--revision", build.GitInfo.Ref)
-	} else if build.GitInfo.Ref != "" {
+	extraFlags := build.GetGitCloneFlags()
+
+	switch {
+	case revision != "":
+		if conflict := cloneRevisionConflict(extraFlags); conflict != "" {
+			w.Warningf(
+				"GIT_CLONE_EXTRA_FLAGS contains %s, which git clone does not accept together with --revision (used to clone %s)",
+				conflict, cloneTarget,
+			)
+		}
+
+		cloneArgs = append(cloneArgs, "--revision", revision)
+	case build.GitInfo.Ref != "":
 		cloneArgs = append(cloneArgs, "--branch", build.GitInfo.Ref)
 	}
 
-	cloneArgs = append(cloneArgs, build.GetGitCloneFlags()...)
+	cloneArgs = append(cloneArgs, extraFlags...)
 
 	w.Command("git", cloneArgs...)
 
 	w.Cd(projectDir)
+
+	if build.GitInfo.Sha != "" {
+		// a --revision clone writes no fetch refspec, git remote add would have
+		w.Command("git", "config", "remote.origin.fetch", defaultFetchRefspec)
+		w.Command("git", b.refspecFetchArgs(w, build)...)
+	}
+}
+
+// The SHA is cloned, and the refs fetched afterwards, because the ref can move
+// while the job is queued. A deleted branch still fails the fetch.
+func cloneRevision(ref, sha string) string {
+	if sha != "" {
+		return sha
+	}
+
+	if strings.HasPrefix(ref, "refs/") {
+		return ref
+	}
+
+	return ""
+}
+
+func cloneRevisionConflict(flags []string) string {
+	for _, flag := range flags {
+		if flag == "--branch" || flag == "--mirror" ||
+			strings.HasPrefix(flag, "--branch=") || strings.HasPrefix(flag, "-b") {
+			return flag
+		}
+	}
+
+	return ""
 }
 
 // includeExternalGitConfig runs the git config command, to add a include.path setting to targetFile to include fileToInclude.
@@ -1364,11 +1455,10 @@ func (b *AbstractShell) setupTokenlessGitConfig(w ShellWriter, build *common.Bui
 }
 
 // setupCredHelperOnly writes a minimal extConfigFile containing only the
-// credential helper. Used when GIT_STRATEGY is none or empty, where the full
-// setupExternalGitConfig path (insteadOf rewrites, Gitaly correlation header,
-// bundleURI, SSL) does not apply because no git checkout is performed, but
-// user-script git commands still need the helper reachable via the seed file's
-// include chain.
+// credential helper. Used when GIT_STRATEGY is none or empty, where the rest of
+// the setupExternalGitConfig path does not apply because no git checkout is
+// performed, but user-script git commands still need the helper reachable via
+// the seed file's include chain.
 func (b *AbstractShell) setupCredHelperOnly(w ShellWriter, build *common.Build, extConfigFile string) error {
 	w.RmFile(extConfigFile)
 	remoteHost, err := b.getRemoteHost(build)
@@ -1384,26 +1474,18 @@ func (b *AbstractShell) writeGitCleanup(w ShellWriter, build *common.Build) {
 	submoduleStrategy := build.GetSubmoduleStrategy()
 	cleanForSubmodules := submoduleStrategy == common.SubmoduleNormal || submoduleStrategy == common.SubmoduleRecursive
 
-	// Remove .git/{index,shallow,HEAD,config}.lock files from .git, which can fail the fetch command
-	// The file can be left if previous build was terminated during git operation.
-	// If the git submodule strategy is defined as normal or recursive, also remove these files
-	// inside .git/modules/**/
-	files := []string{
-		"index.lock",
-		"shallow.lock",
-		"HEAD.lock",
-		"hooks/post-checkout",
-		"config.lock",
+	// Remove the post-checkout hook from .git, and from .git/modules/**/ if the git submodule
+	// strategy is normal or recursive.
+	postCheckoutHook := "hooks/post-checkout"
+	w.RmFile(path.Join(projectDir, gitDir, postCheckoutHook))
+	if cleanForSubmodules {
+		w.RmFilesRecursive(path.Join(projectDir, gitDir, "modules"), path.Base(postCheckoutHook))
 	}
 
-	for _, f := range files {
-		w.RmFile(path.Join(projectDir, gitDir, f))
-		if cleanForSubmodules {
-			w.RmFilesRecursive(path.Join(projectDir, gitDir, "modules"), path.Base(f))
-		}
-	}
-
-	w.RmFilesRecursive(path.Join(projectDir, gitDir, "refs"), "*.lock")
+	// Remove all *.lock files from .git, including .git/modules/**/. A lock file is left behind
+	// when a previous build was terminated during a git operation. Depending on where it is,
+	// it fails the fetch (index.lock, refs/**/*.lock) or every auto gc (logs/HEAD.lock).
+	w.RmFilesRecursive(path.Join(projectDir, gitDir), "*.lock")
 
 	b.writeGitCleanupAllConfigs(w, build, cleanForSubmodules)
 }
@@ -1415,16 +1497,7 @@ func (b *AbstractShell) writeGitCleanup(w ShellWriter, build *common.Build) {
 // It's by default disabled for the shell executor or when the git strategy is "none", and enabled otherwise; explicit
 // configuration however always has precedence.
 func (b *AbstractShell) writeGitCleanupAllConfigs(sw ShellWriter, build *common.Build, cleanForSubmodules bool) {
-	executor := build.Runner.Executor
-	shouldCleanUp := (executor != "shell" && executor != "shell-integration-test" && build.GetGitStrategy() != common.GitNone)
-	if config := build.Runner.CleanGitConfig; config != nil {
-		shouldCleanUp = *config
-	}
-	if !shouldCleanUp {
-		return
-	}
-
-	if build.WillSuspend() {
+	if !shouldCleanGitConfig(build) {
 		return
 	}
 
@@ -1442,6 +1515,16 @@ func (b *AbstractShell) writeGitCleanupAllConfigs(sw ShellWriter, build *common.
 		sw.RmFilesRecursive(modulesDir, "config")
 		sw.RmDirsRecursive(modulesDir, "hooks")
 	}
+}
+
+func shouldCleanGitConfig(build *common.Build) bool {
+	executor := build.Runner.Executor
+	shouldCleanUp := (executor != "shell" && executor != "shell-integration-test" && build.GetGitStrategy() != common.GitNone)
+	if config := build.Runner.CleanGitConfig; config != nil {
+		shouldCleanUp = *config
+	}
+
+	return shouldCleanUp && !build.WillSuspend()
 }
 
 func (b *AbstractShell) writeCheckoutCmd(w ShellWriter, build *common.Build) {
@@ -1530,8 +1613,36 @@ func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Bui
 	}
 	cleanCommand := append([]string{"git", "clean"}, cleanFlags...)
 
-	w.Command("git", append(foreachArgs, cleanCommand...)...)
+	// With GIT_STRATEGY=fetch, the submodules can still be checked out at the commits of a previous job. If such a
+	// commit has a nested gitlink without a matching .gitmodules entry, `git submodule foreach` fails before
+	// `git submodule update` gets the chance to move the submodule to the expected commit. In that case, we deinit the
+	// submodules. Their git dirs in .git/modules are kept, so the update below re-creates the working trees from them.
+	// `git submodule foreach` ignores GIT_SUBMODULE_PATHS, so the stale submodule can be outside of those paths. We
+	// therefore deinit all submodules, not only the ones in GIT_SUBMODULE_PATHS.
+	// See: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/38871
+	w.IfCmdWithOutput("git", append(foreachArgs, cleanCommand...)...)
 	w.Command("git", append(foreachArgs, "git", "reset", "--hard")...)
+	w.Else()
+	w.Warningf("Cleaning submodules failed. Deinitializing them...")
+	w.Command("git", "submodule", "deinit", "--force", "--all")
+	w.Command("git", "submodule", "init")
+	w.Command("git", syncArgs...)
+	w.EndIf()
+
+	// The submodules' git dirs are reused, so git doesn't probe the settings that were removed with their cleaned
+	// configs. They are on the same filesystem as their superproject's git dir, so we copy its probed values.
+	copyProbedGitConfigs := func() {
+		if !shouldCleanGitConfig(build) {
+			return
+		}
+		for _, kv := range probedGitConfigs {
+			w.IfCmd("git", "config", "--local", "--get", kv[0], "^"+kv[1]+"$")
+			w.Command("git", slices.Concat(foreachArgs, []string{"git", "config", kv[0], kv[1]})...)
+			w.EndIf()
+		}
+	}
+	// Before the update, for the submodules that are still populated. After the guard, as foreach can fail before it.
+	copyProbedGitConfigs()
 
 	// Some submodule operations need creds configured, but don't pick up config from the main repo. For those, we
 	// explicitly "include.path" the externalized git config. For the "include.path" value, we use an env var, thus we
@@ -1574,6 +1685,9 @@ func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Bui
 
 	w.Command("git", append(foreachArgs, cleanCommand...)...)
 
+	// Again for the submodules that the update created.
+	copyProbedGitConfigs()
+
 	// Configure each submodule to include the external git config.
 	// This allows git operations inside submodule directories (e.g., cd patches && git pull)
 	// to authenticate properly using the parent repo's credentials.
@@ -1585,7 +1699,7 @@ func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Bui
 	if !build.IsLFSSmudgeDisabled() {
 		w.IfCmd("git", "lfs", "version")
 		w.Noticef("Pulling LFS files...")
-		w.CommandArgExpand("git", withExplicitSubmoduleCreds(append(foreachArgs, "git", "lfs", "pull"))...)
+		w.CommandArgExpand("git", withExplicitSubmoduleCreds(slices.Concat(foreachArgs, []string{"git", "lfs", "pull"}, build.GetGitLFSPullFlags()))...)
 		w.EndIf()
 	}
 
@@ -1609,14 +1723,20 @@ func (b *AbstractShell) writeSubmoduleUpdateNoticeMsg(w ShellWriter, recursive b
 // from the parent repository. This allows git operations inside submodule directories
 // (e.g., cd patches && git pull) to authenticate properly using the parent repo's credentials.
 func (b *AbstractShell) configureSubmoduleCredentials(w ShellWriter, foreachArgs []string, recursive bool) {
-	args := slices.Clip(foreachArgs)
-	// Even if `GIT_SUBMODULE_STRATEGY: normal` is used, we should set up the credentials
-	// for all the Git submodules to preserve existing workflows.
-	if !recursive {
-		args = append(args, "--recursive")
+	configArgs := []string{"git", "config", "--replace-all", "include.path", w.EnvVariableKey(envVarExternalGitConfigFile)}
+	if recursive {
+		w.CommandArgExpand("git", slices.Concat(foreachArgs, configArgs)...)
+		return
 	}
-	args = append(args, "git", "config", "--replace-all", "include.path", w.EnvVariableKey(envVarExternalGitConfigFile))
-	w.CommandArgExpand("git", args...)
+
+	// Even if `GIT_SUBMODULE_STRATEGY: normal` is used, we set up the credentials for nested submodules too, to
+	// preserve existing workflows. They aren't checked out with this strategy, so an invalid one mustn't fail the job.
+	w.IfCmdWithOutputArgExpand("git", slices.Concat(foreachArgs, []string{"--recursive"}, configArgs)...)
+	w.Noticef("Configured nested submodules")
+	w.Else()
+	w.Warningf("Configuring nested submodules failed. Configuring only the top-level submodules...")
+	w.CommandArgExpand("git", slices.Concat(foreachArgs, configArgs)...)
+	w.EndIf()
 }
 
 func (b *AbstractShell) writeRestoreCacheScript(
@@ -2108,6 +2228,10 @@ func (b *AbstractShell) writeArchiveCacheOnFailureScript(
 
 func (b *AbstractShell) writeCleanupScript(_ context.Context, w ShellWriter, info common.ShellScriptInfo) error {
 	b.writeEnvExports(w, info)
+
+	w.Variable(spec.Variable{Key: "GIT_TERMINAL_PROMPT", Value: "0"})
+	w.Variable(spec.Variable{Key: "GCM_INTERACTIVE", Value: "Never"})
+
 	b.writeClearGitCredentials(w, info.Build)
 
 	w.RmFile(w.TmpFile(gitlabEnvFileName))

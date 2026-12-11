@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	api "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -161,20 +162,18 @@ func waitForRunningContainer(ctx context.Context, client kubernetes.Interface, t
 	return nil
 }
 
-func closeKubeClient(client kubernetes.Interface) bool {
+func closeKubeClient(client kubernetes.Interface) {
 	if client == nil {
-		return false
+		return
 	}
 	// kubeAPI: ignore
 	rest, ok := client.CoreV1().RESTClient().(*restclient.RESTClient)
 	if !ok || rest == nil || rest.Client == nil || rest.Client.Transport == nil {
-		return false
+		return
 	}
 	if transport, ok := rest.Client.Transport.(*http.Transport); ok {
 		transport.CloseIdleConnections()
-		return true
 	}
-	return false
 }
 
 func isRunning(pod *api.Pod, containers ...string) (bool, error) {
@@ -200,31 +199,38 @@ func isRunning(pod *api.Pod, containers ...string) (bool, error) {
 }
 
 type podPhaseResponse struct {
-	done  bool
-	phase api.PodPhase
-	err   error
+	done     bool
+	phase    api.PodPhase
+	err      error
+	nodeName string
 }
 
-func getPodPhase(ctx context.Context, client kubernetes.Interface, pod *api.Pod, out io.Writer, printPodWarningEvents bool, containers ...string) (pf podPhaseResponse) {
+func getPodPhase(ctx context.Context, client kubernetes.Interface, pod *api.Pod, out io.Writer, printPodWarningEvents bool, sandboxCheck *sandboxCheckPacer, containers ...string) (pf podPhaseResponse) {
 	// kubeAPI: pods, get
 	pod, err := client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
-		return podPhaseResponse{true, api.PodUnknown, err}
+		return podPhaseResponse{done: true, phase: api.PodUnknown, err: err}
 	}
 
 	ready, err := isRunning(pod, containers...)
 	if err != nil || ready {
-		return podPhaseResponse{true, pod.Status.Phase, err}
+		return podPhaseResponse{done: true, phase: pod.Status.Phase, err: err, nodeName: pod.Spec.NodeName}
 	}
 
 	containerStatuses := slices.Concat(pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses)
 	if err := watchers.CheckTerminalContainerErrors(containerStatuses); err != nil {
-		return podPhaseResponse{true, api.PodUnknown, err}
+		return podPhaseResponse{done: true, phase: api.PodUnknown, err: err, nodeName: pod.Spec.NodeName}
 	}
 
-	if printPodWarningEvents {
-		if err := checkPodSandboxUserNamespaceFailure(ctx, client, pod); err != nil {
-			return podPhaseResponse{true, api.PodUnknown, err}
+	if podUsesUserNamespaces(pod) && sandboxCheck.due(pod, time.Now()) {
+		start := time.Now()
+		listCtx, cancel := context.WithDeadline(ctx, sandboxCheck.deadline)
+		err := checkPodSandboxUserNamespaceFailure(listCtx, client, pod)
+		cancel()
+		sandboxCheck.lastCheck = time.Now() // pace from when the LIST returns
+		sandboxCheck.spent += sandboxCheck.lastCheck.Sub(start)
+		if err != nil {
+			return podPhaseResponse{done: true, phase: api.PodUnknown, err: err, nodeName: pod.Spec.NodeName}
 		}
 	}
 
@@ -255,23 +261,101 @@ func getPodPhase(ctx context.Context, client kubernetes.Interface, pod *api.Pod,
 		}
 	}
 
-	return podPhaseResponse{false, pod.Status.Phase, nil}
+	return podPhaseResponse{phase: pod.Status.Phase, nodeName: pod.Spec.NodeName}
 }
 
-// checkPodSandboxUserNamespaceFailure detects a runtime that rejected
-// `spec.hostUsers: false` because it doesn't support Linux user namespaces.
+// podUsesUserNamespaces reports whether the pod opted into a private Linux user
+// namespace via `spec.hostUsers: false`.
+func podUsesUserNamespaces(pod *api.Pod) bool {
+	return pod.Spec.HostUsers != nil && !*pod.Spec.HostUsers
+}
+
+// userNamespaceSandboxFailures are FailedCreatePodSandBox message fragments that
+// mean the runtime can never honour `spec.hostUsers: false`:
+//   - kubelet rejects a runtime handler that doesn't advertise user namespaces.
+//   - gVisor (runsc) cannot join the pinned user namespace (setns EINVAL from a
+//     multithreaded process); reached on containerd >= 2.2.7, which advertises
+//     user namespaces for non-runc runtimes.
+var userNamespaceSandboxFailures = []string{
+	"does not support user namespaces",
+	"error setting namespace of type user",
+}
+
+// sandboxCheckInterval is how long a scheduled pod's sandbox must stay not ready
+// before the first sandbox check, and the minimum gap between the end of one
+// check and the start of the next. Healthy sandboxes are ready within seconds,
+// so healthy pods never run the check.
+const sandboxCheckInterval = 10 * time.Second
+
+// sandboxCheckPacer paces checkPodSandboxUserNamespaceFailure, whose events LIST
+// scans the whole namespace, across the polls of one waitForPodRunning call.
+type sandboxCheckPacer struct {
+	// lastCheck is when the last check returned, or when the pod was first
+	// seen scheduled, so the first check runs one interval after scheduling.
+	lastCheck time.Time
+	// deadline is when poll_timeout runs out. No check starts after it, and a
+	// running check is cut off at it.
+	deadline time.Time
+	// spent is the total time the checks took. waitForPodRunning charges it
+	// against its poll attempts so the checks don't stretch poll_timeout.
+	spent time.Duration
+}
+
+func (p *sandboxCheckPacer) due(pod *api.Pod, now time.Time) bool {
+	if p == nil || pod.Spec.NodeName == "" || !now.Before(p.deadline) {
+		return false
+	}
+	if p.lastCheck.IsZero() {
+		p.lastCheck = now // runner clock: no skew against condition timestamps
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == api.PodReadyToStartContainers && c.Status == api.ConditionTrue {
+			return false // the sandbox exists, so it can no longer fail
+		}
+	}
+	return now.Sub(p.lastCheck) >= sandboxCheckInterval
+}
+
+// chargeAttempts returns the poll attempts the checks' time has used since the
+// last call. A poll that runs the check takes up to 30s but counts as one
+// attempt, so without the charge the wait runs several times past poll_timeout.
+func (p *sandboxCheckPacer) chargeAttempts(pollInterval int) int {
+	if p == nil {
+		return 0
+	}
+	interval := time.Duration(pollInterval) * time.Second
+	n := int(p.spent / interval)
+	p.spent %= interval
+	return n
+}
+
+// checkPodSandboxUserNamespaceFailure detects a runtime that cannot create a pod
+// sandbox with `spec.hostUsers: false`.
 func checkPodSandboxUserNamespaceFailure(ctx context.Context, client kubernetes.Interface, pod *api.Pod) error {
+	// The field selector is not indexed: on a namespace with many events the
+	// LIST can run to the API server's 60s timeout. Only overdue pods wait on it.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
 	//nolint:gocritic
-	// kubeAPI: events, list, print_pod_warning_events=true
+	// kubeAPI: events, list, hostUsers=false
 	events, err := client.CoreV1().Events(pod.Namespace).List(ctx, metav1.ListOptions{
 		FieldSelector: fmt.Sprintf("involvedObject.name=%s,type=%s", pod.Name, k8sEventWarningType),
 	})
 	if err != nil {
+		logrus.WithError(err).
+			WithField("pod", pod.Namespace+"/"+pod.Name).
+			Debugln("Error retrieving events list for the pod sandbox check")
 		return nil
 	}
 
 	for _, event := range events.Items {
-		if event.Reason == "FailedCreatePodSandBox" && strings.Contains(event.Message, "does not support user namespaces") {
+		if event.Reason != "FailedCreatePodSandBox" {
+			continue
+		}
+		if slices.ContainsFunc(userNamespaceSandboxFailures, func(s string) bool {
+			return strings.Contains(event.Message, s)
+		}) {
 			return &common.BuildError{
 				Inner:         fmt.Errorf("pod sandbox creation failed: %s", event.Message),
 				FailureReason: common.ConfigurationError,
@@ -282,11 +366,12 @@ func checkPodSandboxUserNamespaceFailure(ctx context.Context, client kubernetes.
 	return nil
 }
 
-func triggerPodPhaseCheck(ctx context.Context, c kubernetes.Interface, pod *api.Pod, out io.Writer, printPodWarningEvents bool, containers ...string) <-chan podPhaseResponse {
-	errc := make(chan podPhaseResponse)
+func triggerPodPhaseCheck(ctx context.Context, c kubernetes.Interface, pod *api.Pod, out io.Writer, printPodWarningEvents bool, sandboxCheck *sandboxCheckPacer, containers ...string) <-chan podPhaseResponse {
+	// Buffered: waitForPodRunning stops reading when its context is done.
+	errc := make(chan podPhaseResponse, 1)
 	go func() {
 		defer close(errc)
-		errc <- getPodPhase(ctx, c, pod, out, printPodWarningEvents, containers...)
+		errc <- getPodPhase(ctx, c, pod, out, printPodWarningEvents, sandboxCheck, containers...)
 	}()
 	return errc
 }
@@ -300,24 +385,45 @@ func triggerPodPhaseCheck(ctx context.Context, c kubernetes.Interface, pod *api.
 // The timeout and polling values are configurable through KubernetesConfig
 // parameters.
 // The containers parameter is optional and can be used to wait for a specific containers' readiness
+//
+//nolint:gocognit
 func waitForPodRunning(
 	ctx context.Context,
 	c kubernetes.Interface,
 	pod *api.Pod,
 	out io.Writer,
 	config *common.KubernetesConfig,
+	onScheduled func(nodeName string),
 	containers ...string,
 ) (api.PodPhase, error) {
 	pollInterval := config.GetPollInterval()
 	pollAttempts := config.GetPollAttempts()
 	var lastPhase api.PodPhase
+	var printedNode string
+	var sandboxCheck *sandboxCheckPacer
+	if podUsesUserNamespaces(pod) {
+		pollTimeout := time.Duration(config.GetPollTimeout()) * time.Second
+		sandboxCheck = &sandboxCheckPacer{deadline: time.Now().Add(pollTimeout)}
+	}
 	for i := 0; i <= pollAttempts; i++ {
+		if i += sandboxCheck.chargeAttempts(pollInterval); i > pollAttempts {
+			break
+		}
 		select {
-		case r := <-triggerPodPhaseCheck(ctx, c, pod, out, config.GetPrintPodWarningEvents(), containers...):
+		case r := <-triggerPodPhaseCheck(ctx, c, pod, out, config.GetPrintPodWarningEvents(), sandboxCheck, containers...):
+			if r.nodeName != "" && onScheduled != nil {
+				onScheduled(r.nodeName)
+				onScheduled = nil
+			}
 			if !r.done {
 				lastPhase = r.phase
+				printedNode = r.nodeName
 				time.Sleep(time.Duration(pollInterval) * time.Second)
 				continue
+			}
+			// No "Waiting for pod" line had the node: scheduled and ready or failed between two polls.
+			if r.nodeName != "" && r.nodeName != printedNode {
+				_, _ = fmt.Fprintf(out, "Pod %s/%s was scheduled on the node %s\n", pod.Namespace, pod.Name, r.nodeName)
 			}
 			return r.phase, r.err
 		case <-ctx.Done():
@@ -333,7 +439,9 @@ func waitForPodRunning(
 func getPodLog(ctx context.Context, client kubernetes.Interface, pod *api.Pod) error {
 	count := int64(10)
 	podLogOptions := api.PodLogOptions{
-		Container: "helper",
+		// Every job pod has a build container.
+		// Concrete (native steps) pods have no helper container.
+		Container: buildContainerName,
 		Follow:    false,
 		TailLines: &count,
 	}

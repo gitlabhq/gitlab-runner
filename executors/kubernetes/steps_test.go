@@ -6,7 +6,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,11 +19,14 @@ import (
 	kubeerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
 	testclient "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildtest"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+	"gitlab.com/gitlab-org/gitlab-runner/executors/internal/readywriter"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/steps"
 	"gitlab.com/gitlab-org/step-runner/schema/v1"
@@ -285,7 +293,9 @@ func TestAwaitStepRunnerReady(t *testing.T) {
 			},
 			assert: func(t *testing.T, socketPath string, err error) {
 				assert.Empty(t, socketPath)
-				require.Error(t, err)
+				var buildErr *common.BuildError
+				require.ErrorAs(t, err, &buildErr)
+				assert.Equal(t, common.ScriptFailure, buildErr.FailureReason)
 				assert.Contains(t, err.Error(), "ready channel closed")
 			},
 		},
@@ -296,7 +306,9 @@ func TestAwaitStepRunnerReady(t *testing.T) {
 			},
 			assert: func(t *testing.T, socketPath string, err error) {
 				assert.Empty(t, socketPath)
-				require.Error(t, err)
+				var buildErr *common.BuildError
+				require.ErrorAs(t, err, &buildErr)
+				assert.Equal(t, common.ScriptFailure, buildErr.FailureReason)
 				assert.Contains(t, err.Error(), "missing socket path")
 			},
 		},
@@ -425,6 +437,43 @@ func TestAwaitStepRunnerReady(t *testing.T) {
 	}
 }
 
+// The ready line is read from build container output, which the job's image
+// can also write. A malformed one must be a script failure, not left
+// unclassified: wrapStepStageErr reports an unclassified Connect() failure as
+// a runner system failure, which a job could otherwise force.
+func TestAwaitStepRunnerReady_MalformedReadyLine(t *testing.T) {
+	tests := map[string]struct {
+		line        string
+		expectedErr string
+	}{
+		"empty socket path": {
+			line:        "step-runner is listening on socket \n",
+			expectedErr: "missing socket path",
+		},
+		"overlong socket path": {
+			line:        "step-runner is listening on socket /" + strings.Repeat("a", 4*1024) + "\n",
+			expectedErr: "ready channel closed",
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			rw, readyCh := readywriter.New(t.Context(), io.Discard)
+			_, err := rw.Write([]byte(tc.line))
+			require.NoError(t, err)
+
+			_, err = awaitStepRunnerReady(
+				t.Context(), func() {}, readyCh, make(chan error),
+				make(chan error), make(chan error))
+
+			var buildErr *common.BuildError
+			require.ErrorAs(t, err, &buildErr)
+			assert.Equal(t, common.ScriptFailure, buildErr.FailureReason)
+			assert.Contains(t, err.Error(), tc.expectedErr)
+		})
+	}
+}
+
 // Regression guard for the ctx-cancelled-vs-logsDone race: when the job's
 // ctx is cancelled, io.Copy on the derived logCtx returns context.Canceled
 // and logsDone fires. Whichever of ctx.Done() or logsDone wins the select,
@@ -448,4 +497,109 @@ func TestAwaitStepRunnerReady_CancelRace(t *testing.T) {
 		assert.NotErrorIs(t, err, steps.ErrNoStepRunnerButOkay,
 			"cancellation must not be masked as ErrNoStepRunnerButOkay")
 	}
+}
+
+// The build container log stream is a kubelet request, so it gets the
+// same request retries as the attach path, including retry_limits. A
+// kubelet whose serving certificate isn't signed yet fails the request with
+// "remote error: tls: internal error" for its first seconds.
+func TestStreamBuildContainerLogs_RetryLimits(t *testing.T) {
+	const kubeletErr = "remote error: tls: internal error"
+
+	tests := map[string]struct {
+		retryLimits      map[string]int
+		failWith         string
+		failures         int32
+		expectedRequests int32
+		expectedErr      bool
+	}{
+		"retries the kubelet certificate error by default": {
+			failWith:         kubeletErr,
+			failures:         2,
+			expectedRequests: 3,
+		},
+		"retry_limits sets how often": {
+			retryLimits:      map[string]int{"tls: internal error": 2},
+			failWith:         kubeletErr,
+			failures:         5,
+			expectedRequests: 2,
+			expectedErr:      true,
+		},
+		"fails at once on an error that isn't retried": {
+			failWith:         "container build is not valid",
+			failures:         2,
+			expectedRequests: 1,
+			expectedErr:      true,
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/v1/namespaces/default/pods/test-pod/log", r.URL.Path)
+				assert.Equal(t, buildContainerName, r.URL.Query().Get("container"))
+				assert.Equal(t, "true", r.URL.Query().Get("follow"))
+				if requests.Add(1) <= tc.failures {
+					http.Error(w, tc.failWith, http.StatusInternalServerError)
+					return
+				}
+				_, _ = io.WriteString(w, "build output")
+			}))
+			defer srv.Close()
+
+			client, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+			require.NoError(t, err)
+
+			e := newExecutor()
+			e.Config.Kubernetes = &common.KubernetesConfig{RequestRetryLimits: tc.retryLimits}
+			e.kubeClient = client
+			e.pod = &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}}
+
+			logs, err := e.streamBuildContainerLogs(t.Context())
+
+			assert.Equal(t, tc.expectedRequests, requests.Load())
+			if tc.expectedErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.failWith)
+				return
+			}
+			require.NoError(t, err)
+			defer logs.Close()
+			body, err := io.ReadAll(logs)
+			require.NoError(t, err)
+			assert.Equal(t, "build output", string(body))
+		})
+	}
+}
+
+// A cancelled job stops retrying the log stream instead of waiting out
+// the retries.
+func TestStreamBuildContainerLogs_StopsRetryingWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "remote error: tls: internal error", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	require.NoError(t, err)
+
+	e := newExecutor()
+	e.Config.Kubernetes = &common.KubernetesConfig{}
+	e.kubeClient = client
+	e.pod = &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}}
+
+	// Cancel during the first backoff, after the 500 has arrived.
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	_, err = e.streamBuildContainerLogs(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(1), requests.Load())
+	assert.Less(t, time.Since(start), common.RequestRetryBackoffMin)
 }

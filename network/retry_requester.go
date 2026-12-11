@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/jpillora/backoff"
 	"github.com/sirupsen/logrus"
+
+	"gitlab.com/gitlab-org/labkit/v2/fields"
 
 	"gitlab.com/gitlab-org/gitlab-runner/log"
 )
@@ -25,6 +28,8 @@ const (
 	// RateLimit-ResetTime: Wed, 21 Oct 2015 07:28:00 GMT
 	rateLimitResetTimeHeader = "RateLimit-ResetTime"
 	retryAfterHeader         = "Retry-After"
+
+	attemptStatusError = "error"
 )
 
 var retryStatuses = map[int]struct{}{
@@ -34,6 +39,21 @@ var retryStatuses = map[int]struct{}{
 	http.StatusBadGateway:          {},
 	http.StatusServiceUnavailable:  {},
 	http.StatusGatewayTimeout:      {},
+}
+
+type rateLimitRetryDisabledKey struct{}
+
+func withoutRateLimitRetry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rateLimitRetryDisabledKey{}, true)
+}
+
+func rateLimitRetryDisabled(req *http.Request, resp *http.Response) bool {
+	if resp.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+
+	disabled, _ := req.Context().Value(rateLimitRetryDisabledKey{}).(bool)
+	return disabled
 }
 
 type retryRequester struct {
@@ -93,22 +113,27 @@ func (r *retryRequester) executeRequestWithRetries(req *http.Request, bo *backof
 		resp, err = r.client.Do(req)
 		attempts++
 		if err != nil {
+			r.recordFailedAttempt(req, logger)
 			return nil, attempts, fmt.Errorf("couldn't execute %s against %s: %w", req.Method, req.URL, err)
 		}
 
+		r.recordAttempt(req, strconv.Itoa(resp.StatusCode), logger)
+
 		retriable := shouldRetryRequest(resp)
 		if retriable {
-			signalRetryAttempted(req)
+			// Before the maxAttempts check, so the signal fires even when no further
+			// retry is performed.
+			MarkRetryAttempted(req.Context())
 		}
 
-		if !retriable || attempts >= r.maxAttempts {
+		if !retriable || attempts >= r.maxAttempts || rateLimitRetryDisabled(req, resp) {
 			success = true
 			return resp, attempts, nil
 		}
 
 		closeResponseBody(resp, true)
 
-		if err := r.waitForRetry(req, resp, bo, logger); err != nil {
+		if err := r.waitForRetry(req, resp, attempts, bo, logger); err != nil {
 			return nil, attempts, err
 		}
 
@@ -118,20 +143,40 @@ func (r *retryRequester) executeRequestWithRetries(req *http.Request, bo *backof
 	}
 }
 
-// signalRetryAttempted notifies any attached retry tracker that a retriable
-// response was observed. Called before the maxAttempts check so the signal
-// fires even if no further retry is actually performed.
-func signalRetryAttempted(req *http.Request) {
-	if t := retryTrackerFromContext(req.Context()); t != nil {
-		t.Store(true)
+// A request cancelled by the runner is not a transport failure.
+func (r *retryRequester) recordFailedAttempt(req *http.Request, logger *logrus.Entry) {
+	if req.Context().Err() != nil {
+		return
 	}
+
+	r.recordAttempt(req, attemptStatusError, logger)
 }
 
-func (r *retryRequester) waitForRetry(req *http.Request, resp *http.Response, bo *backoff.Backoff, logger *logrus.Entry) error {
+func (r *retryRequester) recordAttempt(req *http.Request, status string, logger *logrus.Entry) {
+	labels := apiRequestLabelsFromContext(req.Context(), req.URL.Path)
+	r.apiRequestCollector.AddAttempt(logger, labels, status, req.Method)
+}
+
+func (r *retryRequester) waitForRetry(
+	req *http.Request,
+	resp *http.Response,
+	attempt int,
+	bo *backoff.Backoff,
+	logger *logrus.Entry,
+) error {
 	waitTime := r.calculateWaitTime(resp, bo)
-	logger.
+	entry := logger.
 		WithFields(log.DeprecatedFieldDual("duration", waitTime, waitTime.Seconds())).
-		Infoln("Waiting before making the next call")
+		WithFields(logrus.Fields{
+			fields.HTTPStatusCode:  resp.StatusCode,
+			"attempt":              attempt,
+			"max_attempts":         r.maxAttempts,
+			correlationIDLogField:  getCorrelationID(resp, req.Header.Get(correlationIDHeader)),
+			"retry_after":          resp.Header.Get(retryAfterHeader),
+			"ratelimit_reset_time": resp.Header.Get(rateLimitResetTimeHeader),
+		})
+
+	entry.Infoln("Waiting before making the next call")
 
 	timer := time.NewTimer(waitTime)
 	defer timer.Stop()

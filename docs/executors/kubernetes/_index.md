@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Kubernetes executor
 ---
 
@@ -122,11 +122,11 @@ You can either:
 | Resource | Verb (Optional Feature/Config Flags) |
 |----------|-------------------------------|
 | apps/deployments | create (`kubernetes.autoscaler`), delete (`kubernetes.autoscaler`), get (`kubernetes.autoscaler`), list (`kubernetes.autoscaler`), update (`kubernetes.autoscaler`) |
-| configmaps | create (`FF_SUSPENDABLE_ENVIRONMENTS=true`), delete (`FF_SUSPENDABLE_ENVIRONMENTS=true`), get (`FF_SUSPENDABLE_ENVIRONMENTS=true`), update (`FF_SUSPENDABLE_ENVIRONMENTS=true`) |
-| events | list (`print_pod_warning_events=true`), watch (`FF_PRINT_POD_EVENTS=true`) |
-| namespaces | create (`kubernetes.NamespacePerJob=true`), delete (`kubernetes.NamespacePerJob=true`), get (`FF_SUSPENDABLE_ENVIRONMENTS=true`) |
-| persistentvolumeclaims | create (`FF_SUSPENDABLE_ENVIRONMENTS=true`), delete (`FF_SUSPENDABLE_ENVIRONMENTS=true`) |
-| pods | create, delete, get, list ([using Informers](#informers)), watch ([using Informers](#informers), `FF_KUBERNETES_HONOR_ENTRYPOINT=true`, `FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`) |
+| configmaps | create (`FF_SUSPENDABLE_ENVIRONMENTS=true`), delete (`FF_SUSPENDABLE_ENVIRONMENTS=true`), get (`FF_SUSPENDABLE_ENVIRONMENTS=true`), list (`FF_SUSPENDABLE_ENVIRONMENTS=true`), update (`FF_SUSPENDABLE_ENVIRONMENTS=true`) |
+| events | list (`hostUsers=false`, `print_pod_warning_events=true`), watch (`FF_PRINT_POD_EVENTS=true`) |
+| namespaces | create (`kubernetes.NamespacePerJob=true`), delete (`kubernetes.NamespacePerJob=true`), get (`FF_SUSPENDABLE_ENVIRONMENTS=true`), list (`FF_SUSPENDABLE_ENVIRONMENTS=true`, `kubernetes.NamespacePerJob=true`), patch (`FF_SUSPENDABLE_ENVIRONMENTS=true`, `kubernetes.NamespacePerJob=true`) |
+| persistentvolumeclaims | create (`FF_SUSPENDABLE_ENVIRONMENTS=true`), delete (`FF_SUSPENDABLE_ENVIRONMENTS=true`), get (`FF_SUSPENDABLE_ENVIRONMENTS=true`), list (`FF_SUSPENDABLE_ENVIRONMENTS=true`) |
+| pods | create, delete, get, list ([using Informers](#informers), `FF_SUSPENDABLE_ENVIRONMENTS=true`), watch ([using Informers](#informers), `FF_KUBERNETES_HONOR_ENTRYPOINT=true`, `FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`) |
 | pods/attach | create (`FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`), delete (`FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`), get (`FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`), patch (`FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`) |
 | pods/exec | create, delete, get, patch |
 | pods/log | get (`FF_CONCRETE=true`, `FF_KUBERNETES_HONOR_ENTRYPOINT=true`, `FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`, `FF_WAIT_FOR_POD_TO_BE_REACHABLE=true`), list (`FF_KUBERNETES_HONOR_ENTRYPOINT=true`, `FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`) |
@@ -163,11 +163,12 @@ rules:
   - "create" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
   - "delete" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
   - "get" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
+  - "list" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
   - "update" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
 - apiGroups: [""]
   resources: ["events"]
   verbs:
-  - "list" # Required when `print_pod_warning_events=true`
+  - "list" # Required when `hostUsers=false`, `print_pod_warning_events=true`
   - "watch" # Required when `FF_PRINT_POD_EVENTS=true`
 - apiGroups: [""]
   resources: ["namespaces"]
@@ -175,18 +176,22 @@ rules:
   - "create" # Required when `kubernetes.NamespacePerJob=true`
   - "delete" # Required when `kubernetes.NamespacePerJob=true`
   - "get" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
+  - "list" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`, `kubernetes.NamespacePerJob=true`
+  - "patch" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`, `kubernetes.NamespacePerJob=true`
 - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
   verbs:
   - "create" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
   - "delete" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
+  - "get" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
+  - "list" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`
 - apiGroups: [""]
   resources: ["pods"]
   verbs:
   - "create"
   - "delete"
   - "get"
-  - "list" # Required when using Informers (https://docs.gitlab.com/runner/executors/kubernetes/#informers)
+  - "list" # Required when `FF_SUSPENDABLE_ENVIRONMENTS=true`, using Informers (https://docs.gitlab.com/runner/executors/kubernetes/#informers)
   - "watch" # Required when `FF_KUBERNETES_HONOR_ENTRYPOINT=true`, `FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false`, using Informers (https://docs.gitlab.com/runner/executors/kubernetes/#informers)
 - apiGroups: [""]
   resources: ["pods/attach"]
@@ -241,6 +246,8 @@ Additional details:
 
 - The `event` permission is needed only for GitLab 16.2.1 and later.
 - The `namespace` permission is needed only when enabling namespace isolation by using `namespace_per_job`.
+  With `namespace_per_job`, use a `ClusterRole` and `ClusterRoleBinding`. The runner creates, deletes,
+  and lists resources across namespaces, which a namespaced `Role` cannot grant.
 - The `pods/log` permission is only needed when one of the following scenarios are true:
   - The [`FF_KUBERNETES_HONOR_ENTRYPOINT` feature flag](../../configuration/feature-flags.md) is enabled.
   - The [`FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY` feature flag](../../configuration/feature-flags.md)
@@ -258,6 +265,11 @@ starts the build, it checks the Kubernetes API for the permissions.
 If all permissions are granted, the executor uses an informer.
 If any permission is missing, GitLab Runner logs a warning. The build continues
 and uses the previous mechanism to track the build pod's status and changes.
+
+If the informer does not complete its initial sync with the Kubernetes API within
+`retry_backoff_max` (2 seconds by default), GitLab Runner logs a warning and the build continues.
+The informer keeps syncing in the background and reports terminal pod errors after it syncs.
+With the default attach strategy, the executor also polls the pod status, so the build does not depend on the informer.
 
 ## Configuration settings
 
@@ -363,9 +375,9 @@ This approach allows developers to optimize resource usage per job while maintai
 | `affinity`                                    | Specify affinity rules that determine which node runs the build. Read more about [using affinity](#define-a-list-of-node-affinities). |
 | `allow_privilege_escalation`                  | Run all containers with the `allowPrivilegeEscalation` flag enabled. When empty, it does not define the `allowPrivilegeEscalation` flag in the container `SecurityContext` and allows Kubernetes to use the default [privilege escalation](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/) behavior. |
 | `allowed_groups`                              | Array of group IDs that can be specified for container groups. If not present, all groups are allowed. For more information, see [configure container user and group](#configure-container-user-and-group). |
-| `allowed_images`                              | Wildcard list of images that can be specified in `.gitlab-ci.yml`. If not present all images are allowed (equivalent to `["*/*:*"]`). [View details](#restrict-docker-images-and-services). |
+| `allowed_images`                              | Wildcard list of images that can be specified in `.gitlab-ci.yml`. If not present, all images are allowed (equivalent to `["**"]`). [View details](#restrict-docker-images-and-services). |
 | `allowed_pull_policies`                       | List of pull policies that can be specified in the `.gitlab-ci.yml` file or the `config.toml` file. |
-| `allowed_services`                            | Wildcard list of services that can be specified in `.gitlab-ci.yml`. If not present all images are allowed (equivalent to `["*/*:*"]`). [View details](#restrict-docker-images-and-services). |
+| `allowed_services`                            | Wildcard list of services that can be specified in `.gitlab-ci.yml`. If not present, all images are allowed (equivalent to `["**"]`). [View details](#restrict-docker-images-and-services). |
 | `allowed_users`                               | Array of user IDs that can be specified for container users. If not present, all users are allowed. For more information, see [configure container user and group](#configure-container-user-and-group). |
 | `automount_service_account_token`             | Boolean to control whether the service account token automatically mounts in the build pod. |
 | `bearer_token`                                | Default bearer token used to launch build pods. |
@@ -377,21 +389,27 @@ This approach allows developers to optimize resource usage per job while maintai
 | `context`                                      | Kubernetes context name to use from `kubectl` configuration (when `host` is not specified). |
 | `dns_policy`                                  | Specify the DNS policy that should be used when constructing the pod: `none`, `default`, `cluster-first`, `cluster-first-with-host-net`. The Kubernetes default (`cluster-first`) is used if not set. |
 | `dns_config`                                  | Specify the DNS configuration that should be used when constructing the pod. [Read more about using pod's DNS config](#configure-pod-dns-settings). |
+| `enable_service_links`                        | Boolean to control whether the build pod injects service-related environment variables, using Docker links syntax. Kubernetes enables this setting by default. Set to `false` to prevent unwanted variables in the build environment. |
 | `helper_container_security_context`           | Sets a container security context for the helper container. [Read more about security context](#set-a-security-policy-for-the-pod). |
 | `helper_image`                                | (Advanced) [Override the default helper image](../../configuration/advanced-configuration.md#helper-image) used to clone repositories and upload artifacts. |
-| `helper_image_flavor`                         | Sets the helper image flavor (`alpine`, `alpine3.21`, `alpine-latest`, or `ubuntu`). Defaults to `alpine`. Using `alpine` is the same as `alpine-latest`. |
+| `helper_image_flavor`                         | Sets the helper image flavor (`alpine`, `alpine-latest`, `ubi-fips`, or `ubuntu`). Defaults to `alpine`. Using `alpine` is the same as `alpine-latest`. |
 | `host_aliases`                                | List of additional host name aliases that are added to all containers. [Read more about using extra host aliases](#add-extra-host-aliases). |
+| `host_users`                                  | Boolean to set `hostUsers` in the pod specification. If `true`, the pod uses the host's user namespace. If `false`, the pod runs in its own user namespace. If unset, the cluster default applies. The runner always sets `false` if a container uses `proc_mount = "unmasked"` or the job uses suspend and resume. For more information, see [user namespaces](#user-namespaces). |
+| `host_users_overwrite_allowed`                | Boolean to allow jobs to override `host_users` with the `KUBERNETES_HOST_USERS` CI/CD variable. Defaults to `false`. If `true`, a job can set `KUBERNETES_HOST_USERS` to `true` and turn off the user namespace isolation that `host_users = false` provides. |
 | `image_pull_secrets`                          | An array of items containing the Kubernetes `docker-registry` secret names used to authenticate Docker image pulling from private registries. |
+| `image_pull_secrets_readable_by_jobs`         | Mount `image_pull_secrets` and the runner host's Docker credentials into the helper container, where `FF_KUBERNETES_HEALTH_CHECK_INSPECT_IMAGES` uses them to inspect private service images. Job hooks run in the helper container and can read these credentials. Without this setting, the helper container has only the credentials the job already has: the job token and `DOCKER_AUTH_CONFIG`. |
 | `init_permissions_container_security_context` | Sets a container security context for the init-permissions container. [Read more about security context](#set-a-security-policy-for-the-pod). |
 | `namespace`                                   | Namespace in which to run Kubernetes Pods. |
 | `namespace_per_job`                           | Isolate jobs in separate namespaces. If enabled, `namespace` and `namespace_overwrite_allowed` are ignored. |
-| `namespace_overwrite_allowed`                 | Regular expression to validate the contents of the namespace overwrite environment variable (documented below). When empty, it disables the namespace overwrite feature. |
+| `namespace_overwrite_allowed`                 | Go regular expression that the value of the `KUBERNETES_NAMESPACE_OVERWRITE` variable must match. It matches any part of the value unless you anchor it with `^` and `$`. When empty, it disables the namespace overwrite feature. For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings) and [overwrite the Kubernetes namespace](#overwrite-the-kubernetes-namespace). |
 | `node_selector`                               | A `table` of `key=value` pairs in the format of `string=string` (`string:string` in the case of environment variables). Setting this limits the creation of pods to Kubernetes nodes matching all the `key=value` pairs. [Read more about using node selectors](#specify-the-node-to-execute-builds). |
+| `node_selector_overwrite_allowed`             | Go regular expression that each `KUBERNETES_NODE_SELECTOR_*` variable must match. It is matched against the whole `key=value` string of the variable, and matches any part of it unless you anchor it with `^` and `$`. When empty, it disables the node selector overwrite feature. For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings) and [overwrite the node selector](#overwrite-the-node-selector). |
 | `node_tolerations`                            | A `table` of `"key=value" = "Effect"` pairs in the format of `string=string:string`. Setting this allows pods to schedule to nodes with all or a subset of tolerated taints. Only one toleration can be supplied through environment variable configuration. The `key`, `value`, and `effect` match with the corresponding field names in Kubernetes pod toleration configuration. |
+| `node_tolerations_overwrite_allowed`          | Go regular expression that each `KUBERNETES_NODE_TOLERATIONS_*` variable must match. It is matched against the whole value of the variable, effect included, and matches any part of it unless you anchor it with `^` and `$`. When empty, it disables the node tolerations overwrite feature. For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings) and [overwrite pod tolerations](#overwrite-pod-tolerations). |
 | `pod_annotations`                             | A `table` of `key=value` pairs in the format of `string=string`. The `table` contains a list of annotations to be added to each build pod created by the runner. The value of these can include environment variables for expansion. Pod annotations can be overwritten in each build. |
-| `pod_annotations_overwrite_allowed`           | Regular expression to validate the contents of the pod annotations overwrite environment variable. When empty, it disables the pod annotations overwrite feature. |
+| `pod_annotations_overwrite_allowed`           | Go regular expression that each `KUBERNETES_POD_ANNOTATIONS_*` variable must match. It is matched against the whole `key=value` string of the variable, and matches any part of it unless you anchor it with `^` and `$`. When empty, it disables the pod annotations overwrite feature. For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings). |
 | `pod_labels`                                  | A `table` of `key=value` pairs in the format of `string=string`. The `table` contains a list of labels to be added to each build pod created by the runner. The value of these can include environment variables for expansion. Pod labels can be overwritten in each build by using `pod_labels_overwrite_allowed`. |
-| `pod_labels_overwrite_allowed`                | Regular expression to validate the contents of the pod labels overwrite environment variable. When empty, it disables the pod labels overwrite feature. Note that pod labels in the `runner.gitlab.com` label namespace cannot be overwritten. |
+| `pod_labels_overwrite_allowed`                | Go regular expression that each `KUBERNETES_POD_LABELS_*` variable must match. It is matched against the whole `key=value` string of the variable, and matches any part of it unless you anchor it with `^` and `$`. When empty, it disables the pod labels overwrite feature. Pod labels in the `runner.gitlab.com` label namespace cannot be overwritten. For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings). |
 | `pod_security_context`                        | Configured through the configuration file, this sets a pod security context for the build pod. [Read more about security context](#set-a-security-policy-for-the-pod). |
 | `pod_termination_grace_period_seconds`        | Pod-level setting which determines the duration in seconds which the pod has to terminate gracefully. After this, the processes are forcibly halted with a kill signal. Ignored if `terminationGracePeriodSeconds` is specified. |
 | `poll_interval`                               | How frequently, in seconds, the runner polls the Kubernetes pod it has just created to check its status (default = 3). |
@@ -405,16 +423,16 @@ This approach allows developers to optimize resource usage per job while maintai
 | `service_container_security_context`          | Sets a container security context for the service containers. [Read more about security context](#set-a-security-policy-for-the-pod). |
 | `scheduler_name`                              | Scheduler to use for scheduling build pods. |
 | `service_account`                             | Default service account job/executor pods use to talk to Kubernetes API. |
-| `service_account_overwrite_allowed`           | Regular expression to validate the contents of the service account overwrite environment variable. When empty, it disables the service account overwrite feature. |
+| `service_account_overwrite_allowed`           | Go regular expression that the value of the `KUBERNETES_SERVICE_ACCOUNT_OVERWRITE` variable must match. It matches any part of the value unless you anchor it with `^` and `$`. When empty, it disables the service account overwrite feature. For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings) and [overwrite the Kubernetes default service account](#overwrite-the-kubernetes-default-service-account). |
 | `services`                                    | List of [services](https://docs.gitlab.com/ci/services/) attached to the build container using the [sidecar pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/sidecar). Read more about [using services](#define-a-list-of-services). |
 | `use_service_account_image_pull_secrets`      | When enabled, the pod created by the executor lacks `imagePullSecrets`. This causes the pod to be created using the [`imagePullSecrets` from the service account](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#add-image-pull-secret-to-service-account), if set. |
-| `suspend_pvc_size`                            | Size of the PVC created for suspendable job environments. The PVC stores the overlayfs upper layer, the builds directory, and any service container data directories configured with `suspend_data_path`. Defaults to `20Gi`. |
+| `suspend_pvc_size`                            | Experiment. Size of the persistent volume claim (PVC) that stores a suspended job environment. Defaults to `20Gi`. For more information, see [suspend and resume job environments](#suspend-and-resume-job-environments). |
 | `suspend_pvc_storage_class`                   | `StorageClass` name for the PVC created by `suspend_pvc_size`. When empty, the PVC uses the cluster's default `StorageClass`. |
 | `terminationGracePeriodSeconds`               | Duration after the processes running in the pod are sent a termination signal and the time when the processes are forcibly halted with a kill signal. [Deprecated in favour of `cleanup_grace_period_seconds` and `pod_termination_grace_period_seconds`](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28165). |
 | `volumes`                                     | Configured through the configuration file, the list of volumes that is mounted in the build container. [Read more about using volumes](#configure-volume-types). |
 | `pod_spec`                                    | This setting is an experiment. Overwrites the pod specification generated by the runner manager with a list of configurations set on the pod used to run the CI Job. All the properties listed `Kubernetes Pod Specification` can be set. For more information, see [Overwrite generated pod specifications (experiment)](#overwrite-generated-pod-specifications). |
 | `retry_limit`                                 | The maximum number of attempts to communicate with Kubernetes API. The retry interval between each attempt is based on a backoff algorithm starting at 500 ms. |
-| `retry_backoff_max`                           | Custom maximum backoff value in milliseconds for the retry interval to reach for each attempt. The default value is 2000 ms and it can not be lower than 500 ms. The default maximum retry interval to reach for each attempt is 2 seconds and can be customized with `retry_backoff_max`. |
+| `retry_backoff_max`                           | Custom maximum backoff value in milliseconds for the retry interval to reach for each attempt. The default value is 2000 ms and it can not be lower than 500 ms. The default maximum retry interval to reach for each attempt is 2 seconds and can be customized with `retry_backoff_max`. Also sets the maximum time the [informer](#informers) waits for its initial sync with the Kubernetes API. |
 | `retry_limits`                                | How many times each request error is to be retried. |
 | `logs_base_dir`                               | Base directory to be prepended to the generated path to store build logs. For more information, see [Change the base directory for build logs and scripts](#change-the-base-directory-for-build-logs-and-scripts). |
 | `scripts_base_dir`                            | Base directory to be prepended to the generated path to store build scripts. For more information, see [Change the base directory for build logs and scripts](#change-the-base-directory-for-build-logs-and-scripts). |
@@ -440,7 +458,7 @@ concurrent = 4
     key_file = "/etc/ssl/kubernetes/api.key"
     ca_file = "/etc/ssl/kubernetes/ca.crt"
     namespace = "gitlab"
-    namespace_overwrite_allowed = "ci-.*"
+    namespace_overwrite_allowed = "^ci-.*$"
     bearer_token_overwrite_allowed = true
     privileged = true
     cpu_limit = "1"
@@ -464,6 +482,66 @@ concurrent = 4
       "onlyKey" = ""
 ```
 
+### Regular expressions in overwrite settings
+
+The `namespace_overwrite_allowed`, `service_account_overwrite_allowed`, `pod_labels_overwrite_allowed`,
+`pod_annotations_overwrite_allowed`, `node_selector_overwrite_allowed`, and `node_tolerations_overwrite_allowed`
+settings are [Go regular expressions](https://pkg.go.dev/regexp/syntax).
+A job can overwrite one of these values only when its CI/CD variable matches the expression in the setting.
+
+An expression matches a value when it matches any part of the value.
+To match the whole value, start the expression with `^` and end it with `$`.
+For example:
+
+- `ci-.*` matches `ci-review`, and also `review-ci-apps`, because `review-ci-apps` contains `ci-`.
+- `^ci-.*$` matches `ci-review`, but not `review-ci-apps`.
+
+For pod labels, pod annotations, and node selectors, the expression is matched against the whole
+`key=value` string of the variable, not against the key alone.
+For node tolerations, it is matched against the whole value of the variable, for example `dedicated=ci:NoSchedule`.
+For example:
+
+- `^team$` does not match `team=build`, because the value includes `=build`.
+- `^team=(build|test)$` matches `team=build` and `team=test`, and no other key or value.
+- `^kubernetes\.io/arch=.*$` matches any value of the `kubernetes.io/arch` key, but not `beta.kubernetes.io/arch=amd64`.
+
+An anchored expression still allows every value that it matches.
+For example, `^ci-.*$` allows every namespace whose name starts with `ci-`.
+To allow only specific values, list them, for example `^(ci-builds|ci-review)$`.
+To run each job in a namespace of its own instead, use `namespace_per_job`.
+
+If an expression contains a backslash, write it in the `config.toml` file as a literal string, in single quotes.
+In a basic string, in double quotes, TOML reads the backslash as the start of an escape sequence:
+
+```toml
+[runners.kubernetes]
+  node_selector_overwrite_allowed = '^kubernetes\.io/arch=.*$'
+```
+
+To match each of these expressions against the whole value without anchoring it yourself,
+set the `FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED` [feature flag](../../configuration/feature-flags.md) to `true`
+in the `[runners.feature_flags]` section of the `config.toml` file.
+With this feature flag, each expression is matched as if it started with `^` and ended with `$`,
+so `ci-.*` matches `ci-review`, but not `review-ci-apps`.
+An expression that is already anchored, such as `^ci-.*$` or `^(ci-builds|ci-review)$`, matches the same values
+with or without the feature flag.
+
+Alternations are anchored as a whole. For example with `^ci-builds|ci-review$`:
+
+- Without the feature flag, the pattern matches `ci-builds-2` and `my-ci-review`.
+- With the feature flag, the pattern matches only `ci-builds` and `ci-review`.
+
+A job cannot override the feature flag when `[runners.feature_flags]` sets it.
+Otherwise, a job can turn it on for itself with a CI/CD variable,
+which makes matching stricter for that job only.
+
+```toml
+[[runners]]
+  executor = "kubernetes"
+  [runners.feature_flags]
+    FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED = true
+```
+
 ## Pre-warm cluster capacity with pause pods
 
 {{< history >}}
@@ -484,6 +562,109 @@ autoscaler to provision new nodes.
 1. Pause pods use a low priority class, so Kubernetes preempts them when higher-priority job pods need resources.
 1. When a pause pod is preempted, the job pod takes its place immediately.
 1. The `Deployment` recreates the preempted pause pod, potentially triggering the cluster autoscaler to add a new node.
+
+Pause pods request the same resources as a job pod with the default settings.
+They use the pod-level requests when set, or the build and helper container requests
+combined. They use the same node selector, tolerations, node affinity, runtime class,
+and scheduler as job pods. Pause pods do not reflect service containers, volumes, or
+pod affinity and anti-affinity. A required anti-affinity term on a pause pod would
+block the job pod from its node.
+
+When the runner starts to shut down, it scales the `Deployment` to zero immediately.
+The `idle_time` cooldown does not apply.
+
+### What pause pods do not do
+
+Pause pods reserve node resources only: CPU, memory, and ephemeral storage when you
+set requests or limits for it. The pause container runs a minimal image,
+`registry.k8s.io/pause` by default, that holds the reservation so the Kubernetes
+scheduler can place a job pod immediately instead of waiting for the cluster
+autoscaler to provision a node. The pause image shares no layers with your helper
+image, build images, or service images.
+
+Pause pods do not:
+
+- Pre-pull the helper, `init-permissions`, build, or service images. A job pod
+  scheduled onto a node immediately might still wait while those images are
+  pulled. For more information, see [pause pods and image pull latency](#pause-pods-and-image-pull-latency).
+- Warm application-level state, such as a JVM or an in-process cache.
+- Respond to queued jobs. `scale_factor` scales on active jobs. A queue that
+  builds while no jobs run, such as during an upstream service degradation,
+  provides no signal to scale on.
+- Guarantee that a job pod is placed on a node that previously ran a job.
+
+Pause pods reduce the time a job pod spends waiting to be scheduled. If your job
+startup latency is spent after scheduling, increasing `idle_count`,
+`max_pause_pods`, or `scale_factor` does not reduce it.
+
+To identify where the time is spent, compare the job log against the following phases.
+By default, the job log prints a `Waiting for pod <namespace>/<pod> to be running on the node <node>, status is Pending`
+line, followed by pod condition reasons such as `Unschedulable`. When the
+[`FF_PRINT_POD_EVENTS`](../../configuration/feature-flags.md) feature flag is enabled,
+the job log prints pod events such as `FailedScheduling` and `Pulling` instead of
+these lines. Without the feature flag, run `kubectl describe pod` to view pod events.
+
+| Phase | Signal | Addressed by pause pods |
+|-------|---------------------------|-------------------------|
+| Queueing | The job stays queued and the job log names no pod. | No. Review the `concurrent` setting and runner manager capacity. |
+| Node provisioning | The pod is `Pending`, the job log shows the node as `<unknown>`, and the condition reason is `Unschedulable`. Pod events show `FailedScheduling`. | Yes. |
+| Image pull | The pod is `Pending` and the job log names a node. Pod events show `Pulling`. | No. |
+| Job preparation | The pod is `Running` and the job log is slow to progress during clone, cache restore, or artifact download. | No. |
+
+### Pause pods and image pull latency
+
+When a job preempts a pause pod, the pod's `Deployment` recreates it. The 
+replacement pod might cause the cluster autoscaler to add a node, so turning on 
+pause pods can increase the rate at which new nodes join the cluster. A new node 
+has an empty image cache, so the first job scheduled onto it pulls the helper 
+image and the job's build image before the job starts.
+
+Two settings determine how often images are pulled:
+
+- Image pull policy: When `pull_policy` is not set, the runner does not set a
+  pull policy, and Kubernetes applies its
+  [default](https://kubernetes.io/docs/concepts/containers/images/#updating-images).
+  The default is `Always` for images tagged `:latest` or with no tag, and `IfNotPresent` for any
+  other tag or for a digest.
+
+  Under `Always`, the container runtime still reuses layers already on the node.
+  It contacts the registry to resolve the tag to a digest and downloads only the
+  layers that are not already cached, so on a warm node the added cost is a
+  registry round trip, not a re-download.
+
+  The cost is a dependency rather than latency. `Always` fails the pull if the
+  registry cannot be reached, even when every layer is already present on the node.
+  When a registry is unreachable, rate-limited, or rejects rotated credentials, the
+  runner treats `ErrImagePull` and `ImagePullBackOff` as final. It retries with the
+  next entry in `pull_policy` on a new pod, or fails the job. To fall back to a
+  cached image during a temporary registry failure, see [set a pull policy](#set-a-pull-policy).
+
+  Reference build images by digest (`image@sha256:...`). Digests are immutable and
+  default to `IfNotPresent`, which keeps the registry out of the container start
+  path on a warm node. A new node has an empty cache and still pulls from the
+  registry, and pause pods can increase how often new nodes join the cluster.
+  On runners shared between users, `IfNotPresent` can let a
+  job use a cached private image without registry credentials. For more information,
+  see [security considerations](../../security/_index.md#usage-of-private-docker-images-with-if-not-present-pull-policy).
+  
+- Kubelet pull rate: The kubelet limits registry pulls per node with
+  [`registryPullQPS`](https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/#kubelet-config-k8s-io-v1beta1-KubeletConfiguration),
+  which defaults to `5` pulls per second. On a new node, job image pulls compete with
+  `DaemonSet` image pulls against this limit.
+
+> [!note]
+> Increasing `idle_count` or `max_pause_pods` does not reduce image pull time.
+> Because it can increase how often nodes are created, it might increase the
+> proportion of jobs that pull images on a node with an empty cache. Establish
+> where job startup latency is spent before you increase these values.
+
+To pre-pull images onto new nodes, run a `DaemonSet` on the node pools that 
+serve CI/CD jobs. The `DaemonSet` pulls the helper image and your most 
+frequently used build images when a node joins the cluster. Pause pods reserve 
+the capacity, and the `DaemonSet` warms the image cache in that capacity.
+
+`pull_policy` applies to all containers in the job pod. You cannot set a different
+pull policy for the helper image than for the user-specified build image.
 
 ### Configure pause pods
 
@@ -516,6 +697,36 @@ To enable pause pods, add a `[runners.kubernetes.autoscaler]` section to your
 | `max_pause_pods` | Maximum number of pause pods to create. Set to `0` for unlimited. |
 | `pause_pod_image` | Image for pause pods. Defaults to `registry.k8s.io/pause:3.10`. |
 | `pause_pod_priority_class_name` | Priority class for pause pods. Defaults to `gitlab-runner-idle-capacity` (auto-created with priority `-1`). If specified, auto-creation is skipped. |
+| `pause_pod_image_pull_secrets` | List of image pull secrets for the pause pod image. Introduced in [GitLab Runner 19.1](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39395). |
+| `pause_pod_labels` | Table of labels to add to pause pods. Labels in the `runner.gitlab.com` namespace are ignored. Introduced in [GitLab Runner 19.5](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39844). |
+| `pause_pod_annotations` | Table of annotations to add to pause pods. Introduced in [GitLab Runner 19.5](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39844). |
+
+### Set labels and annotations on pause pods
+
+Pause pods do not inherit `pod_labels` or `pod_annotations` from job pods. Metadata that
+protects a running job, such as `karpenter.sh/do-not-disrupt` or a pod cleanup TTL, would
+prevent the cluster from consolidating or removing idle pause pods.
+
+Use `pause_pod_labels` and `pause_pod_annotations` to set metadata on pause pods for
+scheduling policies, admission webhooks, and cost attribution:
+
+```toml
+[runners.kubernetes.autoscaler]
+  [runners.kubernetes.autoscaler.pause_pod_labels]
+    "team" = "platform-ci"
+  [runners.kubernetes.autoscaler.pause_pod_annotations]
+    "example.com/arch-opt-in" = "true"
+```
+
+The runner uses the values as written and does not expand CI/CD variables. When the runner
+reloads its configuration, it deletes the pause pod `Deployment` and creates it again with the
+new values. If the runner exits without deleting the `Deployment`, the next runner process
+uses the existing `Deployment` and keeps its previous pod template. To apply the new values,
+delete the `Deployment`.
+
+Keys and values must follow the Kubernetes syntax rules for labels and annotations. If an
+entry is invalid, the runner logs a warning that names the entry and does not create pause pods
+until you fix the configuration. Jobs continue to run.
 
 ### Priority classes for preemption
 
@@ -534,6 +745,68 @@ To use a custom `PriorityClass` instead, specify it in your configuration:
 If your job pods use a custom priority class, ensure it has a higher value than
 the pause pod priority class.
 
+### Preemptive mode
+
+{{< details >}}
+
+- Status: Experiment
+
+{{< /details >}}
+
+{{< history >}}
+
+- [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7692) in GitLab Runner 19.6 as an [experiment](https://docs.gitlab.com/policy/development_stages_support/#experiment).
+
+{{< /history >}}
+
+By default, the runner requests a job before it knows whether the cluster has room
+for the job pod. If the cluster does not have room, the job waits for a node until
+`poll_timeout` and then fails.
+
+You can configure the runner to request a job only when it has more pause pods
+scheduled on nodes than accepted jobs whose pod has not been placed yet. This behavior is similar
+to how the `docker+machine` executor requests a job only when it has an idle
+machine. Otherwise the runner skips the request, and the job remains in the queue
+for other runners with the same tags.
+
+To enable this behavior, set `preemptive_mode` on a policy:
+
+```toml
+[runners.kubernetes.autoscaler]
+  [[runners.kubernetes.autoscaler.policy]]
+    idle_count = 3
+    scale_factor = 1.0
+    preemptive_mode = true
+```
+
+The setting has the same meaning as `preemptive_mode` for the
+[instance autoscaler](../../configuration/advanced-configuration.md#the-runnersautoscalerpolicy-sections).
+For the instance autoscaler, it defaults to on when `idle_count` is greater than zero. For pause pods, it
+is off unless set, and existing pause pod configurations do not change on upgrade.
+
+Each job request counts against the scheduled pause pods from the request until
+the job pod is assigned a node, typically 5 to 15 seconds, or until the request
+returns without a job. The runner can therefore start at most `idle_count` jobs
+in that time, and a higher `request_concurrency` has no effect while all pause
+pods are accounted for. Set `idle_count` to the number of jobs the runner should
+be able to start at once. With `scale_factor`, the pause pod count grows with
+running jobs. Without it, only `idle_count` jobs from a backlog are admitted
+for each cluster autoscaler cycle.
+
+The setting is for each policy. A policy without it, or with `idle_count = 0`, requests
+jobs as before. When a preemptive policy becomes active, the runner skips requests
+until its pause pods are scheduled. The same applies after a configuration reload:
+the pause pod `Deployment` is created again, and the runner skips requests until
+its pods are scheduled.
+
+The check is for each runner process and counts only the pause pods of that process.
+A job pod from another runner on the same cluster can preempt one of them between
+the check and the job pod's creation. The same can happen within one runner when
+the pause pod watch is behind the job pod poll. In either case, the job pod still
+waits for a node. The check assumes the job pod looks like a pause pod. Jobs with service
+containers, or with `KUBERNETES_*_REQUEST` or node selector overrides, need
+more or different capacity than a pause pod reserves.
+
 ### Policy settings
 
 You can define multiple policies. The last matching policy based on the current
@@ -547,6 +820,7 @@ time is used.
 | `idle_time` | Scale-down cooldown. When desired capacity decreases, pause pods are removed after this wait time. Prevents thrashing when using `scale_factor`. Defaults to `5m`. |
 | `scale_factor` | Scale pause pods based on active jobs: `max(idle_count, active_jobs * scale_factor)`. Defaults to `0` (disabled). |
 | `scale_factor_limit` | Maximum pause pods when using `scale_factor`. Defaults to `0` (no limit). |
+| `preemptive_mode` | Experiment. Request a job only when one of the runner's pause pods is scheduled on a node. See [preemptive mode](#preemptive-mode). Off unless set. Introduced in [GitLab Runner 19.6](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7692). |
 
 ### Cron syntax
 
@@ -598,6 +872,14 @@ To use pause pods, configure additional permissions for the runner service accou
   verbs: ["get", "create"]
 ```
 
+With `preemptive_mode`, the runner also watches its pause pods:
+
+```yaml
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list", "watch"]
+```
+
 > [!note]
 > `PriorityClass` is a cluster-scoped resource. A namespaced `Role` and
 > `RoleBinding` cannot grant the `scheduling.k8s.io/priorityclasses` permissions.
@@ -628,22 +910,23 @@ You can configure pods and containers to control how jobs are executed.
 | `project.runner.gitlab.com/root-namespace-id` | The ID of the project's root namespace. |
 | `manager.runner.gitlab.com/name`           | The name of the runner configuration that launched this job. |
 | `manager.runner.gitlab.com/id-short`       | The ID of the runner configuration that launched the job. |
-| `job.runner.gitlab.com/pod`                | Internal label used by the Kubernetes executor. |
+| `job.runner.gitlab.com/pod`                | Internal label used by the Kubernetes executor. Its value is the name of the job pod, so it is unique for each pod. |
 
 ### Default annotations for job pods
 
 The following annotations are added by default on the Pod running the jobs:
 
-| Key                                | Description |
-|------------------------------------|-------------|
-| `job.runner.gitlab.com/id`         | The ID of the job, unique across all jobs in the GitLab instance. |
-| `job.runner.gitlab.com/url`        | The URL for the job details. |
-| `job.runner.gitlab.com/sha`        | The commit revision the project is built for. |
-| `job.runner.gitlab.com/before_sha` | The previous latest commit present on a branch or tag. |
-| `job.runner.gitlab.com/ref`        | The branch or tag name for which the project is built. |
-| `job.runner.gitlab.com/name`       | The name of the job. |
-| `job.runner.gitlab.com/timeout`    | The job execution timeout in the time duration format. For example, `2h3m0.5s`. |
-| `project.runner.gitlab.com/id`     | The project ID of the job. |
+| Key                                   | Description |
+|---------------------------------------|-------------|
+| `job.runner.gitlab.com/id`            | The ID of the job, unique across all jobs in the GitLab instance. |
+| `job.runner.gitlab.com/url`           | The URL for the job details. |
+| `job.runner.gitlab.com/sha`           | The commit revision the project is built for. |
+| `job.runner.gitlab.com/before_sha`    | The previous latest commit present on a branch or tag. |
+| `job.runner.gitlab.com/ref`           | The branch or tag name for which the project is built. |
+| `job.runner.gitlab.com/name`          | The name of the job. |
+| `job.runner.gitlab.com/timeout`       | The job execution timeout in the time duration format. For example, `2h3m0.5s`. |
+| `project.runner.gitlab.com/id`        | The project ID of the job. |
+| `project.runner.gitlab.com/full-path` | The full path of the project, including its namespace. For example, `gitlab-org/gitlab-runner`. |
 
 To overwrite default annotations, use the `pod_annotations` in the GitLab Runner configuration.
 You can also overwrite annotations for each CI/CD job in the [`.gitlab-ci.yml` file](#overwrite-pod-annotations).
@@ -703,6 +986,7 @@ To overwrite Kubernetes pod tolerations:
 
 1. In the `config.toml` or Helm `values.yaml` file, to enable the overwrite of CI job pod tolerations, define a regular expression for `node_tolerations_overwrite_allowed`.
    This regular expression validates the values of CI variable names that start with `KUBERNETES_NODE_TOLERATIONS_`.
+   For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings).
 
    ```toml
    runners:
@@ -729,6 +1013,7 @@ To overwrite Kubernetes pod tolerations:
 To overwrite Kubernetes pod labels for each CI/CD job:
 
 1. In the `.config.yaml` file, define a regular expression for `pod_labels_overwrite_allowed`.
+   For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings).
 1. In the `.gitlab-ci.yml` file, set the `KUBERNETES_POD_LABELS_*` variables with values of
    `key=value`. The pod labels are overwritten to the `key=value`. You can apply multiple values:
 
@@ -747,6 +1032,7 @@ To overwrite Kubernetes pod labels for each CI/CD job:
 To overwrite Kubernetes pod annotations for each CI/CD job:
 
 1. In the `.config.yaml` file, define a regular expression for `pod_annotations_overwrite_allowed`.
+   For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings).
 1. In the `.gitlab-ci.yml` file, set the `KUBERNETES_POD_ANNOTATIONS_*` variables and use `key=value` for the value.
    Pod annotations are overwritten to the `key=value`. You can specify multiple annotations:
 
@@ -1110,6 +1396,7 @@ Use the following options:
 | `seccomp_profile.localhost_profile` | string | No | Path to a seccomp profile on the node. Required when type is `Localhost`. |
 | `app_armor_profile.type` | string | No | The AppArmor profile type. Valid values: `RuntimeDefault`, `Localhost`, `Unconfined`. Requires Kubernetes 1.30 or later. |
 | `app_armor_profile.localhost_profile` | string | No | The name of an AppArmor profile on the node. Required when type is `Localhost`. |
+| `proc_mount` | string | No | The type of `/proc` mount for the container. Valid values: `default`, `unmasked`. Other values are ignored. For more information, see [use an unmasked `/proc` to build container images](#use-an-unmasked-proc-to-build-container-images). |
 
 In the following example in the `config.toml`, the security context configuration:
 
@@ -1202,6 +1489,39 @@ For `Localhost` type profiles, specify the profile path:
 [runners.kubernetes.build_container_security_context.app_armor_profile]
   type = "Localhost"
   localhost_profile = "my-apparmor-profile"
+```
+
+### Use an unmasked `/proc` to build container images
+
+By default, the container runtime masks some paths in `/proc` and makes other paths read-only.
+Some tools that build OCI images without privileged mode need an unmasked `/proc`.
+For example, rootless BuildKit mounts a dedicated `/proc` for each `RUN` instruction,
+unless you start `buildkitd` with the `--oci-worker-no-process-sandbox` flag.
+To give a container an unmasked `/proc`, set `proc_mount` to `unmasked` in its security context.
+You can set `proc_mount` in the security context of the build, service, helper, or init-permissions container.
+
+Prerequisites:
+
+- The Kubernetes [`ProcMountType` feature gate](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/) is turned on.
+  It is turned on by default in Kubernetes 1.33 and later.
+- The cluster supports [user namespaces](#user-namespaces).
+
+When a container uses `proc_mount = "unmasked"`, the runner sets `hostUsers` to `false` for the whole pod,
+even if `host_users` or `KUBERNETES_HOST_USERS` is `true`.
+An unmasked `/proc` exposes kernel interfaces that the default masking hides,
+so Kubernetes requires user namespaces for an unmasked `/proc`.
+For more information, see [user namespaces](#user-namespaces).
+
+In the following example, the build container uses an unmasked `/proc`:
+
+```toml
+[[runners]]
+  executor = "kubernetes"
+  [runners.kubernetes]
+    [runners.kubernetes.build_container_security_context]
+      # You can also set proc_mount in helper_container_security_context,
+      # service_container_security_context, or init_permissions_container_security_context.
+      proc_mount = "unmasked"
 ```
 
 ### Set a pull policy
@@ -1657,6 +1977,16 @@ for either:
 
 If you don't set either, the overwrite is disabled.
 
+To allow only the service accounts you name, anchor the expression and list the names.
+For example, to allow only `ci-service-account` and `ci-deploy`:
+
+```toml
+[runners.kubernetes]
+  service_account_overwrite_allowed = "^(ci-service-account|ci-deploy)$"
+```
+
+For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings).
+
 ### Set the `RuntimeClass`
 
 Use `runtime_class_name` to set the [`RuntimeClass`](https://kubernetes.io/docs/concepts/containers/runtime-class/) for each job container.
@@ -1719,6 +2049,12 @@ This configuration would result in an `emptyDir` volume mounted in:
 
 ### User namespaces
 
+{{< history >}}
+
+- [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6557) in GitLab Runner 19.6.
+
+{{< /history >}}
+
 In Kubernetes 1.30 and later, you can isolate the user running in the container from the one on
 the host with [user namespaces](https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/).
 A process running as root in the container can run as a different unprivileged user on the host.
@@ -1728,33 +2064,205 @@ Operations that require additional settings (such as running as root) can also f
 without opening up additional attack surface on the host.
 
 To use this feature, ensure your cluster has been [properly configured](https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/#introduction).
-The following example adds `pod_spec` for the `hostUsers` key
-and disables both privileged pods and privilege escalation:
+To report a runtime that does not support user namespaces, the runner service account also needs the `list` permission on `events`. For more information, see [configure runner API permissions](#configure-runner-api-permissions).
+To turn on user namespaces, set `host_users` to `false` in the `[runners.kubernetes]` section.
+The following example turns on user namespaces
+and turns off both privileged pods and privilege escalation:
 
 ```toml
 [[runners]]
-  environment = ["FF_USE_ADVANCED_POD_SPEC_CONFIGURATION=true"]
-  builds_dir = "/tmp/builds"
-[runners.kubernetes]
-  logs_base_dir = "/tmp"
-  scripts_base_dir = "/tmp"
-  privileged = false
-  allowPrivilegeEscalation = false
-[[runners.kubernetes.pod_spec]]
-  name = "hostUsers"
-  patch = '''
-    [{"op": "add", "path": "/hostUsers", "value": false}]
-  '''
-  patch_type = "json"
+  executor = "kubernetes"
+  [runners.kubernetes]
+    host_users = false
+    privileged = false
+    allow_privilege_escalation = false
 ```
 
-With user namespaces, you cannot use the default path for the build directory (`builds_dir`),
-build logs (`logs_base_dir`), or build scripts (`scripts_base_dir`).
-Even the container's root user does not have the permission to mount volumes.
-They also cannot create directories in the root of the container's file system.
+The `host_users` setting controls the `hostUsers` field of the pod specification:
 
-Instead, you can [change the base directory for build logs and scripts](#change-the-base-directory-for-build-logs-and-scripts).
+- `true`: The pod uses the host's user namespace.
+- `false`: The pod runs in its own user namespace.
+- Not set: The cluster default applies. This is typically the host's user namespace.
+
+The runner always sets `hostUsers` to `false`, regardless of the `host_users` setting, when:
+
+- A security context of the build, service, helper, or init-permissions container sets `proc_mount = "unmasked"`. Kubernetes requires user namespaces for an unmasked `/proc`.
+- The job uses [suspend and resume](#suspend-and-resume-job-environments).
+
+If you set `host_users = true` or a job sets `KUBERNETES_HOST_USERS` to `true` in these cases,
+the runner logs a warning in the job log and uses `false`.
+
+With user namespaces, you can use the default paths for the build directory (`builds_dir`),
+build logs (`logs_base_dir`), and build scripts (`scripts_base_dir`).
+By default, `emptyDir` volumes are mounted into the log and script directories.
+The build directory is also an `emptyDir` volume, unless the job uses suspend and resume or you mount your own volume there.
+To use other paths, see [change the base directory for build logs and scripts](#change-the-base-directory-for-build-logs-and-scripts).
 You can also change the build directory by setting `[[runners]].builds_dir`.
+
+#### Allow jobs to override `host_users`
+
+To allow jobs to set `hostUsers` in the pod specification:
+
+1. In the `[runners.kubernetes]` section, set `host_users_overwrite_allowed` to `true`.
+1. In the job, set the `KUBERNETES_HOST_USERS` CI/CD variable to `true` or `false`. The job fails if the value is not a boolean.
+
+If `host_users_overwrite_allowed` is not `true`, the runner ignores `KUBERNETES_HOST_USERS`.
+
+For example, with this configuration, pods use the Kubernetes default
+unless a job sets `KUBERNETES_HOST_USERS`:
+
+```toml
+[[runners]]
+  executor = "kubernetes"
+  [runners.kubernetes]
+    host_users_overwrite_allowed = true
+```
+
+This job runs in its own user namespace:
+
+```yaml
+job:
+  variables:
+    KUBERNETES_HOST_USERS: "false"
+  script:
+    - echo "This job runs in its own user namespace"
+```
+
+> [!warning]
+> If `host_users_overwrite_allowed` is `true`, a job can set `KUBERNETES_HOST_USERS` to `true`
+> to turn off the user namespace isolation that `host_users = false` provides.
+> Set `host_users_overwrite_allowed` to `true` only if you trust the users who can run jobs on the runner.
+
+## Suspend and resume job environments
+
+{{< details >}}
+
+- Status: Experiment
+
+{{< /details >}}
+
+{{< history >}}
+
+- [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39464) as an
+  [experiment](https://docs.gitlab.com/policy/development_stages_support/#experiment)
+  with a flag named `FF_SUSPENDABLE_ENVIRONMENTS` in GitLab Runner 19.4. Disabled by default.
+- Expiry of suspended environments [introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39469) in GitLab Runner 19.6.
+
+{{< /history >}}
+
+> [!flag]
+> The availability of this feature is controlled by a feature flag.
+> For more information, see the history.
+> This feature is available for testing, but not ready for production use.
+
+Use suspend and resume to keep the state of a job environment for a later job.
+A resumed job starts with the build directory, file system changes, and service data
+of the suspended job, and skips fetching sources.
+The runner keeps the environment on a persistent volume claim (PVC) and deletes the pod,
+so running processes stop when the job suspends.
+
+Prerequisites:
+
+- The `[[runners]]` entry has `id` set. `gitlab-runner register` sets `id` automatically.
+- The runner service account has the permissions marked `FF_SUSPENDABLE_ENVIRONMENTS=true` in
+  [configure runner API permissions](#configure-runner-api-permissions).
+- The build container runs as root, and `cap_drop` does not drop `SYS_ADMIN` or `ALL`.
+  Service containers that set `entrypoint` or `command` have the same requirement.
+- The node allows `mount` and `pivot_root` in the container. With AppArmor, set
+  `app_armor_profile.type = "Unconfined"`. With SELinux, set `selinux_type = "spc_t"`.
+- The cluster supports [user namespaces](#user-namespaces).
+- No volume is mounted at the build directory, `/gl_persist`, or `/runner-overlay-init`.
+- `FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY` and `FF_CONCRETE` are off.
+- The container runtime is `runc`. Kata Containers is not supported.
+  For more information, see [issue 39611](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39611).
+- Jobs that suspend run in the configured `namespace`, or the runner uses `namespace_per_job`.
+  In addition:
+
+  - Jobs that suspend cannot overwrite the namespace.
+  - With `namespace_per_job`, a `ClusterRole` and `ClusterRoleBinding` grant the runner permissions,
+    instead of a `Role`. For more information, see [suspended environment cleanup](#suspended-environment-cleanup).
+  - Runners that connect to different GitLab instances do not share a namespace. With `namespace_per_job`,
+    they do not share a cluster. Runner IDs are unique only in one GitLab instance.
+
+To turn on suspend and resume, set the feature flag in `[runners.feature_flags]` of the runner
+configuration. A CI/CD variable or `[runners] environment` entry does not count. If the flag is not
+in `[runners.feature_flags]`, a job that asks to suspend fails at start with a configuration error.
+For example:
+
+```toml
+[[runners]]
+  id = <your_runner_id>
+  executor = "kubernetes"
+  [runners.feature_flags]
+    FF_SUSPENDABLE_ENVIRONMENTS = true
+  [runners.kubernetes]
+    # Required on nodes that use AppArmor
+    [runners.kubernetes.build_container_security_context.app_armor_profile]
+      type = "Unconfined"
+```
+
+Optional settings:
+
+- Set `suspend_pvc_size` and `suspend_pvc_storage_class` to change the size or storage class of the PVC.
+- Set [`suspend_data_path`](#define-a-list-of-services) to keep the data of a service that does not set
+  `entrypoint` or `command`.
+
+Jobs that suspend or resume:
+
+- Never use a shared build directory, so other jobs cannot change a suspended environment.
+- Run only the entrypoint set with `image:entrypoint` when `FF_KUBERNETES_HONOR_ENTRYPOINT` is on.
+  For more information, see [container entrypoint known issues](#container-entrypoint-known-issues).
+- Skip a service image's `ENTRYPOINT` when the service sets only `command`.
+  See [troubleshooting](troubleshooting.md#service-image-entrypoint-skipped-during-suspend-and-resume).
+
+For the same feature on other executors, see the [instance executor](../instance.md#suspend-and-resume-job-environments)
+and the [Docker Autoscaler executor](../docker_autoscaler.md#suspend-and-resume-job-environments).
+
+### Suspended environment cleanup
+
+When `FF_SUSPENDABLE_ENVIRONMENTS` is enabled in `[runners.feature_flags]`, each runner manager
+runs a cleanup loop when it starts and every 10 minutes after that. The loop removes suspended
+environments 10 minutes after they expire. A job that tries to resume an expired environment fails with the
+`runtime_environment_unavailable` failure reason.
+
+When the first job of an environment is prepared, the runner creates the environment's PVC and
+labels it `environment.runner.gitlab.com/expires-at` with the expiry. The expiry is the current
+time plus [`runtime_environment_ttl`](../../configuration/advanced-configuration.md#the-runners-section),
+which defaults to 7 days. Suspend and resume don't change the label. Changing
+`runtime_environment_ttl` affects only environments created afterward. The runner cannot resume a
+PVC without a valid label, and the cleanup loop leaves it in place.
+
+The PVC of an environment suspended by an earlier runner version has no label.
+The runner cannot resume the environment and does not delete its PVC.
+To reclaim the storage, delete the PVC.
+
+The cleanup loop:
+
+- Lists the PVC objects labeled `environment.runner.gitlab.com/runner-id=<runner ID>`. With
+  `namespace_per_job`, it lists them in all namespaces. Otherwise, it lists them in the configured
+  `namespace` only.
+- Skips a PVC that a pod mounts, unless the pod has succeeded or failed. A job that runs past
+  the expiry finishes on intact storage.
+- Deletes the PVC and any overlay `ConfigMap` left behind for it.
+- With `namespace_per_job`, deletes labeled job namespaces that no longer contain a PVC.
+
+All runner managers of a registration share the runner ID, so any of them can clean up an
+environment. Each environment carries its own expiry, so runner managers of a registration
+can use different `runtime_environment_ttl` values.
+
+The cleanup loop and resume need these permissions, which are included in the table in
+[configure runner API permissions](#configure-runner-api-permissions):
+
+- `get` on `namespaces` and `persistentvolumeclaims` to check that an environment exists and has
+  not expired before it resumes. Without them, resumes fail.
+- `list` and `delete` on `persistentvolumeclaims`, `list` and `delete` on `configmaps`, and `list`
+  on `pods` for the cleanup loop.
+- With `namespace_per_job`, the job needs `patch` on `namespaces` to label its namespace, and the
+  cleanup loop needs `list` and `delete` on `namespaces` and the previous permissions in every
+  namespace. Grant them with a `ClusterRole` and `ClusterRoleBinding` instead of a `Role`.
+
+If the runner lacks the cleanup permissions, suspend and resume still work, but the runner
+does not remove expired environments and logs the error on every cleanup run.
 
 ## Operating system, architecture, and Windows kernel version
 
@@ -1869,6 +2377,9 @@ To overwrite the node selector:
            node_selector_overwrite_allowed = ".*"
    ```
 
+   The value is a regular expression, and `.*` allows any node selector.
+   For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings).
+
 1. In the `.gitlab-ci.yml` file, define the variable to overwrite the node selector:
 
    ```yaml
@@ -1912,7 +2423,7 @@ listen_address = ':9252'
     pod_labels_overwrite_allowed = ""
     service_account_overwrite_allowed = ""
     pod_annotations_overwrite_allowed = ""
-    node_selector_overwrite_allowed = "kubernetes.io/arch=.*" # <--- allows overwrite of the architecture
+    node_selector_overwrite_allowed = '^kubernetes\.io/arch=.*$' # <--- allows overwrite of the architecture
 ```
 
 {{< /tab >}}
@@ -2572,8 +3083,10 @@ build pods, without extra configuration for the other pods.
 ### Restrict Docker images and services
 
 You can restrict the Docker images that are used to run your jobs.
-To do this, you specify wildcard patterns. For example, to allow images
-from your private Docker registry only:
+To do this, you specify wildcard patterns in the `allowed_images` and `allowed_services` parameters.
+For more information, see the [doublestar documentation](https://github.com/bmatcuk/doublestar).
+
+For example, to allow images from your private Docker registry only:
 
 ```toml
 [[runners]]
@@ -2632,7 +3145,24 @@ For example, to allow only the `always` and `if-not-present` pull policies:
 GitLab Runner uses `kube attach` instead of `kube exec` by default. This should avoid problems like when a [job is marked successful midway](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4119)
 in environments with an unstable network.
 
-Follow [issue #27976](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/27976) for progress on legacy execution strategy removal.
+The legacy `kube exec` execution strategy, enabled with the
+[`FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY` feature flag](../../configuration/feature-flags.md),
+is deprecated and is planned for removal in GitLab Runner 19.10.
+After removal, the runner always uses `kube attach`.
+
+If you set `FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY` to `true` in the runner configuration or as a CI/CD variable, before you upgrade:
+
+- Make sure the runner's service account can `create`, `delete`, `get`, and `patch`
+  the `pods/attach` resource. Some feature flags, such as `FF_KUBERNETES_HONOR_ENTRYPOINT`, also need `pods/log` and `pods` `watch`. For more information, see
+  [configure runner API permissions](#configure-runner-api-permissions).
+- Remove the feature flag and test your jobs with the `attach` strategy.
+  The legacy strategy does not avoid the network faults behind issues like
+  [missing stage scripts](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39644).
+  Under the same faults, it can report a job as successful without
+  running the stage ([test results](https://gitlab.com/gitlab-org/gitlab-runner/-/work_items/39818#note_4274884401)).
+  If a job fails only with the `attach` strategy, [open an issue](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/new).
+
+Follow [issue 39818](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39818) for progress on legacy execution strategy removal.
 
 ### Configure the number of request attempts to the Kubernetes API
 
@@ -2712,6 +3242,10 @@ The container entry point has the following known issues:
   any setup changes before running script commands:
   - [CI/CD variables defined in the settings](https://docs.gitlab.com/ci/variables/#define-a-cicd-variable-in-the-ui).
   - [Masked CI/CD variables](https://docs.gitlab.com/ci/variables/#mask-a-cicd-variable).
+- When `FF_KUBERNETES_HONOR_ENTRYPOINT` is set and the job uses
+  [suspend and resume](#suspend-and-resume-job-environments), the build container
+  runs only an entrypoint set with [`image:entrypoint`](https://docs.gitlab.com/ci/yaml/#imageentrypoint)
+  in `.gitlab-ci.yml`. An `ENTRYPOINT` defined in the image does not run.
 
 Before GitLab Runner 17.4:
 
@@ -2811,5 +3345,8 @@ To use only designated namespaces during CI runs, in the `config.toml` file, def
 ```toml
 [runners.kubernetes]
     ...
-    namespace_overwrite_allowed = "ci-.*"
+    namespace_overwrite_allowed = "^ci-.*$"
 ```
+
+Without the `^` and `$` anchors, `ci-.*` also allows a namespace like `review-ci-apps`.
+For more information, see [regular expressions in overwrite settings](#regular-expressions-in-overwrite-settings).

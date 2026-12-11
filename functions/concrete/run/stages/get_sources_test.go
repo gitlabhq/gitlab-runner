@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -131,6 +132,41 @@ func TestGetSources_CleanupGitState(t *testing.T) {
 				".git/hooks/post-checkout",
 			},
 		},
+		"removes lock files anywhere under .git": {
+			setup: func(t *testing.T, e *env.Env) {
+				gitDir := filepath.Join(e.WorkingDir, ".git")
+				for _, f := range []string{
+					"gc.log.lock", "packed-refs.lock", "logs/HEAD.lock",
+					"logs/refs/remotes/origin/main.lock", "objects/info/commit-graph.lock",
+				} {
+					require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(gitDir, f)), 0o755))
+					require.NoError(t, os.WriteFile(filepath.Join(gitDir, f), nil, 0o644))
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(gitDir, "logs", "HEAD"), []byte("log"), 0o644))
+			},
+			assertGone: []string{
+				".git/gc.log.lock", ".git/packed-refs.lock", ".git/logs/HEAD.lock",
+				".git/logs/refs/remotes/origin/main.lock", ".git/objects/info/commit-graph.lock",
+			},
+			assertKept: []string{
+				".git/logs/HEAD",
+			},
+		},
+		"keeps directories named *.lock": {
+			submoduleStrategy: "recursive",
+			setup: func(t *testing.T, e *env.Env) {
+				modDir := filepath.Join(e.WorkingDir, ".git", "modules", "vendor.lock")
+				require.NoError(t, os.MkdirAll(modDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(modDir, "HEAD"), []byte("ref"), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(modDir, "index.lock"), nil, 0o644))
+			},
+			assertGone: []string{
+				".git/modules/vendor.lock/index.lock",
+			},
+			assertKept: []string{
+				".git/modules/vendor.lock/HEAD",
+			},
+		},
 		"removes nested ref locks but keeps non-lock files": {
 			setup: func(t *testing.T, e *env.Env) {
 				refsDir := filepath.Join(e.WorkingDir, ".git", "refs", "heads")
@@ -165,14 +201,14 @@ func TestGetSources_CleanupGitState(t *testing.T) {
 				".git/modules/sub1/post-checkout",
 			},
 		},
-		"skips submodule lock cleanup when no submodule strategy": {
+		"removes submodule lock files without a submodule strategy": {
 			submoduleStrategy: "none",
 			setup: func(t *testing.T, e *env.Env) {
 				modDir := filepath.Join(e.WorkingDir, ".git", "modules", "sub1")
 				require.NoError(t, os.MkdirAll(modDir, 0o755))
 				require.NoError(t, os.WriteFile(filepath.Join(modDir, "index.lock"), nil, 0o644))
 			},
-			assertKept: []string{
+			assertGone: []string{
 				".git/modules/sub1/index.lock",
 			},
 		},
@@ -301,11 +337,12 @@ func TestGetSources_ClearWorktree(t *testing.T) {
 
 func TestGetSources_SetupExternalGitConfig(t *testing.T) {
 	tests := map[string]struct {
-		gs               GetSources
-		expectInsteadOf  bool
-		expectBundleURI  bool
-		expectGitaly     bool
-		expectCredHelper bool
+		gs                GetSources
+		expectInsteadOf   bool
+		expectBundleURI   bool
+		expectPackfileURI bool
+		expectGitaly      bool
+		expectCredHelper  bool
 	}{
 		"repo with creds": {
 			gs:              GetSources{RepoURL: "https://gitlab-ci-token:mytoken@example.com/project/repo.git"},
@@ -329,6 +366,22 @@ func TestGetSources_SetupExternalGitConfig(t *testing.T) {
 				UseBundleURIs: true,
 			},
 			expectBundleURI: true,
+		},
+		"with packfile URIs": {
+			gs: GetSources{
+				RepoURL:         "https://example.com/project/repo.git",
+				UsePackfileURIs: true,
+			},
+			expectPackfileURI: true,
+		},
+		"with both bundle and packfile URIs": {
+			gs: GetSources{
+				RepoURL:         "https://example.com/project/repo.git",
+				UseBundleURIs:   true,
+				UsePackfileURIs: true,
+			},
+			expectBundleURI:   true,
+			expectPackfileURI: true,
 		},
 		"with port": {
 			gs:              GetSources{RepoURL: "https://gitlab-ci-token:mytoken@example.com:3443/project/repo.git"},
@@ -405,6 +458,12 @@ func TestGetSources_SetupExternalGitConfig(t *testing.T) {
 				assert.Contains(t, text, "bundleURI = true")
 			} else {
 				assert.NotContains(t, text, "bundleURI")
+			}
+
+			if tc.expectPackfileURI {
+				assert.Contains(t, text, "uriProtocols = https")
+			} else {
+				assert.NotContains(t, text, "uriProtocols")
 			}
 
 			if tc.expectGitaly {
@@ -922,6 +981,191 @@ func TestGetSources_HasRemoteFlag(t *testing.T) {
 	}
 }
 
+func TestCloneRevision(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+
+	tests := map[string]struct {
+		ref      string
+		sha      string
+		expected string
+	}{
+		"merge request ref with sha":    {"refs/merge-requests/42/merge", sha, sha},
+		"merge request ref without sha": {"refs/merge-requests/42/merge", "", "refs/merge-requests/42/merge"},
+		"branch name with sha":          {"main", sha, sha},
+		"branch name without sha":       {"main", "", ""},
+		"tag name with sha":             {"v1.0.0", sha, sha},
+		"tag name without sha":          {"v1.0.0", "", ""},
+		"empty ref":                     {"", sha, sha},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, cloneRevision(tc.ref, tc.sha))
+		})
+	}
+}
+
+func TestCloneRevisionConflict(t *testing.T) {
+	tests := map[string]struct {
+		flags    []string
+		expected string
+	}{
+		"none":            {[]string{"--no-tags", "--filter=blob:none"}, ""},
+		"branch":          {[]string{"--no-tags", "--branch", "main"}, "--branch"},
+		"branch equals":   {[]string{"--branch=main"}, "--branch=main"},
+		"short branch":    {[]string{"-b", "main"}, "-b"},
+		"attached branch": {[]string{"-bmain"}, "-bmain"},
+		"mirror":          {[]string{"--mirror"}, "--mirror"},
+		"first wins":      {[]string{"--mirror", "--branch", "main"}, "--mirror"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, cloneRevisionConflict(tc.flags))
+		})
+	}
+}
+
+func TestGetSources_CloneArgs(t *testing.T) {
+	const (
+		remoteURL   = "https://gitlab.example.com/group/project.git"
+		templateDir = "/tmp/tmpl"
+		sha         = "0123456789abcdef0123456789abcdef01234567"
+	)
+
+	tests := map[string]struct {
+		gs       GetSources
+		expected []string
+	}{
+		"merge request ref clones the sha": {
+			gs:       GetSources{Ref: "refs/merge-requests/42/merge", SHA: sha},
+			expected: []string{"clone", "--no-checkout", remoteURL, ".", "--template", templateDir, "--revision", sha},
+		},
+		"qualified ref without a sha clones the ref": {
+			gs:       GetSources{Ref: "refs/heads/main"},
+			expected: []string{"clone", "--no-checkout", remoteURL, ".", "--template", templateDir, "--revision", "refs/heads/main"},
+		},
+		"branch job clones the sha": {
+			gs:       GetSources{Ref: "main", SHA: sha},
+			expected: []string{"clone", "--no-checkout", remoteURL, ".", "--template", templateDir, "--revision", sha},
+		},
+		"branch job without a sha keeps --branch": {
+			gs:       GetSources{Ref: "main"},
+			expected: []string{"clone", "--no-checkout", remoteURL, ".", "--template", templateDir, "--branch", "main"},
+		},
+		"depth is included before the revision": {
+			gs:       GetSources{Ref: "refs/merge-requests/42/merge", SHA: sha, Depth: 1},
+			expected: []string{"clone", "--no-checkout", remoteURL, ".", "--template", templateDir, "--depth", "1", "--revision", sha},
+		},
+		"sha256 repository sets the object format": {
+			gs:       GetSources{Ref: "refs/merge-requests/42/merge", SHA: sha, ObjectFormat: "sha256"},
+			expected: []string{"-c", "init.defaultObjectFormat=sha256", "clone", "--no-checkout", remoteURL, ".", "--template", templateDir, "--revision", sha},
+		},
+		"extra clone flags are appended last": {
+			gs:       GetSources{Ref: "main", GitCloneFlags: []string{"--filter=blob:none"}},
+			expected: []string{"clone", "--no-checkout", remoteURL, ".", "--template", templateDir, "--branch", "main", "--filter=blob:none"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, tc.gs.cloneArgs(remoteURL, templateDir))
+		})
+	}
+}
+
+func TestGetSources_GitClone(t *testing.T) {
+	if !gitVersionAtLeast(t.Context(), newTestEnv(t, "bash"), gitMinVersionCloneWithRef) {
+		t.Skip("git older than " + gitMinVersionCloneWithRef)
+	}
+
+	runGit := func(t *testing.T, dir string, args ...string) string {
+		t.Helper()
+
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+
+		return strings.TrimSpace(string(out))
+	}
+
+	newOrigin := func(t *testing.T, objectFormat string) (string, string) {
+		origin := t.TempDir()
+		runGit(t, origin, "init", "-q", "-b", "main", "--object-format="+objectFormat)
+		runGit(t, origin, "config", "user.email", "test@example.com")
+		runGit(t, origin, "config", "user.name", "Test")
+		runGit(t, origin, "commit", "-q", "--allow-empty", "-m", "base")
+		runGit(t, origin, "commit", "-q", "--allow-empty", "-m", "pipeline")
+		pipelineSHA := runGit(t, origin, "rev-parse", "HEAD")
+		runGit(t, origin, "reset", "-q", "--hard", "HEAD~1")
+		runGit(t, origin, "commit", "-q", "--allow-empty", "-m", "moved")
+		runGit(t, origin, "update-ref", "refs/merge-requests/1/merge", "HEAD")
+
+		return origin, pipelineSHA
+	}
+
+	tests := map[string]struct {
+		objectFormat   string
+		cloneFlags     []string
+		expectErr      bool
+		expectedStderr []string
+	}{
+		"clones the sha although the merge request ref has moved": {
+			objectFormat: "sha1",
+		},
+		"sha256 repository": {
+			objectFormat: "sha256",
+		},
+		"warns when GIT_CLONE_EXTRA_FLAGS clashes with --revision": {
+			objectFormat:   "sha1",
+			cloneFlags:     []string{"--branch", "main"},
+			expectErr:      true,
+			expectedStderr: []string{"GIT_CLONE_EXTRA_FLAGS contains --branch"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			origin, pipelineSHA := newOrigin(t, tc.objectFormat)
+			e := newTestEnv(t, "bash")
+			gs := GetSources{
+				Ref:           "refs/merge-requests/1/merge",
+				SHA:           pipelineSHA,
+				ObjectFormat:  tc.objectFormat,
+				GitCloneFlags: tc.cloneFlags,
+			}
+
+			err := gs.gitClone(t.Context(), e, t.TempDir(), fileURL(origin), nil)
+
+			stderr := e.Stderr.(*bytes.Buffer).String()
+			assert.Contains(t, stderr, "Cloning repository for "+pipelineSHA)
+			for _, expected := range tc.expectedStderr {
+				assert.Contains(t, stderr, expected)
+			}
+
+			if tc.expectErr {
+				assert.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			runGit(t, e.WorkingDir, "cat-file", "-e", pipelineSHA+"^{commit}")
+		})
+	}
+}
+
+// fileURL makes git use the file transport, so --depth and --revision take effect.
+// A bare local path is cloned by copying every object instead.
+func fileURL(path string) string {
+	path = filepath.ToSlash(path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+
+	return "file://" + path
+}
+
 func TestIsShallowRepo(t *testing.T) {
 	tests := map[string]struct {
 		setup    func(t *testing.T) string
@@ -1177,6 +1421,99 @@ func TestWalkRemove(t *testing.T) {
 				_, err := os.Stat(filepath.Join(root, rel))
 				assert.NoError(t, err, "expected %s to still exist", rel)
 			}
+		})
+	}
+}
+
+// stubGit puts a fake git on PATH that succeeds and records the arguments of
+// every call, one call per line. It returns a function that reads the calls.
+func stubGit(t *testing.T) func() []string {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("git stub is a shell script")
+	}
+
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls.log")
+	script := "#!/bin/sh\necho \"$*\" >> '" + log + "'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	return func() []string {
+		data, err := os.ReadFile(log)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		require.NoError(t, err)
+		return strings.Split(strings.TrimSpace(string(data)), "\n")
+	}
+}
+
+func TestGetSources_GitLFSPull(t *testing.T) {
+	tests := map[string]struct {
+		lfsDisabled   bool
+		lfsPullFlags  []string
+		expectedCalls []string
+	}{
+		"without flags": {
+			expectedCalls: []string{"lfs version", "lfs pull"},
+		},
+		"with flags": {
+			lfsPullFlags:  []string{"--include=*.bin", "--exclude=large/**"},
+			expectedCalls: []string{"lfs version", "lfs pull --include=*.bin --exclude=large/**"},
+		},
+		"lfs disabled": {
+			lfsDisabled:  true,
+			lfsPullFlags: []string{"--include=*.bin"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			calls := stubGit(t)
+			e := newTestEnv(t, "bash")
+
+			gs := GetSources{LFSDisabled: tc.lfsDisabled, LFSPullFlags: tc.lfsPullFlags}
+			require.NoError(t, gs.gitLFSPull(t.Context(), e, nil))
+
+			assert.Equal(t, tc.expectedCalls, calls())
+		})
+	}
+}
+
+func TestGetSources_SubmoduleLFSPullFlags(t *testing.T) {
+	tests := map[string]struct {
+		recursive    bool
+		lfsPullFlags []string
+		expectedCall string
+	}{
+		"without flags": {
+			expectedCall: "submodule foreach git lfs pull",
+		},
+		"with flags": {
+			lfsPullFlags: []string{"--include=*.bin", "--exclude=large/**"},
+			expectedCall: "submodule foreach git lfs pull --include=*.bin --exclude=large/**",
+		},
+		"recursive with flags": {
+			recursive:    true,
+			lfsPullFlags: []string{"--exclude=large/**"},
+			expectedCall: "submodule foreach --recursive git lfs pull --exclude=large/**",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			calls := stubGit(t)
+			e := newTestEnv(t, "bash")
+			extConfig := filepath.Join(e.TmpDir, "config")
+
+			gs := GetSources{LFSPullFlags: tc.lfsPullFlags}
+			require.NoError(t, gs.doSubmoduleUpdate(t.Context(), e, extConfig, nil, tc.recursive))
+
+			absExtConfig, err := filepath.Abs(extConfig)
+			require.NoError(t, err)
+			assert.Contains(t, calls(), "-c include.path="+absExtConfig+" "+tc.expectedCall)
 		})
 	}
 }

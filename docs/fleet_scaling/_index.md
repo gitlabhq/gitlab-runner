@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: CI Functions Platform
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Plan and operate a fleet of instance or group runners
 ---
 
@@ -58,6 +58,29 @@ The limit is different for autoscaling runners (like Docker Machine and Kubernet
 
 For more information about how `concurrency` , `limit`, and `request_concurrency` interact to control job flow,
 see the [KB article on GitLab Runner concurrency tuning](https://support.gitlab.com/hc/en-us/articles/21324350882076-GitLab-Runner-Concurrency-Tuning-Understanding-request-concurrency).
+
+### How jobs are assigned to runners
+
+When a runner requests a job, GitLab chooses which pending job to send:
+
+- Instance runners use a fair usage queue. GitLab sends the job from the project that has the
+  fewest jobs running on instance runners. A project that creates many jobs at once can wait
+  while jobs from other projects start first. For more information, see
+  [how instance runners pick jobs](https://docs.gitlab.com/ci/runners/runners_scope/#how-instance-runners-pick-jobs).
+- Group and project runners use a first in, first out queue. For more information, see
+  [group runners](https://docs.gitlab.com/ci/runners/runners_scope/#group-runners) and
+  [project runners](https://docs.gitlab.com/ci/runners/runners_scope/#project-runners).
+
+How often a runner requests jobs also affects when jobs start:
+
+- `check_interval` controls how often the runner requests jobs. For more information, see
+  [how `check_interval` works](../configuration/advanced-configuration.md#how-check_interval-works).
+- With [long polling](https://docs.gitlab.com/ci/runners/long_polling/), GitLab holds a job request
+  until a job is ready, for up to the `apiCiLongPollingDuration` set in GitLab Workhorse.
+  Long polling is effectively turned off by default, because the default duration is
+  50 nanoseconds. If an administrator sets a longer duration, such as `50s`, workers in some
+  runner configurations wait in these requests and delay other jobs. For these configurations, see
+  [long polling issues](../configuration/advanced-configuration.md#long-polling-issues).
 
 ### Basic configuration: one runner manager, one runner
 
@@ -138,6 +161,24 @@ With the [Kubernetes executor](../executors/kubernetes/_index.md):
 - The runner manager provisions pods on the target Kubernetes cluster.
 - The CI/CD jobs are executed on each pod, which is comprised of multiple containers.
 - The pods used for job execution typically require more compute and memory resources than the pod that hosts the runner manager.
+
+#### Runner managers and Kubernetes clusters
+
+A runner manager and a Kubernetes cluster do not have a fixed one-to-one relationship.
+
+A single runner manager can have multiple `[[runners]]` entries in its `config.toml`. Each runner
+entry has its own executor configuration. For runners using the Kubernetes executor, the Kubernetes
+API connection can therefore be configured independently for each runner.
+
+This configuration allows a runner manager to use multiple Kubernetes clusters. For each cluster,
+set `host` and its [credentials](../executors/kubernetes/_index.md#configuration-settings) in the `[runners.kubernetes]` section of that runner entry. The
+`context` setting applies only when `host` is empty. A manager that runs in a pod with a mounted
+service account token uses its own cluster and ignores `context`.
+A runner manager can also run outside the Kubernetes cluster it manages, provided it can connect to
+the Kubernetes API. The `concurrent` setting limits jobs across all runner entries, including
+entries that target different clusters.
+
+Multiple runner managers can also be configured to use the same Kubernetes cluster.
 
 #### Reusing a runner configuration
 
@@ -222,12 +263,19 @@ To view those metrics on a runner, execute the command as noted in [available me
 
 | Metric name                                                    | Description |
 |----------------------------------------------------------------|-------------|
-| `gitlab_runner_api_request_statuses_total`                     | The total number of API requests, partitioned by runner, endpoint, and status. |
-| `gitlab_runner_autoscaling_idle_target`                        | The number of available machines the autoscaler aims to keep after applying `IdleScaleFactor` and `IdleCountMin`. |
-| `gitlab_runner_autoscaling_machine_creation_duration_seconds`  | Histogram of machine creation time. |
-| `gitlab_runner_autoscaling_machine_states`                     | The number of machines per state in this provider. |
-| `gitlab_runner_autoscaling_max_growth_rate`                    | The maximum number of machines that can be in the creation state at once (0 = unlimited). |
-| `gitlab_runner_concurrent`                                     | The value of concurrent setting. |
+| `gitlab_runner_api_request_attempts_total`                     | The total number of HTTP attempts made while completing API requests, partitioned by `runner`, `runner_name`, `system_id`, `endpoint`, `status`, and `method`. `gitlab_runner_api_request_statuses_total` records only the final response of each request. This counter includes every attempt, so `429` and `5xx` responses that were retried are visible here. Attempts that got no HTTP response, such as connection or TLS failures, have `status="error"`. Requests made outside a runner context (register, verify, unregister, artifacts) have the normalized API path as `endpoint` and empty runner labels. |
+| `gitlab_runner_api_request_retries_total`                      | The total number of HTTP attempts made while completing API requests, partitioned by `path` and `method`. Despite the name, this counts all attempts including the first one. Prefer `gitlab_runner_api_request_attempts_total`, which also has the status. |
+| `gitlab_runner_api_request_statuses_total`                     | The total number of API requests, partitioned by `runner`, `runner_name`, `system_id`, `endpoint`, `status`, and `method`. |
+| `gitlab_runner_autoscaling_idle_target`                        | The number of available machines the autoscaler aims to keep after applying `IdleScaleFactor` and `IdleCountMin`. During [warm-up](../configuration/advanced-configuration.md#warm-up), it is the warm-up target. |
+| `gitlab_runner_autoscaling_machine_creation_duration_seconds`  | Histogram of machine creation time, partitioned by `target_zone`, `target_region`, `target_project`, and `target_machine_type`. |
+| `gitlab_runner_autoscaling_machine_failed_creation_duration_seconds` | Histogram of failed machine creation time, with the same labels as `gitlab_runner_autoscaling_machine_creation_duration_seconds`. |
+| `gitlab_runner_autoscaling_machine_creation_phase_duration_seconds` | Histogram of machine creation time for each Docker Machine phase. Requires the `FF_DOCKER_MACHINE_JSON_OUTPUT` feature flag. For more information, see [the `[machine]` section](../configuration/advanced-configuration.md#the-machine-section). |
+| `gitlab_runner_autoscaling_machine_states`                     | The number of machines per state in this provider, partitioned by `state`, `target_zone`, `target_region`, `target_project`, and `target_machine_type`. For the possible `state` values, see [Docker Machine states](#docker-machine-states). |
+| `gitlab_runner_autoscaling_max_growth_rate`                    | The maximum number of machines that can be in the creation state at once (0 = unlimited). During [warm-up](../configuration/advanced-configuration.md#warm-up), it is raised to the warm-up target until the first machine creation failure, so dashboards see a step on every rollout and a drop back if the cloud provider runs short. |
+| `gitlab_runner_autoscaling_warmup`                             | `1` while the runner is in [warm-up](../configuration/advanced-configuration.md#warm-up), `0` otherwise. This metric and the two following gauges are reported only for runners with warm-up enabled. |
+| `gitlab_runner_autoscaling_warmup_ready_seconds`               | Seconds from the start of warm-up until the pool reached the ready threshold. Absent until it does. |
+| `gitlab_runner_autoscaling_warmup_timed_out`                   | `1` if warm-up ended before the pool reached the ready threshold, `0` otherwise. |
+| `gitlab_runner_concurrent`                                     | The value of concurrent setting, partitioned by `system_id`. |
 | `gitlab_runner_errors_total`                                   | The number of caught errors. This metric is a counter that tracks log lines. The metric includes the label `level`. The possible values are `warning` and `error`. If you plan to include this metric, then use `rate()` or `increase()` when observing. In other words, if you notice that the rate of warnings or errors is increasing, then this could suggest an issue that needs further investigation. |
 | `gitlab_runner_jobs`                                           | This shows how many jobs are being executed (with different scopes in the labels). |
 | `gitlab_runner_job_duration_seconds`                           | Histogram of job durations. |
@@ -241,6 +289,7 @@ To view those metrics on a runner, execute the command as noted in [available me
 | `gitlab_runner_job_router_discovery_cache_events_total`        | The number of Job Router discovery cache lookups, partitioned by `result` (`hit` or `miss`). |
 | `gitlab_runner_job_router_fallbacks_total`                     | The number of job requests that fell back from the Job Router to direct GitLab polling, partitioned by `reason` (`no_discovery`, `breaker_open`, `dial_failed`, `breaker_tripped`, or `router_disabled`). |
 | `gitlab_runner_job_router_get_job_duration_seconds`            | Histogram of runner-side Job Router `GetJob` request durations, partitioned by `runner`, `system_id`, and `result` (`job`, `no_job`, or `error`). |
+| `gitlab_runner_job_router_get_job_requests_total`              | The number of runner-side Job Router `GetJob` requests, partitioned by `runner`, `system_id`, and gRPC status `code` (`OK`, `ResourceExhausted` for a rate limited request, `Unavailable`, and so on). |
 | `gitlab_runner_limit`                                          | The current value of the limit setting. |
 | `gitlab_runner_request_concurrency`                            | The current number of concurrent requests for a new job. |
 | `gitlab_runner_request_concurrency_exceeded_total`             | Count of excess requests above the configured `request_concurrency` limit. |
@@ -252,6 +301,28 @@ To view those metrics on a runner, execute the command as noted in [available me
 | `process_start_time_seconds`                                   | Start time of the process, measured in seconds from the Unix epoch. |
 | `process_virtual_memory_bytes`                                 | Virtual memory size in bytes. |
 | `process_virtual_memory_max_bytes`                             | Maximum amount of virtual memory available in bytes. |
+
+> [!note]
+> In GitLab Runner 19.4 and later, `gitlab_runner_autoscaling_machine_creation_duration_seconds` and
+> `gitlab_runner_autoscaling_machine_failed_creation_duration_seconds` have `target_zone`, `target_region`,
+> `target_project`, and `target_machine_type` labels. Queries that treated these histograms as a single
+> series must aggregate first, for example
+> `histogram_quantile(0.95, sum by (le) (rate(gitlab_runner_autoscaling_machine_creation_duration_seconds_bucket[5m])))`.
+> Machines whose Docker Machine state could not be read have empty label values.
+
+### Docker Machine states
+
+The `state` label of the `gitlab_runner_autoscaling_machine_states` metric can have the following values.
+For each combination of target labels, the metric reports every state, including states that have no machines.
+
+| State               | Description |
+|---------------------|-------------|
+| `creating`          | The machine is being created. |
+| `idle`              | The machine is created and is not running a job. It can be acquired for the next job. |
+| `acquired`          | The machine is acquired for a job, but the job has not started on it yet. |
+| `used`              | The machine is running a job. |
+| `removing`          | The machine is being removed. |
+| `stuck-on-removing` | The machine is being removed, and the removal has failed at least three times. The runner keeps retrying until the removal succeeds or the runner reaches the maximum number of removal attempts. |
 
 ### Grafana dashboard configuration tips
 

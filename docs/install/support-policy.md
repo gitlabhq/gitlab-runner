@@ -1,11 +1,13 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: GitLab Runner support policy
 ---
 
 The support policy by GitLab Runner is determined by the lifecycle policy of the operating system.
+It covers OS and container image lifecycles. It does not cover how long a runner version is supported.
+For information related to versions, see [GitLab Runner versions](../_index.md#gitlab-runner-versions).
 
 ## Container images support
 
@@ -38,17 +40,17 @@ will be supported to its EOL date, at which point we will move to the most recen
 ## Windows version support
 
 GitLab officially supports LTS versions of Microsoft Windows operating systems and so we follow the Microsoft
-[Servicing Channels](https://learn.microsoft.com/en-us/windows/deployment/update/waas-overview#servicing-channels) lifecycle policy.
+[Servicing Channels](https://learn.microsoft.com/en-us/windows/deployment/update/get-started-updates-channels-tools#servicing-channels) lifecycle policy.
 
 This means that we support:
 
-- [Long-Term Servicing Channel](https://learn.microsoft.com/en-us/windows/deployment/update/waas-overview#long-term-servicing-channel)
+- [Long-Term Servicing Channel](https://learn.microsoft.com/en-us/windows/deployment/update/get-started-updates-channels-tools#long-term-servicing-channel)
   versions for five years after their release date.
 
   After five years, Microsoft offers extended support for an additional five years.
   During this extended period, we offer support for as long as is practical.
   We can end this support, with announcement, on a GitLab major release.
-- [Semi-Annual Channel](https://learn.microsoft.com/en-us/windows/deployment/update/waas-overview#semi-annual-channel)
+- [Semi-Annual Channel](https://learn.microsoft.com/en-us/windows/deployment/update/get-started-updates-channels-tools#semi-annual-channel)
   versions for 18 months after their release date. We don't support
   these versions after mainstream support ends.
 

@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"testing"
 	"time"
 
@@ -25,13 +24,12 @@ func newKillerWithLoggerAndCommand(
 	t *testing.T,
 	duration string,
 	skipTerminate bool,
-	useWindowsLegacyProcessStrategy bool,
 	useWindowsJobObject bool,
 ) (process.Killer, *process.MockLogger, process.Commander, func(), *dumbTestLogger) {
 	t.Helper()
 
 	loggerMock := process.NewMockLogger(t)
-	sleepBinary := prepareTestBinary(t)
+	sleepBinary := buildTestBinary(t, "sleep")
 
 	args := []string{duration}
 	if skipTerminate {
@@ -42,9 +40,8 @@ func newKillerWithLoggerAndCommand(
 
 	command := process.NewOSCmd(sleepBinary, args,
 		process.CommandOptions{
-			UseWindowsLegacyProcessStrategy: useWindowsLegacyProcessStrategy,
-			UseWindowsJobObject:             useWindowsJobObject,
-			Logger:                          &logger,
+			UseWindowsJobObject: useWindowsJobObject,
+			Logger:              &logger,
 		})
 	err := command.Start()
 	require.NoError(t, err)
@@ -84,23 +81,23 @@ func (d *dumbTestLogger) Warn(args ...any) {
 	d.buf.WriteString(fmt.Sprintln(allArgs))
 }
 
-func prepareTestBinary(t *testing.T) string {
+// buildTestBinary compiles testdata/<name>/main.go and returns the path to the
+// binary.
+func buildTestBinary(t *testing.T, name string) string {
 	t.Helper()
 
-	dir := t.TempDir()
-	binaryPath := filepath.Join(dir, strconv.FormatInt(time.Now().UnixNano(), 10))
+	binaryPath := filepath.Join(t.TempDir(), name)
 
 	// Windows can only have executables ending with `.exe`
 	if runtime.GOOS == "windows" {
-		binaryPath = fmt.Sprintf("%s.exe", binaryPath)
+		binaryPath += ".exe"
 	}
 
 	_, currentTestFile, _, _ := runtime.Caller(0) // nolint:dogsled
-	sleepCommandSource := filepath.Clean(filepath.Join(filepath.Dir(currentTestFile), "testdata", "sleep", "main.go"))
+	source := filepath.Clean(filepath.Join(filepath.Dir(currentTestFile), "testdata", name, "main.go"))
 
-	command := exec.Command("go", "build", "-o", binaryPath, sleepCommandSource)
-	err := command.Run()
-	require.NoError(t, err)
+	output, err := exec.Command("go", "build", "-o", binaryPath, source).CombinedOutput()
+	require.NoError(t, err, "building %s: %s", name, output)
 
 	return binaryPath
 }
@@ -108,11 +105,10 @@ func prepareTestBinary(t *testing.T) string {
 // Unix and Windows have different test cases expecting different data, check
 // killer_unix_test.go and killer_windows_test.go for each system test case.
 type testKillerTestCase struct {
-	alreadyStopped                  bool
-	skipTerminate                   bool
-	expectedError                   string
-	useWindowsLegacyProcessStrategy bool
-	useWindowsJobObject             bool
+	alreadyStopped      bool
+	skipTerminate       bool
+	expectedError       string
+	useWindowsJobObject bool
 }
 
 func TestKiller(t *testing.T) {
@@ -120,7 +116,7 @@ func TestKiller(t *testing.T) {
 
 	for testName, testCase := range testKillerTestCases() {
 		t.Run(testName, func(t *testing.T) {
-			k, loggerMock, cmd, cleanup, logs := newKillerWithLoggerAndCommand(t, sleepDuration, testCase.skipTerminate, testCase.useWindowsLegacyProcessStrategy, testCase.useWindowsJobObject)
+			k, loggerMock, cmd, cleanup, logs := newKillerWithLoggerAndCommand(t, sleepDuration, testCase.skipTerminate, testCase.useWindowsJobObject)
 			defer cleanup()
 
 			waitCh := make(chan error)

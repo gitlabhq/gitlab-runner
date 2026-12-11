@@ -32,6 +32,7 @@ import (
 
 	. "gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/certificate"
+	"gitlab.com/gitlab-org/gitlab-runner/log/test"
 )
 
 func clientHandler(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +168,19 @@ func TestNewClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewClientRequestCredentialsControlHTTP2(t *testing.T) {
+	allowHTTP2 := false
+	credentials := &JobCredentials{URL: "https://example.com/", AllowHTTP2: &allowHTTP2}
+
+	c, err := newClient(credentials, NewAPIRequestsCollector())
+	require.NoError(t, err)
+	c.createTransport()
+
+	transport, ok := c.Client.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.False(t, transport.ForceAttemptHTTP2)
 }
 
 func TestServerCertificateChange(t *testing.T) {
@@ -785,6 +799,108 @@ func TestClientTLSAuthCertificatesInPredefinedDirectory(t *testing.T) {
 	assert.NotEmpty(t, tlsData.KeyFile)
 }
 
+func TestClientAPIURLJobTLSData(t *testing.T) {
+	const jobURL = "https://gitlab.example.com"
+
+	s := httptest.NewTLSServer(http.HandlerFunc(clientHandler))
+	defer s.Close()
+
+	serverURL, err := url.Parse(s.URL)
+	require.NoError(t, err)
+	apiHost, _, err := net.SplitHostPort(serverURL.Host)
+	require.NoError(t, err)
+
+	request := func(t *testing.T, c *client) ResponseTLSData {
+		statusCode, statusText, resp := c.doJSON(t.Context(), "test/ok", http.MethodGet, http.StatusOK, nil, nil, nil)
+		require.Equal(t, http.StatusOK, statusCode, statusText)
+		require.NotNil(t, resp.TLS)
+
+		tlsData, err := c.getResponseTLSData(resp.TLS, true)
+		require.NoError(t, err)
+		return tlsData
+	}
+
+	t.Run("api host certificate is discovered, nothing is passed to the job", func(t *testing.T) {
+		certDir := t.TempDir()
+		require.NoError(t, writeTLSCertificate(s, filepath.Join(certDir, apiHost+".crt")))
+
+		c, err := newClient(&RunnerCredentials{URL: jobURL, APIURL: s.URL}, NewAPIRequestsCollector(), withCertificateDirectory(certDir))
+		require.NoError(t, err)
+		assert.Equal(t, serverURL.Host, c.url.Host)
+
+		assert.Equal(t, ResponseTLSData{}, request(t, c))
+	})
+
+	t.Run("url host certificate from the certificate directory is passed to the job", func(t *testing.T) {
+		certDir := t.TempDir()
+		require.NoError(t, writeTLSCertificate(s, filepath.Join(certDir, apiHost+".crt")))
+		require.NoError(t, os.WriteFile(filepath.Join(certDir, "gitlab.example.com.crt"), []byte("job ca"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(certDir, "gitlab.example.com.auth.crt"), []byte("job cert"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(certDir, "gitlab.example.com.auth.key"), []byte("job key"), 0o600))
+
+		c, err := newClient(&RunnerCredentials{URL: jobURL, APIURL: s.URL}, NewAPIRequestsCollector(), withCertificateDirectory(certDir))
+		require.NoError(t, err)
+
+		assert.Equal(t, ResponseTLSData{
+			CAChain:  "job ca",
+			CertFile: filepath.Join(certDir, "gitlab.example.com.auth.crt"),
+			KeyFile:  filepath.Join(certDir, "gitlab.example.com.auth.key"),
+		}, request(t, c))
+	})
+
+	t.Run("tls-ca-file is used for both the manager and the job", func(t *testing.T) {
+		caFile := filepath.Join(t.TempDir(), "ca.crt")
+		require.NoError(t, writeTLSCertificate(s, caFile))
+		caData, err := os.ReadFile(caFile)
+		require.NoError(t, err)
+
+		c, err := newClient(&RunnerCredentials{URL: jobURL, APIURL: s.URL, TLSCAFile: caFile}, NewAPIRequestsCollector())
+		require.NoError(t, err)
+
+		assert.Equal(t, ResponseTLSData{CAChain: string(caData)}, request(t, c))
+	})
+
+	t.Run("api_url on the same server keeps the connection chain", func(t *testing.T) {
+		certDir := t.TempDir()
+		require.NoError(t, writeTLSCertificate(s, filepath.Join(certDir, apiHost+".crt")))
+
+		c, err := newClient(&RunnerCredentials{URL: s.URL, APIURL: s.URL + "/"}, NewAPIRequestsCollector(), withCertificateDirectory(certDir))
+		require.NoError(t, err)
+		assert.Nil(t, c.jobTLSFiles)
+
+		assert.NotEmpty(t, request(t, c).CAChain)
+
+		c, err = newClient(&RunnerCredentials{URL: s.URL, APIURL: s.URL + "/proxy"}, NewAPIRequestsCollector(), withCertificateDirectory(certDir))
+		require.NoError(t, err)
+		assert.Nil(t, c.jobTLSFiles)
+	})
+}
+
+func TestSameServer(t *testing.T) {
+	tests := map[string]struct {
+		a, b string
+		same bool
+	}{
+		"identical":                {"https://gitlab.com", "https://gitlab.com", true},
+		"different path":           {"https://gitlab.com", "https://gitlab.com/proxy", true},
+		"default port spelled out": {"https://gitlab.com", "https://gitlab.com:443", true},
+		"http default port":        {"http://gitlab.com", "http://gitlab.com:80", true},
+		"different port":           {"https://gitlab.com", "https://gitlab.com:8443", false},
+		"different scheme":         {"http://gitlab.com", "https://gitlab.com", false},
+		"different host":           {"https://gitlab.com", "https://api.internal", false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			a, err := parseGitLabURL(tt.a)
+			require.NoError(t, err)
+			b, err := parseGitLabURL(tt.b)
+			require.NoError(t, err)
+			assert.Equal(t, tt.same, sameServer(a, b))
+		})
+	}
+}
+
 func TestUrlFixing(t *testing.T) {
 	assert.Equal(t, "https://gitlab.example.com", fixCIURL("https://gitlab.example.com/ci///"))
 	assert.Equal(t, "https://gitlab.example.com", fixCIURL("https://gitlab.example.com/ci/"))
@@ -1060,5 +1176,179 @@ func TestWithMaxAge(t *testing.T) {
 		withMaxAge(tc.age)(c)
 
 		assert.Equal(t, c.connectionMaxAge, tc.age)
+	}
+}
+
+func TestClient_HTTP2Support(t *testing.T) {
+	t.Parallel()
+
+	trueVal := true
+	falseVal := false
+
+	testCases := []struct {
+		name                 string
+		creds                *RunnerCredentials
+		expectedAttemptHTTP2 bool
+	}{
+		{
+			name:                 "default disables HTTP2",
+			creds:                &RunnerCredentials{URL: "https://example.com"},
+			expectedAttemptHTTP2: false,
+		},
+		{
+			name:                 "creds disable HTTP2",
+			creds:                &RunnerCredentials{URL: "https://example.com", AllowHTTP2: &falseVal},
+			expectedAttemptHTTP2: false,
+		},
+		{
+			name:                 "creds enable HTTP2",
+			creds:                &RunnerCredentials{URL: "https://example.com", AllowHTTP2: &trueVal},
+			expectedAttemptHTTP2: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := newClient(tc.creds, NewAPIRequestsCollector())
+			require.NoError(t, err)
+
+			c.createTransport()
+			tr, ok := c.Client.Transport.(*http.Transport)
+			require.True(t, ok)
+			assert.Equal(t, tc.expectedAttemptHTTP2, tr.ForceAttemptHTTP2)
+			require.NotNil(t, tr.HTTP2)
+			assert.Equal(t, 30*time.Second, tr.HTTP2.SendPingTimeout)
+			assert.Equal(t, 15*time.Second, tr.HTTP2.PingTimeout)
+		})
+	}
+}
+
+func TestClient_HTTP2Negotiation(t *testing.T) {
+	t.Parallel()
+
+	falseVal := false
+	trueVal := true
+
+	testCases := []struct {
+		name          string
+		serverH2      bool
+		allowHTTP2    *bool
+		expectedProto string
+	}{
+		{
+			name:          "default negotiates HTTP/1.1 against h2 server",
+			serverH2:      true,
+			allowHTTP2:    nil,
+			expectedProto: "HTTP/1.1",
+		},
+		{
+			name:          "explicitly enabled negotiates HTTP/2 against h2 server",
+			serverH2:      true,
+			allowHTTP2:    &trueVal,
+			expectedProto: "HTTP/2.0",
+		},
+		{
+			name:          "disabled negotiates HTTP/1.1 against h2 server",
+			serverH2:      true,
+			allowHTTP2:    &falseVal,
+			expectedProto: "HTTP/1.1",
+		},
+		{
+			name:          "explicitly enabled falls back to HTTP/1.1 against h1-only server",
+			serverH2:      false,
+			allowHTTP2:    &trueVal,
+			expectedProto: "HTTP/1.1",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var receivedProto string
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				receivedProto = r.Proto
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+			}))
+			server.EnableHTTP2 = tc.serverH2
+			server.StartTLS()
+			defer server.Close()
+
+			caFile := filepath.Join(t.TempDir(), "ca.crt")
+			caCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+			require.NoError(t, os.WriteFile(caFile, caCert, 0600))
+
+			creds := &RunnerCredentials{
+				URL:        server.URL,
+				TLSCAFile:  caFile,
+				AllowHTTP2: tc.allowHTTP2,
+			}
+
+			c, err := newClient(creds, NewAPIRequestsCollector())
+			require.NoError(t, err)
+
+			c.createTransport()
+
+			statusCode, statusText, _ := c.doJSON(
+				t.Context(),
+				"test/h2",
+				http.MethodGet,
+				http.StatusOK,
+				nil,
+				nil,
+				nil,
+			)
+			assert.Equal(t, http.StatusOK, statusCode, statusText)
+			assert.Equal(t, tc.expectedProto, receivedProto)
+		})
+	}
+}
+
+func TestClientMissingTLSFilesAreLogged(t *testing.T) {
+	tests := map[string]struct {
+		credentials  RunnerCredentials
+		expectedFile string
+	}{
+		"configured CA file does not exist": {
+			credentials: RunnerCredentials{
+				URL:       "https://gitlab.example.com",
+				TLSCAFile: filepath.Join(t.TempDir(), "missing-ca.crt"),
+			},
+			expectedFile: "missing-ca.crt",
+		},
+		"configured client certificate does not exist": {
+			credentials: RunnerCredentials{
+				URL:         "https://gitlab.example.com",
+				TLSCertFile: filepath.Join(t.TempDir(), "missing.auth.crt"),
+				TLSKeyFile:  filepath.Join(t.TempDir(), "missing.auth.key"),
+			},
+			expectedFile: "missing.auth.crt",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			hook, cleanup := test.NewHook()
+			defer cleanup()
+
+			c, err := newClient(&tc.credentials, NewAPIRequestsCollector())
+			require.NoError(t, err)
+
+			c.createTransport()
+
+			var found bool
+			for _, entry := range hook.AllEntries() {
+				if entry.Level != logrus.ErrorLevel {
+					continue
+				}
+				if !strings.Contains(fmt.Sprint(entry.Data["file"]), tc.expectedFile) {
+					continue
+				}
+
+				found = true
+				assert.ErrorIs(t, entry.Data[logrus.ErrorKey].(error), os.ErrNotExist)
+			}
+
+			assert.True(t, found, "expected an error log entry naming %q, got: %v", tc.expectedFile, hook.AllEntries())
+		})
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/strslice"
+	"github.com/moby/moby/api/types/volume"
 	mobyclient "github.com/moby/moby/client"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
@@ -36,6 +38,7 @@ import (
 	docker_executor "gitlab.com/gitlab-org/gitlab-runner/executors/docker"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/prebuilt"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/services"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/windows"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
@@ -210,10 +213,11 @@ func getRunnerConfigForOS(t *testing.T) *common.RunnerConfig {
 // UnsupportedWindowsVersionError is returned when no supported Windows version
 // is found in the string.
 func windowsDockerImageTag(version string, tagMap map[string]string) (string, error) {
-	version, err := windows.Version(version)
+	res, err := windows.Resolve(version)
 	if err != nil {
 		return "", err
 	}
+	version = res.Version
 
 	dockerTag, ok := tagMap[version]
 	if !ok {
@@ -229,6 +233,26 @@ func getDefaultWindowsImage(t *testing.T) string {
 	})
 
 	return defaultWindowsImage
+}
+
+// serviceProbeCommand returns a job script line that fails unless an HTTP
+// server answers at host:port, using what the default build image for the
+// host OS provides: wget on Alpine, Windows PowerShell on servercore.
+func serviceProbeCommand(host string, port int) string {
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf("Invoke-WebRequest -UseBasicParsing -Uri http://%s:%d | Out-Null", host, port)
+	}
+	return fmt.Sprintf("wget -q --spider http://%s:%d", host, port)
+}
+
+// livenessImage returns the liveness test service image for the host OS; on
+// Windows the tag has to match the host's kernel version, as for the other
+// Windows images.
+func livenessImage(t *testing.T) string {
+	if runtime.GOOS == "windows" {
+		return getWindowsImage(t, common.TestLivenessWindowsImage, windowsDockerImageTagMappings)
+	}
+	return common.TestLivenessImage
 }
 
 func getWindowsImage(t *testing.T, imageRef string, tagMap map[string]string) string {
@@ -595,14 +619,20 @@ func TestDockerCommandMissingTag(t *testing.T) {
 func TestDockerCommandMissingServiceImage(t *testing.T) {
 	helpers.SkipIntegrationTests(t, "docker", "info")
 
-	build := getBuildForOS(t, common.GetSuccessfulBuild)
-	build.Services = spec.Services{
-		{
-			Name: "some/non-existing/image",
-		},
+	const serviceImage = "some/non-existing/image:latest"
+	runBuild := func() error {
+		build := getBuildForOS(t, common.GetSuccessfulBuild)
+		build.Services = spec.Services{{Name: serviceImage}}
+		return build.Run(context.Background(), &common.Config{}, &common.Trace{Writer: os.Stdout})
 	}
 
-	err := build.Run(context.Background(), &common.Config{}, &common.Trace{Writer: os.Stdout})
+	err := runBuild()
+	require.Error(t, err)
+	if common.ClassifyImagePullFailure(err.Error()) == common.RunnerExternalDependencyFailure {
+		t.Log("Transient image pull failure; retrying the build once")
+		err = runBuild()
+	}
+
 	require.Error(t, err)
 	assert.ErrorIs(t, err, &common.BuildError{FailureReason: common.ConfigurationError})
 	assert.Regexp(t, regexp.MustCompile("not found|repository does not exist|invalid repository name"), err.Error())
@@ -650,6 +680,21 @@ func TestBuildMaskingProxyExec(t *testing.T) {
 	helpers.SkipIntegrationTests(t, "docker", "info")
 
 	buildtest.RunBuildWithMaskingProxyExec(t, getRunnerConfigForOS(t), setupExecutor)
+}
+
+// An `sh -c` style image entrypoint consumes Cmd[0] (the bootstrapped helper)
+// as its command string and drops the rest as positional parameters. Without
+// argv recovery the helper prints its usage and exits 0, so the job passes
+// having run nothing and the masking assertions below fail.
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39452
+func TestBuildMaskingProxyExecShellEntrypoint(t *testing.T) {
+	test.SkipIfGitLabCIOn(t, test.OSWindows)
+	helpers.SkipIntegrationTests(t, "docker", "info")
+
+	buildtest.RunBuildWithMaskingProxyExec(t, getRunnerConfigForOS(t), func(t *testing.T, build *common.Build) {
+		setupExecutor(t, build)
+		build.Image.Entrypoint = []string{"/bin/sh", "-c"}
+	})
 }
 
 func TestBuildExpandedFileVariable(t *testing.T) {
@@ -705,7 +750,7 @@ func TestDockerCommandTwoServicesFromOneImage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var buffer bytes.Buffer
 
-			build.Variables = tt.variables
+			build.Variables = slices.Concat(successfulBuild.Variables, tt.variables)
 			err = build.Run(context.Background(), &common.Config{}, &common.Trace{Writer: &buffer})
 			assert.NoError(t, err)
 			str := buffer.String()
@@ -766,7 +811,7 @@ func TestDockerCommandServiceNameEmpty(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var buffer bytes.Buffer
 
-			build.Variables = tt.variables
+			build.Variables = slices.Concat(successfulBuild.Variables, tt.variables)
 			err = build.Run(context.Background(), &common.Config{}, &common.Trace{Writer: &buffer})
 
 			str := buffer.String()
@@ -1171,11 +1216,17 @@ func TestDockerServiceHealthcheck(t *testing.T) {
 				tc.port = 80
 			}
 
-			resp, err := common.GetRemoteBuildResponse(
-				fmt.Sprintf("liveness client db:%d", tc.port),
-				fmt.Sprintf("liveness client registry.gitlab.com__gitlab-org__ci-cd__tests__liveness:%d", tc.port),
-				fmt.Sprintf("liveness client registry.gitlab.com-gitlab-org-ci-cd-tests-liveness:%d", tc.port),
-			)
+			// The service is reachable by its explicit alias and by the
+			// aliases the runner derives from the image name. The job probes
+			// each with the HTTP client its build image already has.
+			image := livenessImage(t)
+			aliases := append([]string{"db"}, services.SplitNameAndVersion(image).Aliases...)
+			var commands []string
+			for _, alias := range aliases {
+				commands = append(commands, serviceProbeCommand(alias, tc.port))
+			}
+
+			resp, err := common.GetRemoteBuildResponse(commands...)
 			require.NoError(t, err)
 
 			build := common.Build{
@@ -1191,18 +1242,16 @@ func TestDockerServiceHealthcheck(t *testing.T) {
 				ExecutorProvider: docker_executor.NewProvider(),
 			}
 
-			build.Image = spec.Image{
-				Name:       common.TestLivenessImage,
-				Entrypoint: []string{""},
-			}
+			build.Image = spec.Image{Name: common.TestAlpineImage}
 
 			if runtime.GOOS == "windows" {
+				build.Image = spec.Image{Name: getDefaultWindowsImage(t)}
 				build.Runner.Docker.WaitForServicesTimeout = 60
-				build.Runner.RunnerSettings.Shell = shells.SNPwsh
+				build.Runner.RunnerSettings.Shell = shells.SNPowershell
 			}
 
 			build.Services = append(build.Services, spec.Image{
-				Name:      common.TestLivenessImage,
+				Name:      image,
 				Alias:     "db",
 				Command:   tc.command,
 				Variables: tc.variables,
@@ -1243,10 +1292,11 @@ func TestDockerServiceAliases(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	image := livenessImage(t)
 	resp.Image = spec.Image{Name: common.TestAlpineImage}
 	resp.Services = []spec.Image{
 		{
-			Name:    common.TestLivenessImage,
+			Name:    image,
 			Alias:   "my_service",
 			Command: []string{"server", "--addr", ":80"},
 		},
@@ -1267,8 +1317,10 @@ func TestDockerServiceAliases(t *testing.T) {
 
 	out, err := buildtest.RunBuildReturningOutput(t, &build)
 	assert.NoError(t, err)
-	assert.Contains(t, out, "Testing: registry.gitlab.com__gitlab-org__ci-cd__tests__liveness")
-	assert.Contains(t, out, "Testing: registry.gitlab.com-gitlab-org-ci-cd-tests-liveness")
+	// The aliases the runner derives from the image name, plus the explicit one.
+	for _, alias := range services.SplitNameAndVersion(image).Aliases {
+		assert.Contains(t, out, "Testing: "+alias)
+	}
 	assert.Contains(t, out, "Testing: my_service")
 	assert.Regexp(t, `Testing: [0-9a-f]{12}`, out) // service container ID
 }
@@ -1866,6 +1918,14 @@ func TestChownAndUmaskUsage(t *testing.T) {
 		assert.Regexp(t, `-rwxr-xr-x\s+[0-9]+\s+alpine\s+alpine\s+[0-9a-zA-Z: ]+\s+executable-file`, output, "executable-file permissions not changed by umask, user alpine")
 		assert.Regexp(t, `-rw-r--r--\s+[0-9]+\s+alpine\s+alpine\s+[0-9a-zA-Z: ]+\s+regular-file`, output, "regular-file permissions not changed by umask, user alpine")
 	}
+	umaskNotUsedUserChangedOnBuildsDir := func(t *testing.T, output string) {
+		umaskNotUsedUserChanged(t, output)
+		assert.Contains(t, output, `Changing ownership of files at "/builds" to`, "ownership change covers the whole builds directory")
+	}
+	umaskNotUsedUserChangedOnProjectDirOnly := func(t *testing.T, output string) {
+		umaskNotUsedUserChanged(t, output)
+		assert.NotContains(t, output, `Changing ownership of files at "/builds" to`, "ownership change must not cover a shared builds directory")
+	}
 
 	gitInfo := spec.GitInfo{
 		RepoURL:   "https://gitlab.com/gitlab-org/ci-cd/tests/file-permissions.git",
@@ -1877,9 +1937,14 @@ func TestChownAndUmaskUsage(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		ffValue      string
-		testImage    string
-		assertOutput func(t *testing.T, output string)
+		ffValue          string
+		testImage        string
+		buildsVolume     string
+		extraCommands    []string
+		entrypoint       []string
+		imageUser        string
+		expectBuildError bool
+		assertOutput     func(t *testing.T, output string)
 	}{
 		"FF_DISABLE_UMASK_FOR_DOCKER_EXECUTOR not set on root image": {
 			ffValue:      "",
@@ -1907,22 +1972,46 @@ func TestChownAndUmaskUsage(t *testing.T) {
 			assertOutput: umaskUsedUserNotChanged,
 		},
 		"FF_DISABLE_UMASK_FOR_DOCKER_EXECUTOR set to true on non-root image": {
+			ffValue:   "true",
+			testImage: common.TestAlpineNoRootImage,
+			extraCommands: []string{
+				`test -w "$CI_BUILDS_DIR"`,
+				"touch ../file-in-workspace",
+			},
+			assertOutput: umaskNotUsedUserChangedOnBuildsDir,
+		},
+		"non-root image with custom failing entrypoint": {
+			ffValue:          "true",
+			testImage:        "alpine:3.22",
+			entrypoint:       []string{"/bin/false"},
+			imageUser:        "65534:65534",
+			expectBuildError: true,
+		},
+		"FF_DISABLE_UMASK_FOR_DOCKER_EXECUTOR set to true on non-root image with shared builds directory": {
 			ffValue:      "true",
 			testImage:    common.TestAlpineNoRootImage,
-			assertOutput: umaskNotUsedUserChanged,
+			buildsVolume: "/tmp/gitlab-runner-test-shared-builds:/builds",
+			assertOutput: umaskNotUsedUserChangedOnProjectDirOnly,
 		},
 	}
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
-			jobResponse, err := common.GetRemoteBuildResponse("ls -l")
+			jobResponse, err := common.GetRemoteBuildResponse(append([]string{"ls -l"}, tt.extraCommands...)...)
 			require.NoError(t, err)
 
 			jobResponse.GitInfo = gitInfo
+			jobResponse.Image.Entrypoint = tt.entrypoint
+			jobResponse.Image.ExecutorOptions.Docker.User = spec.StringOrInt64(tt.imageUser)
 			jobResponse.Variables = append(jobResponse.Variables, spec.Variable{
 				Key:   featureflags.DisableUmaskForDockerExecutor,
 				Value: tt.ffValue,
 			})
+
+			var volumes []string
+			if tt.buildsVolume != "" {
+				volumes = []string{tt.buildsVolume}
+			}
 
 			build := &common.Build{
 				Job: jobResponse,
@@ -1932,6 +2021,7 @@ func TestChownAndUmaskUsage(t *testing.T) {
 						Docker: &common.DockerConfig{
 							Image:      tt.testImage,
 							PullPolicy: common.StringOrArray{common.PullPolicyIfNotPresent},
+							Volumes:    volumes,
 						},
 					},
 				},
@@ -1939,8 +2029,15 @@ func TestChownAndUmaskUsage(t *testing.T) {
 			}
 
 			output, err := buildtest.RunBuildReturningOutput(t, build)
-			require.NoError(t, err)
 
+			if tt.expectBuildError {
+				require.Error(t, err, "the custom /bin/false entrypoint should fail the build")
+				assert.Contains(t, output, "Changing ownership of files",
+					"the user probe must detect the non-root user before the build entrypoint runs")
+				return
+			}
+
+			require.NoError(t, err)
 			tt.assertOutput(t, output)
 		})
 	}
@@ -2049,7 +2146,7 @@ func TestDockerCommandServiceVariables(t *testing.T) {
 
 	build.Services = spec.Services{
 		spec.Image{
-			Name: common.TestLivenessImage,
+			Name: livenessImage(t),
 			Variables: []spec.Variable{
 				{
 					Key:   "SERVICE_VAR",
@@ -2218,7 +2315,7 @@ func Test_CaptureServiceLogs(t *testing.T) {
 			build.Services = append(build.Services, spec.Image{Name: "postgres:14.4", Alias: "db"})
 			build.Services = append(build.Services, spec.Image{Name: "redis:7.0", Alias: "cache"})
 
-			build.Variables = tt.buildVars
+			build.Variables = append(build.Variables, tt.buildVars...)
 			out, err := buildtest.RunBuildReturningOutput(t, &build)
 			tt.assert(t, out, err)
 		})
@@ -3419,13 +3516,24 @@ func Test_CacheVolumeProtected(t *testing.T) {
 	tests := map[string]struct {
 		protectedRef          bool
 		cacheKey              string
+		noCache               bool
+		gitFetch              bool
 		expectProtectedVolume bool
 	}{
-		"not protected ref, not protected cache key": {false, "blammo", false},
-		"not protected ref, non_protected cache key": {false, "blammo-non_protected", false},
-		"protected ref, not protected cache key":     {true, "blammo", true},
-		"not protected ref, protected cache key":     {false, "blammo-protected", true},
-		"protected ref, protected cache key":         {true, "blammo-protected", true},
+		"not protected ref, not protected cache key":   {protectedRef: false, cacheKey: "blammo", expectProtectedVolume: false},
+		"not protected ref, non_protected cache key":   {protectedRef: false, cacheKey: "blammo-non_protected", expectProtectedVolume: false},
+		"protected ref, unsuffixed key (setting off)":  {protectedRef: true, cacheKey: "blammo", expectProtectedVolume: false},
+		"protected ref, non_protected key (unprotect)": {protectedRef: true, cacheKey: "blammo-non_protected", expectProtectedVolume: false},
+		"not protected ref, protected cache key":       {protectedRef: false, cacheKey: "blammo-protected", expectProtectedVolume: false},
+		"protected ref, protected cache key":           {protectedRef: true, cacheKey: "blammo-protected", expectProtectedVolume: true},
+		"protected ref, no cache":                      {protectedRef: true, noCache: true, expectProtectedVolume: true},
+		"not protected ref, no cache":                  {protectedRef: false, noCache: true, expectProtectedVolume: false},
+		"protected ref, unsuffixed key, git fetch": {
+			protectedRef: true, cacheKey: "blammo", gitFetch: true, expectProtectedVolume: false,
+		},
+		"not protected ref, unsuffixed key, git fetch": {
+			protectedRef: false, cacheKey: "blammo", gitFetch: true, expectProtectedVolume: false,
+		},
 	}
 
 	for name, tt := range tests {
@@ -3441,6 +3549,13 @@ func Test_CacheVolumeProtected(t *testing.T) {
 					Key:   tt.cacheKey,
 					Paths: spec.ArtifactPaths{"cached/*"},
 				},
+			}
+			if tt.noCache {
+				successfulBuild.Cache = nil
+			}
+			if tt.gitFetch {
+				successfulBuild.Variables = append(successfulBuild.Variables,
+					spec.Variable{Key: "GIT_STRATEGY", Value: "fetch"})
 			}
 
 			build := &common.Build{
@@ -3467,23 +3582,38 @@ func Test_CacheVolumeProtected(t *testing.T) {
 			require.NoError(t, err, "creating docker client")
 			defer client.Close()
 
-			// Inspect the created cache volume
+			// Inspect the created volumes
 			vols, err := client.VolumeList(context.Background(), mobyclient.VolumeListOptions{
 				Filters: mobyclient.Filters{}.Add("name", build.ProjectRealUniqueName()),
 			})
 			require.NoError(t, err)
-			assert.Len(t, vols.Items, 1)
-			vol := vols.Items[0]
 
-			assert.Equal(t, vol.Labels["com.gitlab.gitlab-runner.type"], "cache", "volume label 'com.gitlab.gitlab-runner.type' should be 'cache'")
-			assert.Equal(t, vol.Labels["com.gitlab.gitlab-runner.destination"], "/cache", "volume label 'com.gitlab.gitlab-runner.destination' should be '/cache'")
+			volumesAt := func(destination string) []volume.Volume {
+				var found []volume.Volume
+				for _, v := range vols.Items {
+					if v.Labels["com.gitlab.gitlab-runner.destination"] == destination {
+						found = append(found, v)
+					}
+				}
+				return found
+			}
 
-			if tt.expectProtectedVolume {
-				assert.True(t, strings.HasSuffix(vol.Name, "-protected"), "volume name should end in '-protected'")
-				assert.Equal(t, vol.Labels["com.gitlab.gitlab-runner.protected"], "true", "volume label 'com.gitlab.gitlab-runner.protected' should be 'true'")
-			} else {
-				assert.False(t, strings.HasSuffix(vol.Name, "-protected"), "volume name should NOT end in '-protected'")
-				assert.Equal(t, vol.Labels["com.gitlab.gitlab-runner.protected"], "false", "volume label 'com.gitlab.gitlab-runner.protected' should be 'false'")
+			assertProtection := func(t *testing.T, vol volume.Volume, protected bool) {
+				t.Helper()
+				assert.Equal(t, "cache", vol.Labels["com.gitlab.gitlab-runner.type"], "volume label 'com.gitlab.gitlab-runner.type' should be 'cache'")
+				assert.Equal(t, protected, strings.HasSuffix(vol.Name, "-protected"), "volume %q protected suffix", vol.Name)
+				assert.Equal(t, strconv.FormatBool(protected), vol.Labels["com.gitlab.gitlab-runner.protected"], "volume %q protected label", vol.Name)
+			}
+
+			cacheVols := volumesAt("/cache")
+			require.Len(t, cacheVols, 1)
+			assertProtection(t, cacheVols[0], tt.expectProtectedVolume)
+
+			if tt.gitFetch {
+				// The build volume always follows ref protection, whatever the cache keys say.
+				buildVols := volumesAt(build.RootDir)
+				require.Len(t, buildVols, 1)
+				assertProtection(t, buildVols[0], tt.protectedRef)
 			}
 		})
 	}

@@ -25,7 +25,9 @@ func (nopAdapter) GetGoCloudURL(ctx context.Context, upload bool) (GoCloudURL, e
 var createAdapter = getCreateAdapter
 
 func GetAdapter(config *cacheconfig.Config, timeout time.Duration, shortToken, projectId, key string, sharded bool) Adapter {
-	if config == nil {
+	// An empty [runners.cache] section (which `register` writes by default)
+	// means no distributed cache, same as no section at all.
+	if config == nil || config.Type == "" {
 		return nopAdapter{}
 	}
 

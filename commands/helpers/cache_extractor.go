@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	azblobblob "github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 
@@ -234,6 +240,61 @@ func (c *CacheExtractorCommand) gocloudParallelRangeSupported(ctx context.Contex
 	return c.gocloudSupportsRange(ctx, b, objectName)
 }
 
+// goCloudRangeFetchChunk returns the chunk fetcher of the parallel GoCloud download. The s3blob and
+// azureblob drivers return the body of any 2xx answer, so a server in front of the store that ignores
+// Range and answers 200 with the whole object would have the opening bytes of the object written at
+// the chunk's offset. For those two drivers the chunk's HTTP response is read and decided by
+// checkChunkRange, as the chunks of the presigned download are. Other drivers are not checked: the
+// GCS client of gcsblob already refuses an answer other than 206 to a range that starts after byte 0,
+// and fileblob reads a local file.
+func goCloudRangeFetchChunk(ctx context.Context, b *blob.Bucket, key string) transfer.FetchChunk {
+	return func(offset, length int64) (io.ReadCloser, error) {
+		var captured *http.Response
+		r, err := b.NewRangeReader(policy.WithCaptureResponse(ctx, &captured), key, offset, length, nil)
+		if err != nil {
+			return nil, err
+		}
+		code, status, contentRange, ok := goCloudChunkStatus(r, captured)
+		if !ok {
+			return r, nil
+		}
+		if err := checkChunkRange(code, status, contentRange, offset, length); err != nil {
+			_ = r.Close()
+			return nil, err
+		}
+		return r, nil
+	}
+}
+
+// goCloudChunkStatus reads the status and the Content-Range of the HTTP response behind r: for
+// s3blob, from the raw response of the s3.GetObjectOutput that Reader.As exposes; for azureblob,
+// whose Reader.As exposes a DownloadStreamResponse without the status, from the response captured
+// through the request's context. ok is false for any other driver, and also in two cases where the
+// driver is S3 or Azure: a raw response that is not a *smithyhttp.Response, and no response captured.
+// The SDK transports in use always provide the response, so those would take a future SDK or a
+// custom transport, and the chunk would then be written without the range check, so they are logged
+// at debug level.
+func goCloudChunkStatus(r *blob.Reader, captured *http.Response) (code int, status, contentRange string, ok bool) {
+	var resp *http.Response
+	var s3Out s3.GetObjectOutput
+	var azureOut azblobblob.DownloadStreamResponse
+	switch {
+	case r.As(&s3Out):
+		if raw, isHTTP := awsmiddleware.GetRawResponse(s3Out.ResultMetadata).(*smithyhttp.Response); isHTTP {
+			resp = raw.Response
+		}
+	case r.As(&azureOut):
+		resp = captured
+	default:
+		return 0, "", "", false
+	}
+	if resp == nil {
+		logrus.Debugln("GoCloud chunk response could not be read, chunk range not checked")
+		return 0, "", "", false
+	}
+	return resp.StatusCode, resp.Status, resp.Header.Get("Content-Range"), true
+}
+
 func (c *CacheExtractorCommand) handlePresignedURL() error {
 	if c.presignedParallelDownloadEligible() {
 		done, err := c.tryPresignedParallelDownload()
@@ -252,10 +313,24 @@ func (c *CacheExtractorCommand) presignedParallelDownloadEligible() bool {
 	return featureflags.IsOn(logger, os.Getenv(featureflags.UseParallelCacheTransfer)) && c.Concurrency > 1
 }
 
+// errRangeNotHonored marks a chunk answered with 200 and the whole object: the server ignored Range,
+// and a sequential GET still downloads such an object. A 206 for another range is not marked: a
+// caching proxy whose cache key leaves out Range answers the sequential GET with the same partial
+// 206, which the sequential download rejects.
+var errRangeNotHonored = errors.New("range not honored")
+
+// errObjectChanged marks a chunk answered with 412 to the If-Match that holds the probe's ETag: the
+// object was replaced after the probe, and the chunks already written may come from the version it
+// replaced. A sequential GET downloads a single version of the object.
+var errObjectChanged = errors.New("object changed during the parallel download")
+
 // tryPresignedParallelDownload uses a single-byte Range GET (not HEAD: presigned S3 URLs are typically
-// signed for GET only). A 206 response yields Content-Length/Content-Range for parallel chunk GETs.
+// signed for GET only). A 206 response yields Content-Length/Content-Range for parallel chunk GETs, and
+// a strong ETag that every chunk GET sends in If-Match.
 // It returns done=true when the download path finished (including up-to-date short-circuit or parallel
-// download); err propagates parallel download failures. done=false, err=nil means fall back to a full GET.
+// download); err propagates parallel download failures. done=false, err=nil means fall back to a full GET,
+// which is also the answer when a chunk is answered with 200 and the whole object, or with 412 because
+// the object changed after the probe.
 func (c *CacheExtractorCommand) tryPresignedParallelDownload() (done bool, err error) {
 	selectedURL := c.selectPresignedURL()
 
@@ -303,7 +378,16 @@ func (c *CacheExtractorCommand) tryPresignedParallelDownload() (done bool, err e
 	_ = resp.Body.Close()
 
 	cleanedURL := url_helpers.CleanURL(selectedURL)
-	err = c.downloadParallel(contentLength, date, resp.Header.Get("ETag"), cleanedURL, headersToCacheMetadata(resp.Header), c.presignedRangeFetchChunk(selectedURL))
+	etag := resp.Header.Get("ETag")
+	err = c.downloadParallel(contentLength, date, etag, cleanedURL, headersToCacheMetadata(resp.Header), c.presignedRangeFetchChunk(selectedURL, etag))
+	switch {
+	case errors.Is(err, errRangeNotHonored):
+		logrus.WithError(err).Infoln("Presigned URL did not honor a chunk Range request, using sequential download")
+		return false, nil
+	case errors.Is(err, errObjectChanged):
+		logrus.WithError(err).Infoln("Cache object changed during the parallel download, using sequential download")
+		return false, nil
+	}
 	return true, err
 }
 
@@ -322,6 +406,14 @@ func (c *CacheExtractorCommand) downloadPresignedSequential() error {
 		return nil
 	}
 
+	// getCache accepts any 2xx, but this GET carries no Range, so only a 200 is known to hold the
+	// whole object as stored. A caching proxy whose cache key leaves out Range answers it with a 206
+	// it stored for an earlier Range request, and saving that part would leave an archive that every
+	// later run finds up to date.
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("received: %s, but a download without Range needs 200 OK with the whole object; a caching proxy between the runner and the cache server may be replaying a stored partial response", resp.Status)
+	}
+
 	etag := resp.Header.Get("ETag")
 	cleanedURL := url_helpers.CleanURL(selectedURL)
 	contentLength := getRemoteCacheSize(resp)
@@ -336,23 +428,51 @@ func (c *CacheExtractorCommand) effectiveParallelChunkSize() int {
 	return c.ChunkSize
 }
 
-func (c *CacheExtractorCommand) presignedRangeFetchChunk(rawURL string) func(offset, length int64) (io.ReadCloser, error) {
+// presignedRangeFetchChunk returns the chunk fetcher for rawURL. When etag, read by the probe, is
+// strong, every chunk GET sends it in If-Match, so a store that replaced the object since the probe
+// answers 412 rather than bytes of another version. Without a strong ETag the chunks are not
+// conditional, as a weak one would never match.
+func (c *CacheExtractorCommand) presignedRangeFetchChunk(rawURL, etag string) func(offset, length int64) (io.ReadCloser, error) {
+	ifMatch := transfer.StrongETag(etag)
 	return func(offset, length int64) (io.ReadCloser, error) {
 		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+		if ifMatch {
+			req.Header.Set("If-Match", etag)
+		}
 		resp, err := c.getClient().Do(req)
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		if err := checkChunkRange(resp.StatusCode, resp.Status, resp.Header.Get("Content-Range"), offset, length); err != nil {
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("range request failed: %s", resp.Status)
+			if resp.StatusCode == http.StatusPreconditionFailed {
+				return nil, fmt.Errorf("range request failed: %s: %w", resp.Status, errObjectChanged)
+			}
+			return nil, err
 		}
 		return resp.Body, nil
 	}
+}
+
+// checkChunkRange decides whether the answer to the request for length bytes at offset, with its
+// status code, status line and Content-Range, can be written at that offset. The presigned and the
+// GoCloud chunk fetchers both decide with it. Only a 206 whose Content-Range is the requested range
+// is accepted: anything else (a 200 with the whole object, or a 206 for another range) would put the
+// wrong bytes at the chunk's offset. A 200 is marked with errRangeNotHonored, so that the caller
+// downloads the object with a single request instead.
+func checkChunkRange(code int, status, contentRange string, offset, length int64) error {
+	wantRange := fmt.Sprintf("bytes %d-%d/", offset, offset+length-1)
+	if code == http.StatusPartialContent && strings.HasPrefix(contentRange, wantRange) {
+		return nil
+	}
+	if code == http.StatusOK {
+		return fmt.Errorf("range request failed: %s: %w", status, errRangeNotHonored)
+	}
+	return fmt.Errorf("range request failed: %s", status)
 }
 
 // resolveGoCloudSource opens the primary GoCloud bucket and the alternate bucket (if configured),
@@ -493,10 +613,12 @@ func (c *CacheExtractorCommand) handleGoCloudURL() error {
 	if featureflags.IsOn(logger, os.Getenv(featureflags.UseParallelCacheTransfer)) && c.Concurrency > 1 && attrs.Size > 0 { //nolint:nestif
 		if c.gocloudParallelRangeSupported(ctx, u.Scheme, selectedBucket, selectedObjectName) {
 			if attrs.Size > int64(c.effectiveParallelChunkSize()) {
-				fetchChunk := func(offset, length int64) (io.ReadCloser, error) {
-					return selectedBucket.NewRangeReader(ctx, selectedObjectName, offset, length, nil)
+				fetchChunk := goCloudRangeFetchChunk(ctx, selectedBucket, selectedObjectName)
+				err := c.downloadParallel(attrs.Size, attrs.ModTime, attrs.ETag, cleanedURL, attrs.Metadata, fetchChunk)
+				if !errors.Is(err, errRangeNotHonored) {
+					return err
 				}
-				return c.downloadParallel(attrs.Size, attrs.ModTime, attrs.ETag, cleanedURL, attrs.Metadata, fetchChunk)
+				logrus.WithError(err).Infoln("GoCloud backend did not honor a chunk range read, using sequential download")
 			}
 		} else {
 			logrus.Infoln("GoCloud backend does not support range reads, using sequential download")

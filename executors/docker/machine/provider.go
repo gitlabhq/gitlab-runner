@@ -7,12 +7,14 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/circuitbreaker"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 )
@@ -101,25 +103,31 @@ type machineProvider struct {
 	heartbeaters     map[string]*heartbeater
 	heartbeatSem     chan struct{}
 
-	// metrics
-	totalActions            *prometheus.CounterVec
-	currentStatesDesc       *prometheus.Desc
-	creationHistogram       prometheus.Histogram
-	stoppingHistogram       prometheus.Histogram
-	removalHistogram        prometheus.Histogram
-	failedCreationHistogram prometheus.Histogram
-	maxGrowthRateDesc       *prometheus.Desc
-	idleTargetDesc          *prometheus.Desc
-	autoscalingLimitsLock   sync.Mutex
-	autoscalingLimits       map[string]autoscalingLimits
+	machineMetrics
+	autoscalingLimitsLock sync.Mutex
+	autoscalingLimits     map[string]autoscalingLimits
+
+	startedAt  time.Time
+	warmupLock sync.Mutex
+	warmups    map[string]*warmupState
+
+	// Acquire refuses once set, so a worker that raced the stop signal does not refill the pool.
+	shuttingDown   atomic.Bool
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+	drainLock      sync.Mutex
+	drain          *shutdownDrain
 }
 
 type autoscalingLimits struct {
-	runnerName    string
-	systemID      string
-	maxGrowthRate float64
-	idleTarget    float64
-	updatedAt     time.Time
+	runnerName     string
+	systemID       string
+	maxGrowthRate  float64
+	idleTarget     float64
+	warmupEnabled  bool
+	breakerEnabled bool
+	breakerState   circuitbreaker.State
+	updatedAt      time.Time
 }
 
 // Entries not refreshed by Acquire within this window were removed from the
@@ -188,20 +196,29 @@ func (m *machineProvider) runnerMachinesCoordinator(config *common.RunnerConfig)
 	return details, nil
 }
 
-func (m *machineProvider) create(config *common.RunnerConfig, state machineState) (*machineDetails, chan error) {
+func (m *machineProvider) create(
+	config *common.RunnerConfig,
+	state machineState,
+	pendingUse bool,
+	warmup *warmupLimits,
+) (*machineDetails, chan error) {
 	name := newMachineName(config)
-	details := m.machineDetails(name, true)
 	done := make(chan struct{})
-	details.Lock()
-	details.State = machineStateCreating
-	details.UsedCount = 0
-	details.RetryCount = 0
-	details.LastSeen = time.Now()
-	details.maxRemovalAttempts = config.Machine.MaxRemovalAttempts
-	// details.targets is populated post-Create via Inspect (see
-	// createWithGrowthCapacity); we don't seed it from config.
-	details.inFlight = done
-	details.Unlock()
+	now := time.Now()
+	details := &machineDetails{
+		Name:               name,
+		Created:            now,
+		Used:               now,
+		LastSeen:           now,
+		State:              machineStateCreating,
+		pendingUse:         pendingUse,
+		maxRemovalAttempts: config.Machine.MaxRemovalAttempts,
+		removeWithoutStop:  config.Machine.RemoveWithoutStop,
+		inFlight:           done,
+	}
+	m.lock.Lock()
+	m.details[name] = details
+	m.lock.Unlock()
 	errCh := make(chan error, 1)
 
 	// Create machine with the required configuration asynchronously
@@ -212,7 +229,7 @@ func (m *machineProvider) create(config *common.RunnerConfig, state machineState
 		return nil, errCh
 	}
 
-	go coordinator.waitForGrowthCapacity(config.Machine.MaxGrowthRate, func() {
+	go coordinator.waitForGrowthCapacity(maxGrowthRate(config, warmup), func() {
 		defer close(done)
 		m.createWithGrowthCapacity(coordinator, config, details, state, errCh)
 	})
@@ -256,14 +273,28 @@ func (m *machineProvider) createWithGrowthCapacity(
 	errCh chan error,
 ) {
 	logger := logrus.WithField("name", details.Name)
+
+	permit, err := m.waitForCreationBreaker(coordinator, config, details)
+	if err != nil {
+		errCh <- err
+		return
+	}
+
 	started := time.Now()
 
 	ctx, ctxCancelFn := context.WithTimeout(context.Background(), machineCreateCommandTimeout)
 	defer ctxCancelFn()
 
 	opts := machineOptions(config, details.Name)
+	phases := newPhaseTracker()
 
-	err := m.machine.Create(ctx, config.Machine.MachineDriver, details.Name, opts...)
+	var output docker.MachineOutput
+	if config.IsFeatureFlagOn(featureflags.DockerMachineJSONOutput) {
+		output = docker.MachineOutput{JSONLogFormat: true, OnEntry: phases.observe}
+	}
+
+	err = m.machine.Create(ctx, config.Machine.MachineDriver, details.Name, output, opts...)
+	phaseDurations := phases.finish(time.Now())
 
 	// Inspect post-Create regardless of outcome. libmachine saves state
 	// both pre-create and on failure, so creation-failed counters get
@@ -277,14 +308,33 @@ func (m *machineProvider) createWithGrowthCapacity(
 			Warnln("Could not inspect docker-machine state; emitting metric with empty target labels")
 	}
 
+	result := "success"
+	if err != nil {
+		result = "failure"
+	}
+	if m.creationPhaseHistogram != nil {
+		targets := details.targets.values()
+		for phase, seconds := range phaseDurations {
+			m.creationPhaseHistogram.
+				WithLabelValues(append([]string{phase, result}, targets...)...).
+				Observe(seconds)
+		}
+	}
+	if len(phaseDurations) > 0 {
+		logger = logger.WithField("phases", phaseDurations)
+	}
+
 	if err != nil {
 		logger.WithField("time", time.Since(started)).
 			WithError(err).
 			Errorln("Machine creation failed")
 		m.totalActions.WithLabelValues(actionLabels("creation-failed", details.targets)...).Inc()
-		m.failedCreationHistogram.Observe(time.Since(started).Seconds())
+		m.failedCreationHistogram.WithLabelValues(details.targets.values()...).Observe(time.Since(started).Seconds())
+		m.warmupCreationFailed(config, err)
+		permit.Failure()
 		_ = m.remove(details.Name, "Failed to create")
 	} else {
+		permit.Success()
 		details.Lock()
 		details.State = state
 		details.Used = time.Now()
@@ -298,7 +348,7 @@ func (m *machineProvider) createWithGrowthCapacity(
 			Infoln("Machine created")
 
 		m.totalActions.WithLabelValues(actionLabels("created", details.targets)...).Inc()
-		m.creationHistogram.Observe(creationTime.Seconds())
+		m.creationHistogram.WithLabelValues(details.targets.values()...).Observe(creationTime.Seconds())
 
 		// Track it now rather than on the next Acquire.
 		m.heartbeaterFor(config).beat(details.Name, config.Machine.GetHeartbeatInterval())
@@ -308,6 +358,27 @@ func (m *machineProvider) createWithGrowthCapacity(
 		coordinator.addAvailableMachine()
 	}
 	errCh <- err
+}
+
+func (m *machineProvider) waitForCreationBreaker(
+	coordinator *runnerMachinesCoordinator,
+	config *common.RunnerConfig,
+	details *machineDetails,
+) (*circuitbreaker.Permit, error) {
+	breaker := coordinator.creationBreaker(config)
+	if breaker == nil {
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithTimeout(m.shutdownCtx, machineCreateCommandTimeout)
+	defer cancel()
+	permit, ok := breaker.Wait(ctx)
+	if !ok {
+		details.logger().Warningln("Machine creation gave up waiting for the circuit breaker")
+		_ = m.remove(details.Name, "Gave up waiting for the circuit breaker")
+		return nil, fmt.Errorf("waiting for the machine creation circuit breaker: %w", ctx.Err())
+	}
+	return permit, nil
 }
 
 func (m *machineProvider) findFreeMachine(skipCache bool, machines ...string) (details *machineDetails) {
@@ -343,34 +414,61 @@ func (m *machineProvider) findFreeExistingMachine(config *common.RunnerConfig) (
 	return m.findFreeMachine(true, machines...), nil
 }
 
-func (m *machineProvider) useMachine(config *common.RunnerConfig) (*machineDetails, error) {
+func (m *machineProvider) useMachine(ctx context.Context, config *common.RunnerConfig) (*machineDetails, error) {
 	details, err := m.findFreeExistingMachine(config)
 	if err != nil || details != nil {
 		return details, err
 	}
 
-	return m.createAndAcquireMachine(config)
+	return m.createAndAcquireMachine(ctx, config)
 }
 
-func (m *machineProvider) createAndAcquireMachine(config *common.RunnerConfig) (*machineDetails, error) {
+func (m *machineProvider) createAndAcquireMachine(ctx context.Context, config *common.RunnerConfig) (*machineDetails, error) {
 	coordinator, err := m.runnerMachinesCoordinator(config)
 	if err != nil {
 		return nil, err
 	}
 
-	newDetails, errCh := m.create(config, machineStateIdle)
-	// Use either a free machine, or the created machine; whichever comes first. There's no guarantee that the created
-	// machine can be used by us because between the time the machine is created, and the acquisition of the machine,
-	// another goroutine may have found it via findFreeMachine and acquired it.
+	// Idle between creation and acquisition below. While pendingUse is set, the machine is reserved for us:
+	// neither another job (tryAcquireMachineDetails) nor the shutdown drain may take it.
+	newDetails, errCh := m.create(config, machineStateIdle, true, m.warmupLimitsFor(config, time.Now()))
+	defer func() {
+		if newDetails == nil {
+			return
+		}
+
+		newDetails.Lock()
+		newDetails.pendingUse = false
+		// We used another free machine (or gave up) after ours was created: it is free for others now. Its
+		// creation signal may already have been consumed by a waiter that skipped it while it was reserved.
+		freed := newDetails.State == machineStateIdle
+		newDetails.Unlock()
+
+		if freed {
+			coordinator.addAvailableMachine()
+		}
+	}()
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	// Use either a free machine, or the created machine; whichever comes first.
 	var details *machineDetails
 	for details == nil && err == nil {
 		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for a machine: %w", context.Cause(ctx))
 		case err = <-errCh:
 			if err != nil {
 				return nil, err
 			}
 
-			details = m.tryAcquireMachineDetails(newDetails)
+			details = m.acquireReservedMachine(newDetails)
+			if details == nil {
+				// e.g. removed by the final shutdown drain, which takes reserved machines too (updateMachines
+				// counts them as Acquired and won't remove them); don't wait for a machine that's never signalled
+				return nil, fmt.Errorf("machine %s created for this job is no longer available", newDetails.Name)
+			}
 		case <-coordinator.availableMachineSignal():
 			// Even though the signal is fired and we are *almost* sure that
 			// there's a machine available, let's use the getAvailableMachine
@@ -379,7 +477,7 @@ func (m *machineProvider) createAndAcquireMachine(config *common.RunnerConfig) (
 			// goroutine that didn't accept the signal and instead used the ticker
 			// hasn't already snatched a machine
 			details, err = m.tryGetFreeExistingMachineFromCoordinator(config, coordinator)
-		case <-time.After(time.Second):
+		case <-ticker.C:
 			details, err = m.tryGetFreeExistingMachineFromCoordinator(config, coordinator)
 		}
 	}
@@ -402,7 +500,9 @@ func (m *machineProvider) tryAcquireMachineDetails(details *machineDetails) *mac
 	details.Lock()
 	defer details.Unlock()
 
-	if details.isUsed() {
+	// A machine created by createAndAcquireMachine is reserved for the job that created it. Taking it would leave
+	// that job waiting for a machine created for yet another job, and the last job in that chain without any.
+	if details.isUsed() || details.pendingUse {
 		return nil
 	}
 
@@ -410,11 +510,26 @@ func (m *machineProvider) tryAcquireMachineDetails(details *machineDetails) *mac
 	return details
 }
 
-func (m *machineProvider) retryUseMachine(config *common.RunnerConfig) (details *machineDetails, err error) {
+// acquireReservedMachine acquires a machine created by createAndAcquireMachine for its own job, which
+// tryAcquireMachineDetails refuses while it is reserved.
+func (m *machineProvider) acquireReservedMachine(details *machineDetails) *machineDetails {
+	details.Lock()
+	defer details.Unlock()
+
+	if details.isUsed() {
+		return nil
+	}
+
+	details.pendingUse = false
+	details.State = machineStateAcquired
+	return details
+}
+
+func (m *machineProvider) retryUseMachine(ctx context.Context, config *common.RunnerConfig) (details *machineDetails, err error) {
 	// Try to find a machine
 	for range 3 {
-		details, err = m.useMachine(config)
-		if err == nil {
+		details, err = m.useMachine(ctx, config)
+		if err == nil || ctx.Err() != nil {
 			break
 		}
 		time.Sleep(provisionRetryInterval)
@@ -426,6 +541,7 @@ func (m *machineProvider) removeMachine(details *machineDetails) (err error) {
 	details.Lock()
 	logger := details.logger()
 	info := details.info()
+	removeWithoutStop := details.removeWithoutStop
 	details.Unlock()
 
 	ctx, ctxCancelFn := context.WithTimeout(context.Background(), machineExistCommandTimeout)
@@ -442,17 +558,19 @@ func (m *machineProvider) removeMachine(details *machineDetails) (err error) {
 		defer m.stuckRemoveLock.Unlock()
 	}
 
-	logger.Warningln("Stopping machine")
-	stopCtx, stopCtxCancelFn := context.WithTimeout(context.Background(), machineStopCommandTimeout)
-	defer stopCtxCancelFn()
+	if !removeWithoutStop {
+		logger.Warningln("Stopping machine")
+		stopCtx, stopCtxCancelFn := context.WithTimeout(context.Background(), machineStopCommandTimeout)
+		defer stopCtxCancelFn()
 
-	err = runHistogramCountedOperation(m.stoppingHistogram, func() error {
-		return m.machine.Stop(stopCtx, details.Name)
-	})
-	if err != nil {
-		logger.
-			WithError(err).
-			Warningln("Error while stopping machine")
+		err = runHistogramCountedOperation(m.stoppingHistogram, func() error {
+			return m.machine.Stop(stopCtx, details.Name)
+		})
+		if err != nil {
+			logger.
+				WithError(err).
+				Warningln("Error while stopping machine")
+		}
 	}
 
 	logger.Warningln("Removing machine")
@@ -578,6 +696,7 @@ func (m *machineProvider) remove(machineName string, reason ...any) error {
 func (m *machineProvider) updateMachines(
 	machines []string,
 	config *common.RunnerConfig,
+	warmup *warmupLimits,
 ) (data machinesData, validMachines []string) {
 	data.Runner = config.ShortDescription()
 	validMachines = make([]string, 0, len(machines))
@@ -588,10 +707,12 @@ func (m *machineProvider) updateMachines(
 
 		details.Lock()
 		details.LastSeen = time.Now()
-		info := details.info()
+		details.missedListings = 0
+		details.removeWithoutStop = config.Machine.RemoveWithoutStop
+		info := details.capacityInfo()
 		details.Unlock()
 
-		reason := shouldRemoveIdle(config, &data, info)
+		reason := shouldRemoveIdle(config, &data, warmup, info)
 		if reason == dontRemoveIdleMachine {
 			validMachines = append(validMachines, name)
 			if info.State != machineStateCreating && info.State != machineStateRemoving {
@@ -603,12 +724,52 @@ func (m *machineProvider) updateMachines(
 
 		// remove() above can mutate details, so we re-create info:
 		details.Lock()
-		info = details.info()
+		info = details.capacityInfo()
 		details.Unlock()
 
 		data.Add(info)
 	}
 	return data, validMachines
+}
+
+func (m *machineProvider) pruneVanished(listed []string, config *common.RunnerConfig) {
+	listedSet := make(map[string]struct{}, len(listed))
+	for _, name := range listed {
+		listedSet[name] = struct{}{}
+	}
+	filter := machineFilter(config)
+
+	m.lock.Lock()
+	defer m.lock.Unlock()
+
+	for name, details := range m.details {
+		if _, ok := listedSet[name]; ok || !details.match(filter) {
+			continue
+		}
+
+		details.Lock()
+		if details.State != machineStateIdle {
+			details.Unlock()
+			continue
+		}
+		details.missedListings++
+		misses := details.missedListings
+		lastSeen := details.LastSeen
+		targets := details.targets
+		logger := details.logger()
+		details.Unlock()
+
+		if misses < vanishedAfterMisses {
+			continue
+		}
+
+		delete(m.details, name)
+		logger.
+			WithField("misses", misses).
+			WithField("lastListed", time.Since(lastSeen)).
+			Warningln("Machine vanished from the docker-machine store, dropping it")
+		m.totalActions.WithLabelValues(actionLabels("vanished", targets)...).Inc()
+	}
 }
 
 // createMachines starts goroutines that are creating the new machines.
@@ -655,14 +816,14 @@ func (m *machineProvider) forgetHeartbeat(name string) {
 	}
 }
 
-func (m *machineProvider) createMachines(config *common.RunnerConfig, data *machinesData) {
+func (m *machineProvider) createMachines(config *common.RunnerConfig, data *machinesData, warmup *warmupLimits) {
 	for {
-		if !canCreateIdle(config, data) {
+		if !canCreateIdle(config, data, warmup) || m.shuttingDown.Load() || m.shutdownCtx.Err() != nil {
 			return
 		}
 
 		// Create a new machine and mark it as Idle
-		m.create(config, machineStateIdle)
+		m.create(config, machineStateIdle, false, warmup)
 		data.Creating++
 	}
 }
@@ -722,9 +883,18 @@ func (m *machineProvider) Acquire(config *common.RunnerConfig) (common.ExecutorD
 		return nil, fmt.Errorf("missing Machine options")
 	}
 
+	if m.shuttingDown.Load() {
+		return nil, &common.NoFreeExecutorError{Message: "executor provider is shutting down"}
+	}
+
 	// Lock updating machines, because two Acquires can be run at the same time
 	m.acquireLock.Lock()
 	defer m.acquireLock.Unlock()
+
+	// Before loadMachines, so a failing `docker-machine ls` still starts the
+	// clock and /health/ready is not 503 for longer than WarmupDuration.
+	now := time.Now()
+	warmup := m.warmupAcquire(config, now)
 
 	machines, err := m.loadMachines(config)
 	if err != nil {
@@ -732,13 +902,15 @@ func (m *machineProvider) Acquire(config *common.RunnerConfig) (common.ExecutorD
 	}
 
 	// Update a list of currently configured machines
-	machinesData, validMachines := m.updateMachines(machines, config)
+	machinesData, validMachines := m.updateMachines(machines, config, warmup)
+	m.pruneVanished(machines, config)
 	m.heartbeaterFor(config).prune(machines)
 
 	// Pre-create machines
-	m.createMachines(config, &machinesData)
+	m.createMachines(config, &machinesData, warmup)
 
-	m.updateAutoscalingLimits(config, &machinesData)
+	m.observeWarmup(config, &machinesData, now)
+	m.updateAutoscalingLimits(config, &machinesData, warmup)
 
 	logger := logrus.WithFields(machinesData.Fields()).
 		WithField("runner", config.ShortDescription()).
@@ -757,7 +929,7 @@ func (m *machineProvider) Acquire(config *common.RunnerConfig) (common.ExecutorD
 		return details, nil
 	}
 
-	if config.Machine.GetIdleCount() == 0 && canCreateOnDemand(config, &machinesData) {
+	if config.Machine.GetIdleCount() == 0 && canCreateOnDemand(config, &machinesData, warmup) {
 		logger.Debug("IdleCount is set to 0 so the machine will be created on demand in job context")
 	} else if machinesData.Idle == 0 {
 		return nil, &common.NoFreeExecutorError{Message: "no free machines that can process builds"}
@@ -768,6 +940,7 @@ func (m *machineProvider) Acquire(config *common.RunnerConfig) (common.ExecutorD
 
 //nolint:nakedret
 func (m *machineProvider) Use(
+	buildCtx context.Context,
 	config *common.RunnerConfig,
 	data common.ExecutorData,
 ) (newConfig common.RunnerConfig, newData common.ExecutorData, err error) {
@@ -785,7 +958,7 @@ func (m *machineProvider) Use(
 	defer ctxCancelFn()
 
 	if !canBeUsed || !m.machine.CanConnect(ctx, details.Name, true) {
-		details, err = m.retryUseMachine(config)
+		details, err = m.retryUseMachine(buildCtx, config)
 		if err != nil {
 			return
 		}
@@ -859,17 +1032,33 @@ func (m *machineProvider) Release(config *common.RunnerConfig, data common.Execu
 	}
 }
 
-func (m *machineProvider) updateAutoscalingLimits(config *common.RunnerConfig, data *machinesData) {
-	m.autoscalingLimitsLock.Lock()
-	defer m.autoscalingLimitsLock.Unlock()
-
-	m.autoscalingLimits[config.ShortDescription()] = autoscalingLimits{
+func (m *machineProvider) updateAutoscalingLimits(config *common.RunnerConfig, data *machinesData, warmup *warmupLimits) {
+	limits := autoscalingLimits{
 		runnerName:    config.Name,
 		systemID:      config.GetSystemID(),
-		maxGrowthRate: float64(max(config.Machine.MaxGrowthRate, 0)),
-		idleTarget:    float64(effectiveIdleTarget(config, data)),
+		maxGrowthRate: float64(maxGrowthRate(config, warmup)),
+		idleTarget:    float64(effectiveIdleTarget(config, data, warmup)),
+		warmupEnabled: config.Machine.WarmupEnabled(),
 		updatedAt:     time.Now(),
 	}
+	if coordinator, err := m.runnerMachinesCoordinator(config); err == nil {
+		if breaker := coordinator.creationBreaker(config); breaker != nil {
+			limits.breakerEnabled = true
+			limits.breakerState = breaker.State()
+		}
+	}
+
+	m.autoscalingLimitsLock.Lock()
+	defer m.autoscalingLimitsLock.Unlock()
+	m.autoscalingLimits[config.ShortDescription()] = limits
+}
+
+func breakerLogger(config *common.RunnerConfig) *logrus.Entry {
+	return logrus.WithFields(logrus.Fields{
+		"runner":      config.ShortDescription(),
+		"runner_name": config.Name,
+		"system_id":   config.GetSystemID(),
+	})
 }
 
 func (m *machineProvider) signalRelease(config *common.RunnerConfig) error {
@@ -909,87 +1098,19 @@ func (m *machineProvider) Create() common.Executor {
 
 func newMachineProvider(provider common.ExecutorProvider) *machineProvider {
 	name := "docker+machine"
+	ctx, cancel := context.WithCancel(context.Background())
 
 	return &machineProvider{
-		name:     name,
-		details:  make(machinesDetails),
-		runners:  make(runnersDetails),
-		machine:  docker.NewMachineCommand(),
-		provider: provider,
-		totalActions: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "gitlab_runner_autoscaling_actions_total",
-				Help: "The total number of actions executed by the provider.",
-				ConstLabels: prometheus.Labels{
-					"executor": name,
-				},
-			},
-			append([]string{"action"}, targetLabelNames...),
-		),
-		currentStatesDesc: prometheus.NewDesc(
-			"gitlab_runner_autoscaling_machine_states",
-			"The current number of machines per state in this provider.",
-			append([]string{"state"}, targetLabelNames...),
-			prometheus.Labels{
-				"executor": name,
-			},
-		),
-		maxGrowthRateDesc: prometheus.NewDesc(
-			"gitlab_runner_autoscaling_max_growth_rate",
-			"The maximum number of machines that can be in the creation state at once (0 = unlimited).",
-			[]string{"runner", "runner_name", "system_id"},
-			prometheus.Labels{
-				"executor": name,
-			},
-		),
-		idleTargetDesc: prometheus.NewDesc(
-			"gitlab_runner_autoscaling_idle_target",
-			"The number of available machines the autoscaler aims to keep after applying IdleScaleFactor and IdleCountMin.",
-			[]string{"runner", "runner_name", "system_id"},
-			prometheus.Labels{
-				"executor": name,
-			},
-		),
+		name:              name,
+		shutdownCtx:       ctx,
+		shutdownCancel:    cancel,
+		details:           make(machinesDetails),
+		runners:           make(runnersDetails),
+		machine:           docker.NewMachineCommand(),
+		provider:          provider,
+		machineMetrics:    newMachineMetrics(name, nil),
 		autoscalingLimits: make(map[string]autoscalingLimits),
-		creationHistogram: prometheus.NewHistogram(
-			prometheus.HistogramOpts{
-				Name:    "gitlab_runner_autoscaling_machine_creation_duration_seconds",
-				Help:    "Histogram of machine creation time.",
-				Buckets: prometheus.ExponentialBuckets(30, 1.25, 14),
-				ConstLabels: prometheus.Labels{
-					"executor": name,
-				},
-			},
-		),
-		stoppingHistogram: prometheus.NewHistogram(
-			prometheus.HistogramOpts{
-				Name:    "gitlab_runner_autoscaling_machine_stopping_duration_seconds",
-				Help:    "Histogram of machine stopping time.",
-				Buckets: []float64{1, 3, 5, 10, 30, 50, 60, 80, 90, 120},
-				ConstLabels: prometheus.Labels{
-					"executor": name,
-				},
-			},
-		),
-		removalHistogram: prometheus.NewHistogram(
-			prometheus.HistogramOpts{
-				Name:    "gitlab_runner_autoscaling_machine_removal_duration_seconds",
-				Help:    "Histogram of machine removal time.",
-				Buckets: []float64{1, 3, 5, 10, 30, 50, 60, 80, 90, 120},
-				ConstLabels: prometheus.Labels{
-					"executor": name,
-				},
-			},
-		),
-		failedCreationHistogram: prometheus.NewHistogram(
-			prometheus.HistogramOpts{
-				Name:    "gitlab_runner_autoscaling_machine_failed_creation_duration_seconds",
-				Help:    "Histogram of machine failed creation timings",
-				Buckets: []float64{1, 5, 10, 30, 60, 120, 240, 480, 900},
-				ConstLabels: prometheus.Labels{
-					"executor": name,
-				},
-			},
-		),
+		warmups:           make(map[string]*warmupState),
+		startedAt:         time.Now(),
 	}
 }

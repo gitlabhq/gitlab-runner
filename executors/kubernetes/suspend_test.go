@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -123,12 +124,13 @@ func TestEnsureSuspendRootfsPVC_Retry_ReusesExistingPVC(t *testing.T) {
 
 func TestDeleteSuspendRootfsPVC(t *testing.T) {
 	tests := []struct {
-		name       string
-		pvcName    string
-		suspended  bool
-		isResume   bool
-		pod        *api.Pod
-		wantDelete bool
+		name          string
+		pvcName       string
+		suspended     bool
+		isResume      bool
+		resumeStarted bool
+		pod           *api.Pod
+		wantDelete    bool
 	}{
 		{
 			name:       "When no PVC exists, no-op",
@@ -157,11 +159,27 @@ func TestDeleteSuspendRootfsPVC(t *testing.T) {
 			wantDelete: false,
 		},
 		{
-			name:       "When a resume job is completed then delete the inherited PVC",
+			name:          "When a resume job is completed then delete the inherited PVC",
+			pvcName:       "gl-runner-env-abc",
+			isResume:      true,
+			resumeStarted: true,
+			pod:           &api.Pod{},
+			wantDelete:    true,
+		},
+		{
+			name:       "When a resume job's prepare failed after the pod was created then do not delete the inherited PVC",
 			pvcName:    "gl-runner-env-abc",
 			isResume:   true,
 			pod:        &api.Pod{},
-			wantDelete: true,
+			wantDelete: false,
+		},
+		{
+			name:          "When a resume job's run failed before the pod was created then do not delete the inherited PVC",
+			pvcName:       "gl-runner-env-abc",
+			isResume:      true,
+			resumeStarted: true,
+			pod:           nil,
+			wantDelete:    false,
 		},
 		{
 			name:       "When a resume job is not found, likely because prepare failed then do not delete the attached PVC",
@@ -177,6 +195,7 @@ func TestDeleteSuspendRootfsPVC(t *testing.T) {
 			e.suspendRootfsPVCName = tc.pvcName
 			e.suspended = tc.suspended
 			e.isResume = tc.isResume
+			e.resumeStarted = tc.resumeStarted
 			e.pod = tc.pod
 
 			e.deleteSuspendRootfsPVC(t.Context())
@@ -282,6 +301,9 @@ func TestResume_ValidFields_SetsPVCNameAndIsResume(t *testing.T) {
 	_, err := e.kubeClient.CoreV1().Namespaces().Create(t.Context(),
 		&api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "resume-ns"}}, metav1.CreateOptions{})
 	require.NoError(t, err)
+	_, err = e.kubeClient.CoreV1().PersistentVolumeClaims("resume-ns").Create(t.Context(),
+		resumePVC(time.Now().Add(time.Hour)), metav1.CreateOptions{})
+	require.NoError(t, err)
 
 	err = e.Resume(t.Context(), url.Values{
 		envKeyPVC:       {"rootfs-pvc"},
@@ -341,15 +363,6 @@ func TestPrepareResume_Error(t *testing.T) {
 			}.String(),
 			wantErrContains: "runner ID",
 		},
-		{
-			name: "system ID mismatch",
-			envKey: common.RuntimeEnvironmentKey{
-				RunnerID: 7,
-				SystemID: "other-system",
-				Fields:   url.Values{envKeyPVC: {"rootfs-pvc"}},
-			}.String(),
-			wantErrContains: "system ID",
-		},
 	}
 
 	for _, tc := range tests {
@@ -366,6 +379,28 @@ func TestPrepareResume_Error(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErrContains)
 		})
 	}
+}
+
+// A key issued by another manager of the registration (another system ID)
+// resumes: only the runner ID scopes an environment.
+func TestPrepareResume_AcceptsKeyFromAnotherSystem(t *testing.T) {
+	e := newTestExecutorForResume(t)
+	_, err := e.kubeClient.CoreV1().Namespaces().Create(t.Context(),
+		&api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "resume-ns"}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	pvc := resumePVC(time.Now().Add(time.Hour))
+	pvc.Labels[common.RuntimeEnvironmentRunnerIDLabel] = e.runtimeEnvironmentRunnerID()
+	_, err = e.kubeClient.CoreV1().PersistentVolumeClaims("resume-ns").Create(t.Context(), pvc, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	e.Build.Job.SuspendOptions.RuntimeEnvironmentKey = common.RuntimeEnvironmentKey{
+		RunnerID: 7,
+		SystemID: "other-system",
+		Fields:   url.Values{envKeyPVC: {"rootfs-pvc"}, envKeyNamespace: {"resume-ns"}},
+	}.String()
+
+	require.NoError(t, e.prepareResume(common.ExecutorPrepareOptions{Context: t.Context(), Build: e.Build}))
+	assert.True(t, e.isResume)
 }
 
 func TestResume_FieldValidation_Error(t *testing.T) {
@@ -1123,4 +1158,47 @@ func TestSuspendServiceDataMount(t *testing.T) {
 	assert.Equal(t, "/data", m.MountPath)
 	assert.Equal(t, "services/redis/data", m.SubPath)
 	assert.Empty(t, m.SubPathExpr, "SubPath and SubPathExpr are mutually exclusive; SubPathExpr must be empty")
+}
+
+// A service declaring an explicit entrypoint or command used to be rejected
+// outright when FF_KUBERNETES_HONOR_ENTRYPOINT was on, because the flag left
+// the service container with no command or args and the overlay had nothing to
+// exec after pivot_root. The flag now resolves those fields the same way it
+// does with the flag off, so the combination is supported and the guard must
+// not reject it.
+func TestGuardSuspendCompatibility_HonorEntrypointWithServiceOverrides(t *testing.T) {
+	tests := map[string]spec.Image{
+		"command only": {
+			Name:    "alpine:3.14.2",
+			Command: []string{"sh", "-c", "sleep 300"},
+		},
+		"entrypoint only": {
+			Name:       "alpine:3.14.2",
+			Entrypoint: []string{"/custom-entrypoint"},
+		},
+		"entrypoint and command": {
+			Name:       "alpine:3.14.2",
+			Entrypoint: []string{"/custom-entrypoint"},
+			Command:    []string{"--flag"},
+		},
+		"neither": {
+			Name: "alpine:3.14.2",
+		},
+	}
+
+	for name, service := range tests {
+		t.Run(name, func(t *testing.T) {
+			e := newTestExecutorWithKubeClient(t, &common.KubernetesConfig{})
+			e.DefaultBuildsDir = "/builds"
+			e.Build.Runner.RunnerCredentials.ID = 1
+			svc := service
+			e.options = &kubernetesOptions{Services: map[string]*spec.Image{"svc-0": &svc}}
+			markSuspendableFFOn(e)
+			e.Build.Job.Variables = append(e.Build.Job.Variables,
+				spec.Variable{Key: featureflags.KubernetesHonorEntrypoint, Value: "true"},
+			)
+
+			assert.NoError(t, e.guardSuspendCompatibility())
+		})
+	}
 }

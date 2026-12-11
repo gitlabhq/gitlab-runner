@@ -397,6 +397,70 @@ func TestWriteWritingArtifactsOnFailure(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestArtifactsHelperCommandsIgnoreAPIURL(t *testing.T) {
+	gitlabURL := "https://example.com:3443"
+	allowHTTP2 := false
+
+	shell := AbstractShell{}
+	build := &common.Build{
+		Job: spec.Job{
+			ID:    1000,
+			Token: "token",
+			Artifacts: spec.Artifacts{
+				spec.Artifact{Paths: []string{"default"}},
+			},
+		},
+		Runner: &common.RunnerConfig{
+			RunnerCredentials: common.RunnerCredentials{
+				URL:        gitlabURL,
+				APIURL:     "https://api.internal.example.com",
+				AllowHTTP2: &allowHTTP2,
+			},
+		},
+	}
+	info := common.ShellScriptInfo{
+		RunnerCommand: "gitlab-runner-helper",
+		Build:         build,
+	}
+
+	mockWriter := NewMockShellWriter(t)
+	mockWriter.On("Variable", mock.MatchedBy(func(variable spec.Variable) bool {
+		return variable.Key == "RUNNER_ALLOW_HTTP2" && variable.Value == "false" && variable.Internal
+	})).Once()
+	mockWriter.On("Variable", mock.Anything)
+	mockWriter.On("TmpFile", "gitlab_runner_env").Return("path/to/env/file").Once()
+	mockWriter.On("SourceEnv", "path/to/env/file").Once()
+	mockWriter.On("Cd", mock.Anything)
+	mockWriter.On("IfCmd", "gitlab-runner-helper", "--version")
+	mockWriter.On("Noticef", mock.Anything)
+	mockWriter.On(
+		"Command", "gitlab-runner-helper", "artifacts-uploader",
+		"--url", gitlabURL,
+		"--token", "token",
+		"--id", "1000",
+		"--timeout", "1h0m0s",
+		"--response-header-timeout", "10m0s",
+		"--path", "default",
+	).Once()
+	mockWriter.On("Else")
+	mockWriter.On("Warningf", mock.Anything, mock.Anything, mock.Anything)
+	mockWriter.On("EndIf")
+
+	err := shell.writeScript(t.Context(), mockWriter, common.BuildStageUploadOnSuccessArtifacts, info)
+	require.NoError(t, err)
+
+	mockWriter.On("Noticef", mock.Anything, mock.Anything, mock.Anything)
+	mockWriter.On(
+		"Command", "gitlab-runner-helper", "artifacts-downloader",
+		"--url", gitlabURL,
+		"--token", "dep-token",
+		"--id", "999",
+		"--direct-download=true",
+	).Once()
+
+	shell.downloadArtifacts(mockWriter, spec.Dependency{ID: 999, Name: "build", Token: "dep-token"}, info)
+}
+
 func TestWriteWritingArtifactsWithExcludedPaths(t *testing.T) {
 	shell := AbstractShell{}
 
@@ -753,6 +817,7 @@ func TestExtractCache_RedactURL(t *testing.T) {
 	mockWriter.On("IfCmd", mock.Anything, mock.Anything).Maybe()
 	mockWriter.On("IfDirectory", mock.Anything).Return(true).Maybe()
 	mockWriter.On("IfFile", mock.Anything).Return(true).Maybe()
+	mockWriter.On("IfCmdWithOutputArgExpand", "test", "$(id -u)", "=", "0").Maybe()
 	mockWriter.On("Line", mock.Anything).Return("").Maybe()
 	mockWriter.On("IfCmdWithOutput", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
@@ -779,6 +844,7 @@ func TestAbstractShell_handleGetSourcesStrategy(t *testing.T) {
 	withoutNative := func(m *MockShellWriter, repoURI, buildDir, templateDir string) {
 		m.EXPECT().Noticef("Fetching changes...").Once()
 
+		expectGitHeadRemoval(m, buildDir)
 		m.EXPECT().Command("git", "init", buildDir, "--template", templateDir).Once()
 		m.EXPECT().Cd("build/dir").Once()
 
@@ -996,7 +1062,8 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						msw.EXPECT().Noticef("Skipping Git submodules setup").Once()
 						if shell == bash {
 							msw.EXPECT().IfFile("/.gitlab-build-uid-gid").Once()
-							msw.EXPECT().EndIf().Once()
+							msw.EXPECT().IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0").Once()
+							msw.EXPECT().EndIf().Twice()
 						}
 						expectClearGitCredentials(msw, "https://repo-url")
 						return msw
@@ -1025,7 +1092,8 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						msw.EXPECT().Noticef("Skipping Git submodules setup").Once()
 						if shell == bash {
 							msw.EXPECT().IfFile("/.gitlab-build-uid-gid").Once()
-							msw.EXPECT().EndIf().Once()
+							msw.EXPECT().IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0").Once()
+							msw.EXPECT().EndIf().Twice()
 						}
 						expectClearGitCredentials(msw, "https://repo-url")
 						return msw
@@ -1062,6 +1130,7 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						// Ensure, cleanup happens before template dir setup
 						mock.InOrder(slices.Concat(gitCleanupCommands, templateSetupCommands)...)
 
+						expectGitHeadRemoval(msw, "build-dir")
 						msw.EXPECT().Command("git", "init", "build-dir", "--template", templateDir).Once()
 						msw.EXPECT().Cd("build-dir").Once()
 
@@ -1092,7 +1161,8 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 
 						if shell == bash {
 							msw.EXPECT().IfFile("/.gitlab-build-uid-gid").Once()
-							msw.EXPECT().EndIf().Once()
+							msw.EXPECT().IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0").Once()
+							msw.EXPECT().EndIf().Twice()
 						}
 						expectClearGitCredentials(msw, "https://repo-url")
 						return msw
@@ -1128,6 +1198,7 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						// Ensure, cleanup happens before template dir setup
 						mock.InOrder(slices.Concat(gitCleanupCommands, templateSetupCommands)...)
 
+						expectGitHeadRemoval(msw, "build-dir")
 						msw.EXPECT().Command("git", "init", "build-dir", "--template", templateDir).Once()
 						msw.EXPECT().Cd("build-dir").Once()
 						msw.EXPECT().IfCmd("git", "remote", "add", "origin", "https://repo-url/some/repo").Once()
@@ -1155,7 +1226,8 @@ func TestAbstractShell_writeGetSourcesScript(t *testing.T) {
 						msw.EXPECT().Line("config post_get_sources").Once()
 						if shell == bash {
 							msw.EXPECT().IfFile("/.gitlab-build-uid-gid").Once()
-							msw.EXPECT().EndIf().Once()
+							msw.EXPECT().IfCmdWithOutputArgExpand("test", "$(id -u)", "=", "0").Once()
+							msw.EXPECT().EndIf().Twice()
 						}
 						expectClearGitCredentials(msw, "https://repo-url")
 						return msw
@@ -1611,24 +1683,29 @@ func TestGitCloneFlags(t *testing.T) {
 			}
 
 			if test.depth == 0 {
-				mockWriter.EXPECT().Noticef("Cloning repository for %s...", dummyRef).Once()
+				mockWriter.EXPECT().Noticef("Cloning repository for %s...", dummySha).Once()
 			} else {
-				mockWriter.EXPECT().Noticef("Cloning repository for %s with git depth set to %d...", dummyRef, test.depth).Once()
+				mockWriter.EXPECT().Noticef("Cloning repository for %s with git depth set to %d...", dummySha, test.depth).Once()
 			}
 
 			v := common.AppVersion
 			userAgent := fmt.Sprintf("http.userAgent=%s %s %s/%s", v.Name, v.Version, v.OS, v.Architecture)
 			command := []any{"-c", userAgent, "clone", "--no-checkout", dummyRepoUrl, dummyProjectDir, "--template", templateDir}
+			fetch := []any{"-c", userAgent, "fetch", "origin", "--no-recurse-submodules"}
 
 			if test.depth > 0 {
 				command = append(command, "--depth", strconv.Itoa(test.depth))
+				fetch = append(fetch, "--depth", strconv.Itoa(test.depth))
 			}
 
-			command = append(command, "--branch", dummyRef)
+			command = append(command, "--revision", dummySha)
 			command = append(command, test.expectedGitCloneFlags...)
+			fetch = append(fetch, "--prune", "--quiet")
 
 			mockWriter.EXPECT().Cd(mock.Anything).Once()
 			mockWriter.EXPECT().Command("git", command...).Once()
+			mockWriter.EXPECT().Command("git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*").Once()
+			mockWriter.EXPECT().Command("git", fetch...).Once()
 
 			shell.writeCloneRevisionCmd(mockWriter, shellScriptInfo, templateDir, dummyRepoUrl)
 		})
@@ -1682,18 +1759,22 @@ func TestGitProactiveAuth(t *testing.T) {
 				Build: build,
 			}
 
-			mockWriter.EXPECT().Noticef("Cloning repository for %s...", dummyRef).Once()
+			mockWriter.EXPECT().Noticef("Cloning repository for %s...", dummySha).Once()
 
 			v := common.AppVersion
 			userAgent := fmt.Sprintf("http.userAgent=%s %s %s/%s", v.Name, v.Version, v.OS, v.Architecture)
 
-			command := []any{"-c", userAgent, "clone", "--no-checkout", dummyRepoUrl, dummyProjectDir, "--template", templateDir, "--branch", dummyRef}
+			config := []any{"-c", userAgent}
 			if test.expectProactiveAuth {
-				command = []any{"-c", userAgent, "-c", "http.https://gitlab.com.proactiveAuth=basic", "clone", "--no-checkout", dummyRepoUrl, dummyProjectDir, "--template", templateDir, "--branch", dummyRef}
+				config = append(config, "-c", "http.https://gitlab.com.proactiveAuth=basic")
 			}
+			command := append(append([]any{}, config...), "clone", "--no-checkout", dummyRepoUrl, dummyProjectDir, "--template", templateDir, "--revision", dummySha)
+			fetch := append(append([]any{}, config...), "fetch", "origin", "--no-recurse-submodules", "--prune", "--quiet")
 
 			mockWriter.EXPECT().Cd(mock.Anything).Once()
 			mockWriter.EXPECT().Command("git", command...).Once()
+			mockWriter.EXPECT().Command("git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*").Once()
+			mockWriter.EXPECT().Command("git", fetch...).Once()
 
 			shell.writeCloneRevisionCmd(mockWriter, shellScriptInfo, templateDir, dummyRepoUrl)
 		})
@@ -1770,6 +1851,7 @@ func TestGitFetchFlags(t *testing.T) {
 			}
 
 			templateDir := "/some/template/dir"
+			expectGitHeadRemoval(mockWriter, dummyProjectDir)
 			if expectedObjectFormat != "sha1" {
 				mockWriter.EXPECT().Command("git", "init", dummyProjectDir, "--template", templateDir, "--object-format", expectedObjectFormat).Once()
 			} else {
@@ -1836,6 +1918,67 @@ func expectGitConfigCleanup(sw *MockShellWriter, buildDir string, withSubmodules
 	return calls
 }
 
+func expectGitHeadRemoval(sw *MockShellWriter, buildDir string) []*mock.Call {
+	return []*mock.Call{
+		sw.EXPECT().Join(buildDir, ".git", "HEAD").Return("someGitDir/HEAD").Once(),
+		sw.EXPECT().RmFile("someGitDir/HEAD").Once(),
+	}
+}
+
+func expectProbedGitConfigCopy(sw *MockShellWriter, foreachArgs []any) {
+	for _, kv := range [][2]string{
+		{"core.filemode", "false"},
+		{"core.ignorecase", "true"},
+		{"core.symlinks", "false"},
+		{"core.precomposeunicode", "true"},
+	} {
+		mock.InOrder(
+			sw.EXPECT().IfCmd("git", "config", "--local", "--get", kv[0], "^"+kv[1]+"$").Once(),
+			sw.EXPECT().Command("git", slices.Concat(foreachArgs, []any{"git", "config", kv[0], kv[1]})...).Once(),
+			sw.EXPECT().EndIf().Once(),
+		)
+	}
+}
+
+func TestAbstractShell_writeLFSPullCmd(t *testing.T) {
+	tests := map[string]struct {
+		lfsPullFlags         string
+		expectedLFSPullFlags []any
+	}{
+		"default": {},
+		"with lfs pull flags": {
+			lfsPullFlags:         "--include=*.bin --exclude=large/**",
+			expectedLFSPullFlags: []any{"--include=*.bin", "--exclude=large/**"},
+		},
+		"lfs pull flags disabled": {
+			lfsPullFlags: "none",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			shell := AbstractShell{}
+			mockWriter := NewMockShellWriter(t)
+
+			build := &common.Build{
+				Runner: &common.RunnerConfig{},
+				Job: spec.Job{
+					Variables: spec.Variables{
+						{Key: "GIT_LFS_PULL_FLAGS", Value: tc.lfsPullFlags},
+					},
+				},
+			}
+
+			mockWriter.EXPECT().IfCmd("git", "lfs", "version").Once()
+			mockWriter.EXPECT().Command("git", append([]any{"lfs", "pull"}, tc.expectedLFSPullFlags...)...).Once()
+			mockWriter.EXPECT().EmptyLine().Once()
+			mockWriter.EXPECT().EndIf().Once()
+
+			shell.writeLFSPullCmd(mockWriter, build)
+		})
+	}
+}
+
 func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 	const (
 		exampleBaseURL  = "http://test.remote"
@@ -1848,10 +1991,13 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 		Depth                   int
 		GitCleanFlags           string
 		GitSubmoduleUpdateFlags string
+		GitLFSPullFlags         string
+		CleanGitConfig          *bool
 		ExpectedNoticeArgs      []any
 		ExpectedGitUpdateFlags  []any
 		ExpectedGitForEachFlags []any
 		ExpectedGitCleanFlags   []string
+		ExpectedGitLFSPullFlags []any
 	}{
 		"no recursion, no depth limit": {
 			Recursive:             false,
@@ -1906,6 +2052,21 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 			GitCleanFlags:         "-ffdx a;b c&&d $(e) `f` |g",
 			ExpectedGitCleanFlags: []string{"-ffdx", "a;b", "c&&d", "$(e)", "`f`", "|g"},
 		},
+		"with lfs pull flags": {
+			Recursive:               false,
+			Depth:                   0,
+			GitLFSPullFlags:         "--exclude=large/** --include=*.bin",
+			ExpectedNoticeArgs:      []any{"Updating/initializing submodules..."},
+			ExpectedGitCleanFlags:   []string{"-ffdx"},
+			ExpectedGitLFSPullFlags: []any{"--exclude=large/**", "--include=*.bin"},
+		},
+		"with clean_git_config disabled": {
+			Recursive:             false,
+			Depth:                 0,
+			CleanGitConfig:        &[]bool{false}[0],
+			ExpectedNoticeArgs:    []any{"Updating/initializing submodules..."},
+			ExpectedGitCleanFlags: []string{"-ffdx"},
+		},
 	}
 
 	for _, useJobTokenFromEnv := range []bool{true, false} {
@@ -1922,23 +2083,18 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 							tc.ExpectedGitForEachFlags...,
 						)
 					}
-					expectedGitSubmoduleForEachArgsFn := func() []any {
-						args := []any{"submodule", "foreach"}
-						if !tc.Recursive {
-							args = append(args, "--recursive")
-						}
-						return append(args, tc.ExpectedGitForEachFlags...)
-					}
-
-					expectSubmoduleCleanCommand := func() {
+					expectedSubmoduleCleanArgsFn := func() []any {
 						args := append(expectedGitForEachArgsFn(), "git", "clean")
 						for _, f := range tc.ExpectedGitCleanFlags {
 							args = append(args, f)
 						}
-						mockWriter.EXPECT().Command("git", args...).Once()
+						return args
 					}
-					expectSubmoduleSyncCommand := func() {
-						mockWriter.EXPECT().Command("git", append([]any{"submodule", "sync"}, tc.ExpectedGitForEachFlags...)...).Once()
+					expectSubmoduleCleanCommand := func() {
+						mockWriter.EXPECT().Command("git", expectedSubmoduleCleanArgsFn()...).Once()
+					}
+					expectSubmoduleSyncCommand := func() *mock.Call {
+						return mockWriter.EXPECT().Command("git", append([]any{"submodule", "sync"}, tc.ExpectedGitForEachFlags...)...).Once()
 					}
 					withExplicitSubmoduleCreds := func() []any {
 						extConfPath := "some-ext.conf"
@@ -1950,8 +2106,22 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 					mockWriter.EXPECT().Command("git", "submodule", "init").Once()
 					expectSubmoduleSyncCommand()
 
-					expectSubmoduleCleanCommand()
-					mockWriter.EXPECT().Command("git", slices.Concat(expectedGitForEachArgsFn(), []any{"git", "reset", "--hard"})...).Once()
+					mock.InOrder(
+						mockWriter.EXPECT().IfCmdWithOutput("git", expectedSubmoduleCleanArgsFn()...).Once(),
+						// if branch ...
+						mockWriter.EXPECT().Command("git", slices.Concat(expectedGitForEachArgsFn(), []any{"git", "reset", "--hard"})...).Once(),
+						mockWriter.EXPECT().Else().Once(),
+						// else branch ...
+						mockWriter.EXPECT().Warningf("Cleaning submodules failed. Deinitializing them...").Once(),
+						mockWriter.EXPECT().Command("git", "submodule", "deinit", "--force", "--all").Once(),
+						mockWriter.EXPECT().Command("git", "submodule", "init").Once(),
+						expectSubmoduleSyncCommand(),
+						mockWriter.EXPECT().EndIf().Once(),
+					)
+
+					if tc.CleanGitConfig == nil || *tc.CleanGitConfig {
+						expectProbedGitConfigCopy(mockWriter, expectedGitForEachArgsFn())
+					}
 
 					mockWriter.EXPECT().IfCmdWithOutputArgExpand("git", slices.Concat(withExplicitSubmoduleCreds(), []any{"submodule", "update", "--init"}, tc.ExpectedGitUpdateFlags)...).Once()
 					{ //nolint:gocritic
@@ -1974,13 +2144,29 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 
 					expectSubmoduleCleanCommand()
 
+					if tc.CleanGitConfig == nil || *tc.CleanGitConfig {
+						expectProbedGitConfigCopy(mockWriter, expectedGitForEachArgsFn())
+					}
+
 					mockWriter.EXPECT().Noticef("Configuring submodules to use parent git credentials...").Once()
 					mockWriter.EXPECT().EnvVariableKey("GLR_EXT_GIT_CONFIG_PATH").Return("$GLR_EXT_GIT_CONFIG_PATH").Once()
-					mockWriter.EXPECT().CommandArgExpand("git", slices.Concat(expectedGitSubmoduleForEachArgsFn(), []any{"git", "config", "--replace-all", "include.path", "$GLR_EXT_GIT_CONFIG_PATH"})...).Once()
+					configArgs := []any{"git", "config", "--replace-all", "include.path", "$GLR_EXT_GIT_CONFIG_PATH"}
+					if tc.Recursive {
+						mockWriter.EXPECT().CommandArgExpand("git", slices.Concat(expectedGitForEachArgsFn(), configArgs)...).Once()
+					} else {
+						mock.InOrder(
+							mockWriter.EXPECT().IfCmdWithOutputArgExpand("git", slices.Concat(expectedGitForEachArgsFn(), []any{"--recursive"}, configArgs)...).Once(),
+							mockWriter.EXPECT().Noticef("Configured nested submodules").Once(),
+							mockWriter.EXPECT().Else().Once(),
+							mockWriter.EXPECT().Warningf("Configuring nested submodules failed. Configuring only the top-level submodules...").Once(),
+							mockWriter.EXPECT().CommandArgExpand("git", slices.Concat(expectedGitForEachArgsFn(), configArgs)...).Once(),
+							mockWriter.EXPECT().EndIf().Once(),
+						)
+					}
 
 					mockWriter.EXPECT().IfCmd("git", "lfs", "version").Once()
 					mockWriter.EXPECT().Noticef("Pulling LFS files...").Once()
-					mockWriter.EXPECT().CommandArgExpand("git", slices.Concat(withExplicitSubmoduleCreds(), expectedGitForEachArgsFn(), []any{"git", "lfs", "pull"})...).Once()
+					mockWriter.EXPECT().CommandArgExpand("git", slices.Concat(withExplicitSubmoduleCreds(), expectedGitForEachArgsFn(), []any{"git", "lfs", "pull"}, tc.ExpectedGitLFSPullFlags)...).Once()
 					mockWriter.EXPECT().EndIf().Once()
 
 					err := shell.writeSubmoduleUpdateCmd(
@@ -1992,11 +2178,13 @@ func TestAbstractShell_writeSubmoduleUpdateCmd(t *testing.T) {
 								Variables: spec.Variables{
 									{Key: "GIT_SUBMODULE_UPDATE_FLAGS", Value: tc.GitSubmoduleUpdateFlags},
 									{Key: "GIT_CLEAN_FLAGS", Value: tc.GitCleanFlags},
+									{Key: "GIT_LFS_PULL_FLAGS", Value: tc.GitLFSPullFlags},
 								},
 							},
 							Runner: &common.RunnerConfig{
 								RunnerCredentials: common.RunnerCredentials{URL: exampleBaseURL},
 								RunnerSettings: common.RunnerSettings{
+									CleanGitConfig: tc.CleanGitConfig,
 									FeatureFlags: map[string]bool{
 										featureflags.GitURLsWithoutTokens: useJobTokenFromEnv,
 									},
@@ -2515,10 +2703,12 @@ func TestAbstractShell_extractCacheWithDefaultFallbackKey(t *testing.T) {
 					mockWriter.On("EndIf").Once()
 
 					mockWriter.On("IfFile", "/.gitlab-build-uid-gid").Return(true).Once()
+					mockWriter.On("IfCmdWithOutputArgExpand", "test", "$(id -u)", "=", "0").Once()
 					mockWriter.On("IfDirectory", "/cache").Return(true).Once()
 					mockWriter.On("Line", "chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'").
 						Return("chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'").
 						Once()
+					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 
@@ -2703,9 +2893,11 @@ func TestAbstractShell_extractCacheWithMultipleFallbackKeys(t *testing.T) {
 					mockWriter.On("EndIf").Once()
 
 					mockWriter.On("IfFile", "/.gitlab-build-uid-gid").Return(true)
+					mockWriter.On("IfCmdWithOutputArgExpand", "test", "$(id -u)", "=", "0").Once()
 					mockWriter.On("IfDirectory", "/cache").Return(true)
 					mockWriter.On("Line", "chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'").
 						Return("chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'")
+					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 
@@ -2910,9 +3102,11 @@ func TestAbstractShell_extractCacheWithMultipleFallbackKeysWithCleanup(t *testin
 					mockWriter.On("EndIf").Once()
 
 					mockWriter.On("IfFile", "/.gitlab-build-uid-gid").Return(true)
+					mockWriter.On("IfCmdWithOutputArgExpand", "test", "$(id -u)", "=", "0").Once()
 					mockWriter.On("IfDirectory", "/cache").Return(true)
 					mockWriter.On("Line", "chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'").
 						Return("chown -R \"$(stat -c '%u:%g' '/.gitlab-build-uid-gid')\" '/cache'")
+					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 					mockWriter.On("EndIf").Once()
 
@@ -3317,7 +3511,22 @@ func TestAbstractShell_writeSubmoduleUpdateCmdPath(t *testing.T) {
 
 					mockWriter.EXPECT().Noticef("Updating/initializing submodules...").Once()
 					mockWriter.EXPECT().Command("git", "submodule", "init").Once()
-					mockWriter.EXPECT().Command("git", submoduleCommand(test.paths, "submodule", "sync")...).Times(3)
+					mockWriter.EXPECT().Command("git", submoduleCommand(test.paths, "submodule", "sync")...).Once()
+
+					mock.InOrder(
+						mockWriter.EXPECT().IfCmdWithOutput("git", "submodule", "foreach", "git", "clean", "-ffdx").Once(),
+						mockWriter.EXPECT().Command("git", "submodule", "foreach", "git", "reset", "--hard").Once(),
+						mockWriter.EXPECT().Else().Once(),
+						mockWriter.EXPECT().Warningf("Cleaning submodules failed. Deinitializing them...").Once(),
+						// all submodules are deinitialized, regardless of GIT_SUBMODULE_PATHS
+						mockWriter.EXPECT().Command("git", "submodule", "deinit", "--force", "--all").Once(),
+						mockWriter.EXPECT().Command("git", "submodule", "init").Once(),
+						mockWriter.EXPECT().Command("git", submoduleCommand(test.paths, "submodule", "sync")...).Once(),
+						mockWriter.EXPECT().EndIf().Once(),
+					)
+					expectProbedGitConfigCopy(mockWriter, []any{"submodule", "foreach"})
+
+					mockWriter.EXPECT().Command("git", submoduleCommand(test.paths, "submodule", "sync")...).Twice()
 
 					mockWriter.EXPECT().IfCmdWithOutputArgExpand("git", withExplicitSubmoduleCreds(submoduleCommand(test.paths, "submodule", "update", "--init"))...).Once()
 
@@ -3331,14 +3540,20 @@ func TestAbstractShell_writeSubmoduleUpdateCmdPath(t *testing.T) {
 
 					mockWriter.EXPECT().EndIf().Once()
 
-					cleanCmd := mockWriter.EXPECT().Command("git", "submodule", "foreach", "git", "clean", "-ffdx").Once()
-					mockWriter.EXPECT().Command("git", "submodule", "foreach", "git", "reset", "--hard").Run(func(command string, arguments ...string) {
-						cleanCmd.Once()
-					}).Twice()
+					mockWriter.EXPECT().Command("git", "submodule", "foreach", "git", "clean", "-ffdx").Once()
+					mockWriter.EXPECT().Command("git", "submodule", "foreach", "git", "reset", "--hard").Once()
+					expectProbedGitConfigCopy(mockWriter, []any{"submodule", "foreach"})
 
 					mockWriter.EXPECT().Noticef("Configuring submodules to use parent git credentials...").Once()
 					mockWriter.EXPECT().EnvVariableKey("GLR_EXT_GIT_CONFIG_PATH").Return("$GLR_EXT_GIT_CONFIG_PATH").Once()
-					mockWriter.EXPECT().CommandArgExpand("git", "submodule", "foreach", "--recursive", "git", "config", "--replace-all", "include.path", "$GLR_EXT_GIT_CONFIG_PATH").Once()
+					mock.InOrder(
+						mockWriter.EXPECT().IfCmdWithOutputArgExpand("git", "submodule", "foreach", "--recursive", "git", "config", "--replace-all", "include.path", "$GLR_EXT_GIT_CONFIG_PATH").Once(),
+						mockWriter.EXPECT().Noticef("Configured nested submodules").Once(),
+						mockWriter.EXPECT().Else().Once(),
+						mockWriter.EXPECT().Warningf("Configuring nested submodules failed. Configuring only the top-level submodules...").Once(),
+						mockWriter.EXPECT().CommandArgExpand("git", "submodule", "foreach", "git", "config", "--replace-all", "include.path", "$GLR_EXT_GIT_CONFIG_PATH").Once(),
+						mockWriter.EXPECT().EndIf().Once(),
+					)
 
 					mockWriter.EXPECT().IfCmd("git", "lfs", "version").Once()
 					mockWriter.EXPECT().Noticef("Pulling LFS files...").Once()
@@ -4003,6 +4218,8 @@ func TestAbstractShell_writeCleanupScript(t *testing.T) {
 
 					err := shell.writeCleanupScript(t.Context(), mockShellWriter, info)
 					assert.NoError(t, err)
+					mockShellWriter.AssertCalled(t, "Variable", spec.Variable{Key: "GIT_TERMINAL_PROMPT", Value: "0"})
+					mockShellWriter.AssertCalled(t, "Variable", spec.Variable{Key: "GCM_INTERACTIVE", Value: "Never"})
 				})
 			}
 		})
@@ -4362,6 +4579,7 @@ func expectSetupExternalGitConfig(w *MockShellWriter, extConfFile string, withCr
 		w.EXPECT().RmFile(extConfFile).Once(),
 
 		w.EXPECT().CommandArgExpand("git", "config", "-f", extConfFile, "transfer.bundleURI", "true").Maybe(),
+		w.EXPECT().CommandArgExpand("git", "config", "-f", extConfFile, "fetch.uriProtocols", "https").Maybe(),
 		w.EXPECT().CommandArgExpand("git", "config", "-f", extConfFile, "http.extraHeader", "X-Gitaly-Correlation-ID: foobar").Maybe(),
 		w.EXPECT().Noticef("Gitaly correlation ID: %s", "foobar").Maybe(),
 	}
@@ -4385,26 +4603,20 @@ func expectSetupExternalGitConfig(w *MockShellWriter, extConfFile string, withCr
 }
 
 func expectFileCleanup(shellWriter *MockShellWriter, dir string, withSubmodules bool) {
-	files := []string{"index.lock", "shallow.lock", "HEAD.lock", "hooks/post-checkout", "config.lock"}
-
-	for _, f := range files {
-		shellWriter.EXPECT().RmFile(dir + "/" + f).Once()
-	}
+	shellWriter.EXPECT().RmFile(dir + "/hooks/post-checkout").Once()
 
 	if withSubmodules {
-		for _, f := range files {
-			shellWriter.EXPECT().RmFilesRecursive(dir+"/modules", filepath.Base(f)).Once()
-		}
+		shellWriter.EXPECT().RmFilesRecursive(dir+"/modules", "post-checkout").Once()
 	}
 
-	shellWriter.EXPECT().RmFilesRecursive(dir+"/refs", "*.lock").Once()
+	shellWriter.EXPECT().RmFilesRecursive(dir, "*.lock").Once()
 }
 
 func expectClearGitCredentials(shellWriter *MockShellWriter, remoteHost string) {
 	shellWriter.EXPECT().CommandWithStdin(
 		true,
 		"url="+remoteHost+"\nusername=gitlab-ci-token",
-		"git", "credential", "reject",
+		"git", "-c", "credential.interactive=never", "credential", "reject",
 	).Once()
 }
 
@@ -4490,7 +4702,11 @@ func TestAbstractShell_writeGitCleanup(t *testing.T) {
 								// ---- from writeRefspecFetchCmd
 								sw.EXPECT().Noticef("Fetching changes...").Once()
 
-								sw.EXPECT().Command("git", "init", "", "--template", templateDir).Once()
+								gitInit := sw.EXPECT().Command("git", "init", "", "--template", templateDir).Once()
+								if cleanGitConfig.expectGitConfigsToBeCleaned {
+									// a missing HEAD makes git init probe the settings that were removed with the config
+									mock.InOrder(append(expectGitHeadRemoval(sw, ""), gitInit)...)
+								}
 								sw.EXPECT().Cd("").Once()
 
 								sw.EXPECT().IfCmd("git", "remote", "add", "origin", "https://repo-url/some/repo")
@@ -5216,6 +5432,76 @@ func TestSetupExternalConfigFile(t *testing.T) {
 	}
 }
 
+// TestSetupExternalGitConfig_URIs pins the two URI-related git config writes
+// to what gates them (FF_USE_GIT_BUNDLE_URIS and the use_git_packfile_uris
+// runner setting), and to their defaults.
+// The shared expectSetupExternalGitConfig helper registers both as .Maybe(),
+// which passes whether or not the line is emitted, so the gating itself
+// is asserted here instead.
+func TestSetupExternalGitConfig_URIs(t *testing.T) {
+	const extConfigFile = "some/ext/config/file"
+
+	tests := map[string]struct {
+		bundleURIs   bool
+		packfileURIs bool
+		// useDefaults leaves both the bundle URI flag and the packfile URI
+		// setting unset, so the flag's DefaultValue in
+		// helpers/featureflags/flags.go and the setting's nil handling decide.
+		// This row fails if either default is flipped without updating it.
+		useDefaults bool
+	}{
+		"both off":      {bundleURIs: false, packfileURIs: false},
+		"bundle only":   {bundleURIs: true, packfileURIs: false},
+		"packfile only": {bundleURIs: false, packfileURIs: true},
+		"both on":       {bundleURIs: true, packfileURIs: true},
+		"defaults": {
+			useDefaults:  true,
+			bundleURIs:   true,
+			packfileURIs: false,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			shell := AbstractShell{}
+
+			build := &common.Build{Runner: &common.RunnerConfig{}}
+			build.GitInfo.RepoURL = "https://gitlab.example.com/group/project.git"
+			// Both flags below are pinned rather than left to their defaults so
+			// this fixture's scope can't shift under an unrelated default flip:
+			// UseGitalyCorrelationId would add an http.extraHeader write, and
+			// GitURLsWithoutTokens a credential helper. With those off, a repo
+			// URL carrying no credentials, and no insteadOfs configured, RmFile
+			// plus the URI writes are everything this path emits.
+			build.Runner.FeatureFlags = map[string]bool{
+				featureflags.UseGitalyCorrelationId: false,
+				featureflags.GitURLsWithoutTokens:   false,
+			}
+			if !tc.useDefaults {
+				build.Runner.FeatureFlags[featureflags.UseGitBundleURIs] = tc.bundleURIs
+				build.Runner.UseGitPackfileURIs = &tc.packfileURIs
+			}
+
+			w := NewMockShellWriter(t)
+			w.EXPECT().RmFile(extConfigFile).Once()
+
+			// Only the enabled writes are registered: the mock is strict, so an
+			// unregistered write from a disabled option fails the test. If a new
+			// write to this path turns every row red, register it explicitly —
+			// a catch-all .Maybe() would silently un-assert the disabled cases.
+			if tc.bundleURIs {
+				w.EXPECT().CommandArgExpand("git", "config", "-f", extConfigFile, "transfer.bundleURI", "true").Once()
+			}
+			if tc.packfileURIs {
+				w.EXPECT().CommandArgExpand("git", "config", "-f", extConfigFile, "fetch.uriProtocols", "https").Once()
+			}
+
+			_, err := shell.setupExternalGitConfig(w, build, extConfigFile)
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestSetupGlobalGitConfigSeed pins the seed writes: a fresh file (RmFile
 // first), the user's global config ($HOME/.gitconfig and default XDG, $HOME
 // expanded at script-runtime via CommandArgExpand) each chained behind a
@@ -5402,6 +5688,7 @@ func TestAbstractShell_writeBootVerifyProbesScript(t *testing.T) {
 		"cache probe with presigned urls": {
 			build: newBuild(true, &common.BootVerify{Enabled: true, VerifyCache: true}, func(b *common.Build) {
 				b.Runner.Cache = &cacheconfig.Config{Type: "test", Shared: true}
+				b.Runner.FeatureFlags = map[string]bool{featureflags.HashCacheKeys: false}
 			}),
 			runnerCommand: "runner-command",
 			wantContains: []string{
@@ -5420,6 +5707,7 @@ func TestAbstractShell_writeBootVerifyProbesScript(t *testing.T) {
 		"cache probe with gocloud urls": {
 			build: newBuild(true, &common.BootVerify{Enabled: true, VerifyCache: true}, func(b *common.Build) {
 				b.Runner.Cache = &cacheconfig.Config{Type: "goCloudTest", Shared: true}
+				b.Runner.FeatureFlags = map[string]bool{featureflags.HashCacheKeys: false}
 			}),
 			runnerCommand: "runner-command",
 			wantContains: []string{
@@ -5515,4 +5803,254 @@ func TestAbstractShell_writeBootVerifyCacheProbe_UniqueKeys(t *testing.T) {
 	}
 
 	assert.NotEqual(t, keys[0], keys[1])
+}
+
+func TestCloneRevision(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+
+	tests := map[string]struct {
+		ref      string
+		sha      string
+		expected string
+	}{
+		"merge request ref with sha":    {"refs/merge-requests/42/merge", sha, sha},
+		"merge request ref without sha": {"refs/merge-requests/42/merge", "", "refs/merge-requests/42/merge"},
+		"branch name with sha":          {"main", sha, sha},
+		"branch name without sha":       {"main", "", ""},
+		"tag name with sha":             {"v1.0.0", sha, sha},
+		"tag name without sha":          {"v1.0.0", "", ""},
+		"empty ref":                     {"", sha, sha},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, cloneRevision(tc.ref, tc.sha))
+		})
+	}
+}
+
+func TestCloneRevisionConflict(t *testing.T) {
+	tests := map[string]struct {
+		flags    []string
+		expected string
+	}{
+		"none":            {[]string{"--no-tags", "--filter=blob:none"}, ""},
+		"branch":          {[]string{"--no-tags", "--branch", "main"}, "--branch"},
+		"branch equals":   {[]string{"--branch=main"}, "--branch=main"},
+		"short branch":    {[]string{"-b", "main"}, "-b"},
+		"attached branch": {[]string{"-bmain"}, "-bmain"},
+		"mirror":          {[]string{"--mirror"}, "--mirror"},
+		"first wins":      {[]string{"--mirror", "--branch", "main"}, "--mirror"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, cloneRevisionConflict(tc.flags))
+		})
+	}
+}
+
+func TestCloneRevisionPrefersPipelineSha(t *testing.T) {
+	const (
+		dummyProjectDir = "./"
+		dummyRepoUrl    = "https://gitlab.com/my/repo.git"
+		templateDir     = "/some/template/dir"
+		pipelineSha     = "01234567abcdef"
+		mergeRef        = "refs/merge-requests/42/merge"
+	)
+
+	refspecs := []string{"+" + pipelineSha + ":refs/pipelines/7", "+refs/heads/main:refs/remotes/origin/main"}
+
+	tests := map[string]struct {
+		sha            string
+		ref            string
+		depth          int
+		objectFormat   string
+		expectedNotice string
+		expectedConfig []any
+		expectedArgs   []any
+		expectedFetch  []any
+	}{
+		"merged results pipeline clones the sha, not the mutable merge ref": {
+			sha:            pipelineSha,
+			ref:            mergeRef,
+			expectedNotice: pipelineSha,
+			expectedArgs:   []any{"--revision", pipelineSha},
+			expectedFetch:  []any{"fetch", "origin", "--no-recurse-submodules", refspecs[0], refspecs[1], "--prune", "--quiet"},
+		},
+		"sha256 repository tells git the object format before it parses the sha": {
+			sha:            pipelineSha,
+			ref:            mergeRef,
+			objectFormat:   "sha256",
+			expectedNotice: pipelineSha,
+			expectedConfig: []any{"-c", "init.defaultObjectFormat=sha256"},
+			expectedArgs:   []any{"--revision", pipelineSha},
+			expectedFetch:  []any{"fetch", "origin", "--no-recurse-submodules", refspecs[0], refspecs[1], "--prune", "--quiet"},
+		},
+		"branch pipeline clones the sha and fetches the branch ref": {
+			sha:            pipelineSha,
+			ref:            "main",
+			expectedNotice: pipelineSha,
+			expectedArgs:   []any{"--revision", pipelineSha},
+			expectedFetch:  []any{"fetch", "origin", "--no-recurse-submodules", refspecs[0], refspecs[1], "--prune", "--quiet"},
+		},
+		"depth applies to the clone and the fetch": {
+			sha:            pipelineSha,
+			ref:            "main",
+			depth:          1,
+			expectedNotice: pipelineSha,
+			expectedArgs:   []any{"--depth", "1", "--revision", pipelineSha},
+			expectedFetch:  []any{"fetch", "origin", "--no-recurse-submodules", refspecs[0], refspecs[1], "--depth", "1", "--prune", "--quiet"},
+		},
+		"without a sha a fully qualified ref is still used": {
+			ref:            mergeRef,
+			expectedNotice: mergeRef,
+			expectedArgs:   []any{"--revision", mergeRef},
+		},
+		"without a sha a branch name is still used": {
+			ref:            "main",
+			expectedNotice: "main",
+			expectedArgs:   []any{"--branch", "main"},
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			shell := AbstractShell{}
+
+			build := &common.Build{
+				Runner: &common.RunnerConfig{},
+				Job: spec.Job{
+					GitInfo: spec.GitInfo{
+						Sha:              test.sha,
+						Ref:              test.ref,
+						Depth:            test.depth,
+						Refspecs:         refspecs,
+						RepoURL:          dummyRepoUrl,
+						RepoObjectFormat: test.objectFormat,
+					},
+				},
+				BuildDir: dummyProjectDir,
+			}
+			build.SafeDirectoryCheckout = true
+
+			v := common.AppVersion
+			userAgent := fmt.Sprintf("http.userAgent=%s %s %s/%s", v.Name, v.Version, v.OS, v.Architecture)
+			command := []any{"-c", userAgent}
+			command = append(command, test.expectedConfig...)
+			command = append(command, "clone", "--no-checkout", dummyRepoUrl, dummyProjectDir, "--template", templateDir)
+			command = append(command, test.expectedArgs...)
+
+			mockWriter := NewMockShellWriter(t)
+			if test.depth > 0 {
+				mockWriter.EXPECT().Noticef("Cloning repository for %s with git depth set to %d...", test.expectedNotice, test.depth).Once()
+			} else {
+				mockWriter.EXPECT().Noticef("Cloning repository for %s...", test.expectedNotice).Once()
+			}
+			mockWriter.EXPECT().Command("git", command...).Once()
+			mockWriter.EXPECT().Cd(mock.Anything).Once()
+			if test.expectedFetch != nil {
+				mockWriter.EXPECT().Command("git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*").Once()
+				mockWriter.EXPECT().Command("git", append([]any{"-c", userAgent}, test.expectedFetch...)...).Once()
+			}
+
+			shell.writeCloneRevisionCmd(mockWriter, common.ShellScriptInfo{Build: build}, templateDir, dummyRepoUrl)
+		})
+	}
+}
+
+func TestCloneRevisionWarnsAboutConflictingCloneFlags(t *testing.T) {
+	const (
+		dummyProjectDir = "./"
+		dummyRepoUrl    = "https://gitlab.com/my/repo.git"
+		templateDir     = "/some/template/dir"
+		pipelineSha     = "01234567abcdef"
+		mergeRef        = "refs/merge-requests/42/merge"
+	)
+
+	tests := map[string]struct {
+		extraFlags       string
+		expectedConflict string
+		expectedFlags    []any
+	}{
+		"--branch": {
+			extraFlags:       "--branch feature",
+			expectedConflict: "--branch",
+			expectedFlags:    []any{"--branch", "feature"},
+		},
+		"--branch=": {
+			extraFlags:       "--branch=feature",
+			expectedConflict: "--branch=feature",
+			expectedFlags:    []any{"--branch=feature"},
+		},
+		"-b": {
+			extraFlags:       "-b feature",
+			expectedConflict: "-b",
+			expectedFlags:    []any{"-b", "feature"},
+		},
+		"-b with an attached value": {
+			extraFlags:       "-bfeature",
+			expectedConflict: "-bfeature",
+			expectedFlags:    []any{"-bfeature"},
+		},
+		"--mirror": {
+			extraFlags:       "--mirror",
+			expectedConflict: "--mirror",
+			expectedFlags:    []any{"--mirror"},
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			shell := AbstractShell{}
+
+			build := &common.Build{
+				Runner: &common.RunnerConfig{},
+				Job: spec.Job{
+					GitInfo: spec.GitInfo{Sha: pipelineSha, Ref: mergeRef, RepoURL: dummyRepoUrl},
+					Variables: spec.Variables{
+						{Key: "GIT_CLONE_EXTRA_FLAGS", Value: test.extraFlags},
+					},
+				},
+				BuildDir: dummyProjectDir,
+			}
+			build.SafeDirectoryCheckout = true
+
+			v := common.AppVersion
+			userAgent := fmt.Sprintf("http.userAgent=%s %s %s/%s", v.Name, v.Version, v.OS, v.Architecture)
+			command := []any{"-c", userAgent, "clone", "--no-checkout", dummyRepoUrl, dummyProjectDir, "--template", templateDir, "--revision", pipelineSha}
+			command = append(command, test.expectedFlags...)
+
+			mockWriter := NewMockShellWriter(t)
+			mockWriter.EXPECT().Noticef("Cloning repository for %s...", pipelineSha).Once()
+			mockWriter.EXPECT().Warningf(
+				"GIT_CLONE_EXTRA_FLAGS contains %s, which git clone does not accept together with --revision (used to clone %s)",
+				test.expectedConflict, pipelineSha,
+			).Once()
+			mockWriter.EXPECT().Command("git", command...).Once()
+			mockWriter.EXPECT().Cd(mock.Anything).Once()
+			mockWriter.EXPECT().Command("git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*").Once()
+			mockWriter.EXPECT().Command("git", "-c", userAgent, "fetch", "origin", "--no-recurse-submodules", "--prune", "--quiet").Once()
+
+			shell.writeCloneRevisionCmd(mockWriter, common.ShellScriptInfo{Build: build}, templateDir, dummyRepoUrl)
+		})
+	}
+}
+
+func TestAbstractShell_changeFilesOwnership(t *testing.T) {
+	build := &common.Build{Runner: &common.RunnerConfig{}}
+	build.RootDir = "/builds"
+
+	writer := &BashWriter{}
+	new(AbstractShell).changeFilesOwnership(writer, common.ShellScriptInfo{Shell: "bash", Build: build}, "/builds")
+
+	expected := `if [ -e "/builds/.gitlab-build-uid-gid" ]; then
+  if test "$(id -u)" "=" "0" ; then
+    if [ -d "/builds" ]; then
+      chown -R "$(stat -c '%u:%g' '/builds/.gitlab-build-uid-gid')" '/builds'
+    fi
+  fi
+fi
+`
+	assert.Equal(t, expected, writer.String())
 }

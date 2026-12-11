@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Autoscaling GitLab CI on AWS Fargate
 ---
 
@@ -100,9 +100,10 @@ use in the ECS task definition.
 Now create an AWS EC2 instance. In the next step you will install GitLab Runner on it.
 
 1. Go to <https://console.aws.amazon.com/ec2/v2/home#LaunchInstanceWizard>.
-1. For the instance, select the Ubuntu Server 18.04 LTS AMI.
+1. For the instance, select the Ubuntu Server 24.04 LTS AMI.
    The name may be different depending on the AWS region you selected.
-1. For the instance type, choose t2.micro. Select **Next: Configure Instance Details**.
+1. For the instance type, choose `t3.micro` (or `t3a.micro` / `t4g.micro`).
+   Select **Next: Configure Instance Details**.
 1. Leave the default for **Number of instances**.
 1. For **Network**, select your VPC.
 1. Set **Auto-assign Public IP** to **Enable**.
@@ -143,11 +144,33 @@ Now install GitLab Runner on the Ubuntu instance.
    ssh ubuntu@[ip_address] -i path/to/downloaded/key/file
    ```
 
-1. When you are connected successfully, run the following commands:
+1. When you are connected successfully, create the directories for GitLab Runner:
 
    ```shell
    sudo mkdir -p /opt/gitlab-runner/{metadata,builds,cache}
-   curl -s "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" | sudo bash
+   ```
+
+1. Download the repository configuration script:
+
+   ```shell
+   curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" -o script.deb.sh
+   ```
+
+1. Inspect the script before you run it:
+
+   ```shell
+   less script.deb.sh
+   ```
+
+1. Run the script:
+
+   ```shell
+   sudo bash script.deb.sh
+   ```
+
+1. Install GitLab Runner:
+
+   ```shell
    sudo apt install gitlab-runner
    ```
 

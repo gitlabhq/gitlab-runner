@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: The system services of GitLab Runner
 ---
 
@@ -43,7 +43,7 @@ using one `Environment=key=value` line for each variable to export.
 
 For example:
 
-```toml
+```ini
 [Service]
 Environment=GOOGLE_APPLICATION_CREDENTIALS=/etc/gitlab-runner/gce-credentials.json
 ```
@@ -86,16 +86,20 @@ For runners that use systemd, create
 `/etc/systemd/system/gitlab-runner.service.d/kill.conf` with the following
 content:
 
-```toml
+```ini
 [Service]
+KillMode=mixed
 TimeoutStopSec=7200
 KillSignal=SIGQUIT
 ```
 
-After adding these two settings to the systemd unit configuration, you can
-stop the runner. After the runner stops, systemd uses `SIGQUIT` as the kill signal to stop the
-process. Additionally, a two-hour timeout is set for the stop command. If any jobs don't terminate gracefully
-before this timeout, systemd kills the process by using `SIGKILL`.
+After adding these settings to the systemd unit configuration, you can
+stop the runner. Systemd sends `SIGQUIT` to the GitLab Runner process and
+waits up to two hours for it to stop. With `KillMode=mixed`, child processes
+from running jobs, such as VirtualBox, Parallels, and local SSH processes,
+do not receive the initial graceful shutdown signal. If the runner exits or
+the timeout expires while processes remain, systemd kills the remaining
+processes in the unit control group by using `SIGKILL`.
 
 ### Overriding Upstart
 

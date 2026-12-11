@@ -17,6 +17,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/containerd/errdefs"
 	"github.com/docker/go-units"
@@ -41,14 +43,15 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/executors"
+	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/labels"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/networks"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/prebuilt"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/pull"
-	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/user"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/volumes"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/volumes/parser"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/volumes/permission"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/helperimage"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/windows"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/test"
@@ -788,6 +791,10 @@ type dockerConfigurationTestFakeDockerClient struct {
 
 	cce containerConfigExpectations
 	t   *testing.T
+
+	// createdPlatform records the platform of the last ContainerCreate call,
+	// for tests asserting on what the daemon is asked to run.
+	createdPlatform *v1.Platform
 }
 
 func (c *dockerConfigurationTestFakeDockerClient) ContainerCreate(
@@ -798,7 +805,10 @@ func (c *dockerConfigurationTestFakeDockerClient) ContainerCreate(
 	platform *v1.Platform,
 	containerName string,
 ) (container.CreateResponse, error) {
-	c.cce(c.t, config, hostConfig, networkingConfig)
+	c.createdPlatform = platform
+	if c.cce != nil {
+		c.cce(c.t, config, hostConfig, networkingConfig)
+	}
 	return container.CreateResponse{ID: "abc"}, nil
 }
 
@@ -1123,6 +1133,117 @@ func TestDockerCreateHostConfigForServiceWithInvalidDNS(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid DNS server address")
 }
 
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40193
+func TestDockerCreateHostConfigWithInvalidSettings(t *testing.T) {
+	tests := map[string]struct {
+		config        common.DockerConfig
+		service       bool
+		expectedError string
+	}{
+		"memory": {
+			config:        common.DockerConfig{Memory: "1x"},
+			expectedError: "parsing docker memory",
+		},
+		"memory_swap": {
+			config:        common.DockerConfig{MemorySwap: "one-gig"},
+			expectedError: "parsing docker memory_swap",
+		},
+		"memory_reservation": {
+			config:        common.DockerConfig{MemoryReservation: "1x"},
+			expectedError: "parsing docker memory_reservation",
+		},
+		"cpus": {
+			config:        common.DockerConfig{CPUS: "abc"},
+			expectedError: "failed to parse abc",
+		},
+		"isolation": {
+			config:        common.DockerConfig{Isolation: "foo"},
+			expectedError: `the isolation value "foo" is not valid`,
+		},
+		"ulimit": {
+			config:        common.DockerConfig{Ulimit: map[string]string{"nofile": "abc"}},
+			expectedError: "invalid soft limit value",
+		},
+		"security_opt": {
+			config:        common.DockerConfig{SecurityOpt: []string{"seccomp=/nonexistent.json"}},
+			expectedError: "processing security options",
+		},
+		"service_memory": {
+			config:        common.DockerConfig{ServiceMemory: "1x"},
+			service:       true,
+			expectedError: "parsing docker service_memory",
+		},
+		"service_memory_swap": {
+			config:        common.DockerConfig{ServiceMemorySwap: "one-gig"},
+			service:       true,
+			expectedError: "parsing docker service_memory_swap",
+		},
+		"service_memory_reservation": {
+			config:        common.DockerConfig{ServiceMemoryReservation: "1x"},
+			service:       true,
+			expectedError: "parsing docker service_memory_reservation",
+		},
+		"service_cpus": {
+			config:        common.DockerConfig{ServiceCPUS: "abc"},
+			service:       true,
+			expectedError: "service nano cpus",
+		},
+		"service isolation": {
+			config:        common.DockerConfig{Isolation: "foo"},
+			service:       true,
+			expectedError: `the isolation value "foo" is not valid`,
+		},
+		"services_security_opt": {
+			config:        common.DockerConfig{ServicesSecurityOpt: []string{"seccomp=/nonexistent.json"}},
+			service:       true,
+			expectedError: "processing services security options",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+			}
+			_, executor := createExecutorForTestDockerConfiguration(t, &tt.config, cce)
+
+			var err error
+			if tt.service {
+				_, err = executor.createHostConfigForService(false, nil, nil)
+			} else {
+				_, err = executor.createHostConfig(false, false)
+			}
+
+			var buildErr *common.BuildError
+			require.ErrorAs(t, err, &buildErr, "expected error to be a *common.BuildError")
+			assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+			assert.ErrorContains(t, buildErr.Inner, tt.expectedError)
+		})
+	}
+}
+
+func TestDockerPrepareWithInvalidMemory(t *testing.T) {
+	e := &executor{}
+	build := &common.Build{
+		Runner: &common.RunnerConfig{
+			RunnerSettings: common.RunnerSettings{
+				Docker: &common.DockerConfig{ServiceMemory: "1x"},
+			},
+		},
+	}
+
+	err := e.Prepare(common.ExecutorPrepareOptions{
+		Context:     t.Context(),
+		Build:       build,
+		BuildLogger: buildlogger.New(&common.Trace{Writer: io.Discard}, logrus.WithField("test", t.Name()), buildlogger.Options{}),
+		Config:      build.Runner,
+	})
+
+	var buildErr *common.BuildError
+	require.ErrorAs(t, err, &buildErr)
+	assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+	assert.ErrorContains(t, err, "parsing docker service_memory")
+}
+
 func TestDockerNetworkConfigWithInvalidMAC(t *testing.T) {
 	dockerConfig := &common.DockerConfig{
 		MacAddress: "not-a-mac",
@@ -1134,7 +1255,7 @@ func TestDockerNetworkConfigWithInvalidMAC(t *testing.T) {
 	// below that, networkConfig falls back to networkConfigLegacy which never sets a MAC.
 	executor.serverAPIVersion = version.Must(version.NewVersion("1.44"))
 
-	_, err := executor.networkConfig(nil)
+	_, err := executor.networkConfig(nil, dockerConfig.MacAddress)
 
 	var buildErr *common.BuildError
 	require.ErrorAs(t, err, &buildErr, "expected error to be a *common.BuildError")
@@ -1188,12 +1309,23 @@ func TestDockerMacAddress(t *testing.T) {
 	}
 
 	cce := func(t *testing.T, _ *container.Config, _ *container.HostConfig, netConfig *network.NetworkingConfig) {
+		require.NotEmpty(t, netConfig.EndpointsConfig)
 		for _, ec := range netConfig.EndpointsConfig {
-			assert.Equal(t, "92:d0:c6:0a:29:33", ec.MacAddress)
+			assert.Equal(t, "92:d0:c6:0a:29:33", ec.MacAddress.String())
 		}
 	}
 
-	testDockerConfigurationWithJobContainer(t, dockerConfig, cce)
+	c, e := prepareTestDockerConfiguration(t, dockerConfig, cce, "alpine", "alpine:latest")
+	e.serverAPIVersion = version.Must(version.NewVersion("1.44"))
+	c.On("ContainerInspect", mock.Anything, "abc").Return(container.InspectResponse{}, nil).Once()
+
+	require.NoError(t, e.createVolumesManager())
+	require.NoError(t, e.createPullManager())
+
+	imageConfig := spec.Image{Name: "alpine"}
+	cfgTor := newDefaultContainerConfigurator(e, buildContainerType, imageConfig, []string{"/bin/sh"}, nil)
+	_, err := e.createContainer(buildContainerType, imageConfig, nil, cfgTor)
+	require.NoError(t, err)
 }
 
 func TestDockerBuildContainerNativeStepsRecoveryEnv(t *testing.T) {
@@ -1231,6 +1363,76 @@ func TestDockerBuildContainerNativeStepsRecoveryEnv(t *testing.T) {
 	cfgTor := newDefaultContainerConfigurator(e, buildContainerType, imageConfig, []string{"/bin/sh"}, []string{})
 	_, err := e.createContainer(buildContainerType, imageConfig, []string{}, cfgTor)
 	require.NoError(t, err)
+}
+
+// With proxy_exec the build container's Cmd starts with the bootstrapped
+// helper, so an `sh -c` image entrypoint swallows the helper's arguments the
+// same way it does for native steps. The executor must hand the helper its
+// argv through the environment rather than clearing the image entrypoint.
+func TestDockerBuildContainerProxyExecRecoveryEnv(t *testing.T) {
+	proxyCmd := []string{"/builds/project.tmp/gitlab-runner-helper", "proxy-exec", "sh", "-c", "exec bash"}
+	recovery, err := steps.EncodeRecoveryArgv(proxyCmd[1:])
+	require.NoError(t, err)
+	recoveryEnv := steps.RecoveryEnvVar + "=" + recovery
+
+	tests := map[string]struct {
+		proxyExec       bool
+		cmd             []string
+		imageEntrypoint []string
+		wantRecovery    bool
+	}{
+		"proxy_exec sets recovery argv and keeps job env": {
+			proxyExec:    true,
+			cmd:          proxyCmd,
+			wantRecovery: true,
+		},
+		"proxy_exec keeps a job-supplied image entrypoint": {
+			proxyExec:       true,
+			cmd:             proxyCmd,
+			imageEntrypoint: []string{"/bin/sh", "-c"},
+			wantRecovery:    true,
+		},
+		"proxy_exec with nothing after the helper sets no recovery argv": {
+			proxyExec: true,
+			cmd:       proxyCmd[:1],
+		},
+		"no proxy_exec sets no recovery argv": {
+			proxyExec: false,
+			cmd:       []string{"sh", "-c", "exec bash"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cce := func(t *testing.T, config *container.Config, _ *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, tc.imageEntrypoint, config.Entrypoint, "image entrypoint must pass through untouched")
+				assert.Equal(t, tc.cmd, config.Cmd, "cmd must not be rewritten")
+				assert.Contains(t, config.Env, "PROXY_TEST_VAR=value", "job variables must still reach the build container")
+				if tc.wantRecovery {
+					assert.Contains(t, config.Env, recoveryEnv)
+				} else {
+					for _, env := range config.Env {
+						assert.NotContains(t, env, steps.RecoveryEnvVar)
+					}
+				}
+			}
+
+			c, e := prepareTestDockerConfiguration(t, &common.DockerConfig{}, cce, "alpine", "alpine:latest")
+			c.On("ContainerInspect", mock.Anything, "abc").
+				Return(container.InspectResponse{}, nil).Once()
+
+			e.Config.ProxyExec = &tc.proxyExec
+			e.Build.Variables = append(e.Build.Variables, spec.Variable{Key: "PROXY_TEST_VAR", Value: "value"})
+
+			require.NoError(t, e.createVolumesManager())
+			require.NoError(t, e.createPullManager())
+
+			imageConfig := spec.Image{Name: "alpine", Entrypoint: tc.imageEntrypoint}
+			cfgTor := newDefaultContainerConfigurator(e, buildContainerType, imageConfig, tc.cmd, []string{})
+			_, err := e.createContainer(buildContainerType, imageConfig, []string{}, cfgTor)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestDockerCgroupParentSetting(t *testing.T) {
@@ -1913,10 +2115,12 @@ func TestDockerCreateNetwork(t *testing.T) {
 	testErr := errors.New("test-err")
 
 	tests := map[string]networksTestCase{
+		// e.g. Prepare failed to connect to the docker daemon before creating it:
+		// no network was created, so cleanup has nothing to report (#39145)
 		"networks manager not created": {
 			networkPerBuild:    "false",
 			expectedBuildError: errNetworksManagerUndefined,
-			expectedCleanError: errNetworksManagerUndefined,
+			expectedCleanError: nil,
 		},
 		"network not created": {
 			createNetworkManager: true,
@@ -2469,62 +2673,6 @@ func createFakePrebuiltImages(t *testing.T, architecture string) {
 	}
 }
 
-func TestGetUIDandGID(t *testing.T) {
-	ctx := t.Context()
-	testContainerID := "test-ID"
-	testImageSHA := "test-SHA"
-	testUID := 456
-	testGID := 789
-
-	tests := map[string]struct {
-		mockInspect   func(t *testing.T, i *user.MockInspect)
-		expectedError error
-	}{
-		"UID check returns error": {
-			mockInspect: func(t *testing.T, i *user.MockInspect) {
-				i.On("UID", ctx, testContainerID).Return(0, assert.AnError).Once()
-			},
-			expectedError: assert.AnError,
-		},
-		"UID check succeeds, GID check returns error": {
-			mockInspect: func(t *testing.T, i *user.MockInspect) {
-				i.On("UID", ctx, testContainerID).Return(testUID, nil).Once()
-				i.On("GID", ctx, testContainerID).Return(0, assert.AnError).Once()
-			},
-			expectedError: assert.AnError,
-		},
-		"both checks succeed": {
-			mockInspect: func(t *testing.T, i *user.MockInspect) {
-				i.On("UID", ctx, testContainerID).Return(testUID, nil).Once()
-				i.On("GID", ctx, testContainerID).Return(testGID, nil).Once()
-			},
-			expectedError: nil,
-		},
-	}
-
-	for tn, tt := range tests {
-		t.Run(tn, func(t *testing.T) {
-			inspectMock := user.NewMockInspect(t)
-
-			tt.mockInspect(t, inspectMock)
-
-			log, _ := logrustest.NewNullLogger()
-			uid, gid, err := getUIDandGID(ctx, log, inspectMock, testContainerID, testImageSHA)
-
-			if tt.expectedError != nil {
-				assert.Equal(t, 0, uid)
-				assert.Equal(t, 0, gid)
-				assert.ErrorIs(t, err, tt.expectedError)
-				return
-			}
-
-			assert.NoError(t, err)
-			assert.Equal(t, testUID, uid)
-			assert.Equal(t, testGID, gid)
-		})
-	}
-}
-
 func TestExpandingDockerImageWithImagePullPolicyAlways(t *testing.T) {
 	dockerConfig := &common.DockerConfig{
 		Memory: "42m",
@@ -2750,6 +2898,142 @@ func TestExpandingVolumeDestination(t *testing.T) {
 		"/host:/tmp/foo/$",
 	}
 	assert.ElementsMatch(t, expectedBinds, executor.volumesManager.Binds())
+}
+
+func TestUserProbeContainerConfiguratorContainerConfig(t *testing.T) {
+	tests := map[string]struct {
+		runnerUser   string
+		jobUser      spec.StringOrInt64
+		allowedUsers []string
+		wantUser     string
+		wantErr      bool
+	}{
+		"runner user takes precedence": {
+			runnerUser: "1000:1000",
+			jobUser:    "2000:2000",
+			wantUser:   "1000:1000",
+		},
+		"job user is used when runner user is empty": {
+			jobUser:  "2000:2000",
+			wantUser: "2000:2000",
+		},
+		"empty user is allowed": {
+			wantUser: "",
+		},
+		"disallowed runner user returns error": {
+			runnerUser:   "1000:1000",
+			allowedUsers: []string{"2000:2000"},
+			wantErr:      true,
+		},
+		"disallowed job user returns error": {
+			jobUser:      "2000:2000",
+			allowedUsers: []string{"1000:1000"},
+			wantErr:      true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dockerConfig := &common.DockerConfig{
+				User:         tt.runnerUser,
+				AllowedUsers: tt.allowedUsers,
+			}
+
+			_, e := createExecutorForTestDockerConfiguration(t, dockerConfig, nil)
+
+			imageConfig := spec.Image{
+				Name: "alpine",
+				ExecutorOptions: spec.ImageExecutorOptions{
+					Docker: spec.ImageDockerOptions{
+						User: tt.jobUser,
+					},
+				},
+			}
+
+			configurator := newUserProbeContainerConfigurator(e, imageConfig)
+			config, err := configurator.ContainerConfig(&image.InspectResponse{ID: "123"})
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, config)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			assert.Equal(t, tt.wantUser, config.User)
+			assert.Equal(t, []string{"id"}, config.Entrypoint)
+			assert.Empty(t, config.Cmd)
+			assert.Nil(t, config.Env)
+		})
+	}
+}
+
+func TestGetBuildContainerUserDisallowedUserIsConfigurationError(t *testing.T) {
+	tests := map[string]struct {
+		runnerUser   string
+		jobUser      spec.StringOrInt64
+		allowedUsers []string
+		wantUser     string
+		wantErrMsg   string
+	}{
+		"disallowed runner user": {
+			runnerUser:   "baba",
+			allowedUsers: []string{"yaga"},
+			wantErrMsg:   `user "baba" is not an allowed user: [yaga]`,
+		},
+		"disallowed job user": {
+			jobUser:      "baba",
+			allowedUsers: []string{"yaga"},
+			wantErrMsg:   `user "baba" is not an allowed user: [yaga]`,
+		},
+		"allowed runner user": {
+			runnerUser:   "baba",
+			allowedUsers: []string{"baba"},
+			wantUser:     "baba",
+		},
+		"allowed job user": {
+			jobUser:      "baba",
+			allowedUsers: []string{"baba"},
+			wantUser:     "baba",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dockerConfig := &common.DockerConfig{
+				User:         tt.runnerUser,
+				AllowedUsers: tt.allowedUsers,
+			}
+
+			_, e := createExecutorForTestDockerConfiguration(t, dockerConfig, nil)
+
+			imageConfig := spec.Image{
+				Name: "alpine",
+				ExecutorOptions: spec.ImageExecutorOptions{
+					Docker: spec.ImageDockerOptions{
+						User: tt.jobUser,
+					},
+				},
+			}
+
+			user, err := e.getBuildContainerUser(imageConfig)
+
+			if tt.wantErrMsg == "" {
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantUser, user)
+				return
+			}
+
+			require.Error(t, err)
+			assert.Empty(t, user)
+
+			var buildErr *common.BuildError
+			require.ErrorAs(t, err, &buildErr)
+			assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+			assert.Equal(t, tt.wantErrMsg, err.Error())
+		})
+	}
 }
 
 func TestDockerImageWithUser(t *testing.T) {
@@ -3529,6 +3813,7 @@ func TestProcessSecurityOpt(t *testing.T) {
 		securityOpts  []string
 		expectedOpts  []string
 		expectedError string
+		isPodman      bool
 	}{
 		"empty security opts": {
 			securityOpts: []string{},
@@ -3562,6 +3847,16 @@ func TestProcessSecurityOpt(t *testing.T) {
 			securityOpts: []string{fmt.Sprintf("seccomp=%s", seccompProfilePath)},
 			expectedOpts: []string{fmt.Sprintf("seccomp=%s", seccompProfile)},
 		},
+		"seccomp profile path is passed through verbatim for podman": {
+			securityOpts: []string{fmt.Sprintf("seccomp=%s", seccompProfilePath)},
+			expectedOpts: []string{fmt.Sprintf("seccomp=%s", seccompProfilePath)},
+			isPodman:     true,
+		},
+		"podman with non-existent path passes path through": {
+			securityOpts: []string{"seccomp=/nonexistent/profile.json"},
+			expectedOpts: []string{"seccomp=/nonexistent/profile.json"},
+			isPodman:     true,
+		},
 		"mixed security options": {
 			securityOpts: []string{
 				"apparmor=unconfined",
@@ -3587,6 +3882,7 @@ func TestProcessSecurityOpt(t *testing.T) {
 				AbstractExecutor: executors.AbstractExecutor{
 					BuildLogger: buildlogger.New(nil, logger.WithField("test", t.Name()), buildlogger.Options{}),
 				},
+				isPodman: tt.isPodman,
 			}
 
 			result, err := e.processSecurityOpt(tt.securityOpts)
@@ -3599,6 +3895,51 @@ func TestProcessSecurityOpt(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedOpts, result)
+		})
+	}
+}
+
+func TestIsPodmanRuntime(t *testing.T) {
+	tests := map[string]struct {
+		version  client.ServerVersionResult
+		expected bool
+	}{
+		"Docker Engine payload": {
+			version: client.ServerVersionResult{
+				Version: "20.10.12",
+				Components: []system.ComponentVersion{
+					{Name: "Engine", Version: "20.10.12"},
+				},
+			},
+			expected: false,
+		},
+		"Podman version payload": {
+			version: client.ServerVersionResult{
+				Version: "4.5.0-podman",
+			},
+			expected: true,
+		},
+		"Podman component payload": {
+			version: client.ServerVersionResult{
+				Version: "4.5.0",
+				Components: []system.ComponentVersion{
+					{Name: "Podman Engine", Version: "4.5.0"},
+				},
+			},
+			expected: true,
+		},
+		"empty components": {
+			version: client.ServerVersionResult{
+				Version:    "20.10.12",
+				Components: []system.ComponentVersion{},
+			},
+			expected: false,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, isPodmanRuntime(tc.version))
 		})
 	}
 }
@@ -3766,7 +4107,13 @@ func TestResumeDependencies(t *testing.T) {
 		"1/system-id/build-container-id=build-cid&helper-id=helper-cid&service-ids=svc-a"
 
 	buildInspect := container.InspectResponse{
-		ID:         "build-cid",
+		ID: "build-cid",
+		Config: &container.Config{
+			Labels: map[string]string{
+				common.RuntimeEnvironmentRunnerIDLabel:  "0",
+				common.RuntimeEnvironmentExpiresAtLabel: common.FormatRuntimeEnvironmentExpiry(time.Now().Add(time.Hour)),
+			},
+		},
 		HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(network.NetworkDefault)},
 		Mounts: []container.MountPoint{
 			{Type: mount.TypeVolume, Name: "vol-x", Source: "/var/lib/docker/volumes/vol-x/_data", Destination: "/builds"},
@@ -3782,13 +4129,15 @@ func TestResumeDependencies(t *testing.T) {
 			},
 		},
 		Config: &container.Config{
+			Labels:       runnerOwnedLabels(),
 			ExposedPorts: network.PortSet{network.MustParsePort("80/tcp"): {}},
 		},
 	}
 
 	c.On("ContainerInspect", mock.Anything, "build-cid").Return(buildInspect, nil).Once()
 	c.On("ContainerInspect", mock.Anything, "helper-cid").Return(container.InspectResponse{
-		ID: "helper-cid",
+		ID:     "helper-cid",
+		Config: &container.Config{Labels: runnerOwnedLabels()},
 	}, nil).Once()
 	c.On("VolumeInspect", mock.Anything, "vol-x").Return(volume.Volume{Name: "vol-x"}, nil).Once()
 	c.On("ContainerInspect", mock.Anything, "svc-a").Return(svcInspect, nil)
@@ -3826,7 +4175,9 @@ func TestResumeDependencies_buildContainerNotFound(t *testing.T) {
 		Return(container.InspectResponse{}, errdefs.ErrNotFound).Once()
 
 	err := e.resumeDependencies()
-	require.EqualError(t, err, "build container missing-cid not found: not found")
+	require.ErrorIs(t, err, common.ErrRuntimeEnvironmentUnavailable)
+	assert.EqualError(t, err, "runtime environment unavailable: build container missing-cid not found: not found")
+	assert.True(t, e.releaseOnCleanup, "a lost environment is released on cleanup")
 }
 
 func TestResumeDependencies_helperNotFound(t *testing.T) {
@@ -3844,6 +4195,7 @@ func TestResumeDependencies_helperNotFound(t *testing.T) {
 
 	buildInspect := container.InspectResponse{
 		ID:         "build-cid",
+		Config:     &container.Config{Labels: runnerOwnedLabels()},
 		HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(network.NetworkDefault)},
 	}
 	c.On("ContainerInspect", mock.Anything, "build-cid").Return(buildInspect, nil).Once()
@@ -3851,7 +4203,9 @@ func TestResumeDependencies_helperNotFound(t *testing.T) {
 		Return(container.InspectResponse{}, errdefs.ErrNotFound).Once()
 
 	err := e.resumeDependencies()
-	require.EqualError(t, err, "helper container missing-helper not found: not found")
+	require.ErrorIs(t, err, common.ErrRuntimeEnvironmentUnavailable)
+	assert.EqualError(t, err, "runtime environment unavailable: helper container missing-helper not found: not found")
+	assert.True(t, e.releaseOnCleanup, "a lost environment is released on cleanup")
 }
 
 func TestResumeDependencies_serviceNotFound(t *testing.T) {
@@ -3869,17 +4223,21 @@ func TestResumeDependencies_serviceNotFound(t *testing.T) {
 
 	buildInspect := container.InspectResponse{
 		ID:         "build-cid",
+		Config:     &container.Config{Labels: runnerOwnedLabels()},
 		HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(network.NetworkDefault)},
 	}
 	c.On("ContainerInspect", mock.Anything, "build-cid").Return(buildInspect, nil).Once()
 	c.On("ContainerInspect", mock.Anything, "helper-cid").Return(container.InspectResponse{
-		ID: "helper-cid",
+		ID:     "helper-cid",
+		Config: &container.Config{Labels: runnerOwnedLabels()},
 	}, nil).Once()
 	c.On("ContainerInspect", mock.Anything, "svc-missing").
 		Return(container.InspectResponse{}, errdefs.ErrNotFound).Once()
 
 	err := e.resumeDependencies()
-	require.EqualError(t, err, "service container svc-missing not found: not found")
+	require.ErrorIs(t, err, common.ErrRuntimeEnvironmentUnavailable)
+	assert.EqualError(t, err, "runtime environment unavailable: service container svc-missing not found: not found")
+	assert.True(t, e.releaseOnCleanup, "a lost environment is released on cleanup")
 }
 
 func TestResumeDependencies_serviceStartFails(t *testing.T) {
@@ -3896,16 +4254,24 @@ func TestResumeDependencies_serviceStartFails(t *testing.T) {
 		"1/system-id/build-container-id=build-cid&helper-id=helper-cid&service-ids=svc-broken"
 
 	buildInspect := container.InspectResponse{
-		ID:         "build-cid",
+		ID: "build-cid",
+		Config: &container.Config{
+			Labels: map[string]string{
+				common.RuntimeEnvironmentRunnerIDLabel:  "0",
+				common.RuntimeEnvironmentExpiresAtLabel: common.FormatRuntimeEnvironmentExpiry(time.Now().Add(time.Hour)),
+			},
+		},
 		HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(network.NetworkDefault)},
 	}
 	c.On("ContainerInspect", mock.Anything, "build-cid").Return(buildInspect, nil).Once()
 	c.On("ContainerInspect", mock.Anything, "helper-cid").Return(container.InspectResponse{
-		ID: "helper-cid",
+		ID:     "helper-cid",
+		Config: &container.Config{Labels: runnerOwnedLabels()},
 	}, nil).Once()
 	c.On("ContainerInspect", mock.Anything, "svc-broken").
 		Return(container.InspectResponse{
-			ID: "svc-broken",
+			ID:     "svc-broken",
+			Config: &container.Config{Labels: runnerOwnedLabels()},
 		}, nil).Once()
 	c.On("ContainerStart", mock.Anything, "svc-broken", client.ContainerStartOptions{}).
 		Return(errors.New("daemon error: cannot start")).Once()
@@ -3916,18 +4282,40 @@ func TestResumeDependencies_serviceStartFails(t *testing.T) {
 
 func TestDisconnectNetwork(t *testing.T) {
 	tests := map[string]struct {
+		osType            string
 		containerID       string
 		networkContainers map[string]network.EndpointResource
 		expectDisconnect  bool
 	}{
-		"match by container ID": {
+		// Matching a container by ID is Windows-only: on Linux it would
+		// force-disconnect already-exited containers and trip
+		// https://github.com/containers/podman/issues/30106.
+		"match by container ID on windows": {
+			osType:      osTypeWindows,
 			containerID: "abc123",
 			networkContainers: map[string]network.EndpointResource{
 				"abc123": {Name: "my-container"},
 			},
 			expectDisconnect: true,
 		},
-		"match by container name": {
+		"match by container ID on linux is skipped": {
+			osType:      osTypeLinux,
+			containerID: "abc123",
+			networkContainers: map[string]network.EndpointResource{
+				"abc123": {Name: "my-container"},
+			},
+			expectDisconnect: false,
+		},
+		"match by container name on linux": {
+			osType:      osTypeLinux,
+			containerID: "my-container",
+			networkContainers: map[string]network.EndpointResource{
+				"abc123": {Name: "my-container"},
+			},
+			expectDisconnect: true,
+		},
+		"match by container name on windows": {
+			osType:      osTypeWindows,
 			containerID: "my-container",
 			networkContainers: map[string]network.EndpointResource{
 				"abc123": {Name: "my-container"},
@@ -3935,6 +4323,7 @@ func TestDisconnectNetwork(t *testing.T) {
 			expectDisconnect: true,
 		},
 		"no match": {
+			osType:      osTypeLinux,
 			containerID: "xyz789",
 			networkContainers: map[string]network.EndpointResource{
 				"abc123": {Name: "my-container"},
@@ -3948,6 +4337,7 @@ func TestDisconnectNetwork(t *testing.T) {
 			c := docker.NewMockClient(t)
 			e := executorWithMockClient(c)
 			require.NoError(t, e.dockerConnector.Connect(t.Context(), common.ExecutorPrepareOptions{}, e))
+			e.info.OSType = tc.osType
 			e.BuildLogger = buildlogger.New(nil, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 
 			netList := []network.Summary{
@@ -3988,6 +4378,8 @@ func TestDisconnectNetwork_DisconnectError(t *testing.T) {
 	c := docker.NewMockClient(t)
 	e := executorWithMockClient(c)
 	require.NoError(t, e.dockerConnector.Connect(t.Context(), common.ExecutorPrepareOptions{}, e))
+	// Match by container ID only happens on Windows.
+	e.info.OSType = osTypeWindows
 	e.BuildLogger = buildlogger.New(nil, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 
 	netList := []network.Summary{
@@ -4070,7 +4462,7 @@ func TestNetworkConfigLegacyMacAddressWarning(t *testing.T) {
 	t.Run("pre-1.44 with mac_address configured warns", func(t *testing.T) {
 		e, buffer := newExecutorWithMacAddress(t, "1.43", "92:d0:c6:0a:29:33")
 
-		_, err := e.networkConfig(nil)
+		_, err := e.networkConfig(nil, e.Config.Docker.MacAddress)
 		require.NoError(t, err)
 		assert.Contains(t, buffer.String(), "mac_address is configured")
 	})
@@ -4078,7 +4470,15 @@ func TestNetworkConfigLegacyMacAddressWarning(t *testing.T) {
 	t.Run("pre-1.44 without mac_address does not warn", func(t *testing.T) {
 		e, buffer := newExecutorWithMacAddress(t, "1.43", "")
 
-		_, err := e.networkConfig(nil)
+		_, err := e.networkConfig(nil, e.Config.Docker.MacAddress)
+		require.NoError(t, err)
+		assert.NotContains(t, buffer.String(), "mac_address is configured")
+	})
+
+	t.Run("pre-1.44 service does not warn", func(t *testing.T) {
+		e, buffer := newExecutorWithMacAddress(t, "1.43", "92:d0:c6:0a:29:33")
+
+		_, err := e.networkConfig(nil, "")
 		require.NoError(t, err)
 		assert.NotContains(t, buffer.String(), "mac_address is configured")
 	})
@@ -4086,10 +4486,386 @@ func TestNetworkConfigLegacyMacAddressWarning(t *testing.T) {
 	t.Run("1.44 and later with mac_address does not warn since it is applied", func(t *testing.T) {
 		e, buffer := newExecutorWithMacAddress(t, "1.44", "92:d0:c6:0a:29:33")
 
-		_, err := e.networkConfig(nil)
+		_, err := e.networkConfig(nil, e.Config.Docker.MacAddress)
 		require.NoError(t, err)
 		assert.NotContains(t, buffer.String(), "mac_address is configured")
 	})
+}
+
+func TestPrepareHelperImage_FlavorWarning(t *testing.T) {
+	const flavorWarning = "The alpine3.21 helper image flavor is no longer published"
+
+	tests := map[string]struct {
+		info        system.Info
+		helperImage string
+		wantWarning bool
+	}{
+		"linux warns": {
+			info:        system.Info{OSType: helperimage.OSTypeLinux, Architecture: "amd64"},
+			wantWarning: true,
+		},
+		"windows does not warn": {
+			info: system.Info{
+				OSType:        helperimage.OSTypeWindows,
+				KernelVersion: "10.0 26100 (26100.1.amd64fre.ge_release.240331-1435)",
+			},
+		},
+		"helper_image does not warn": {
+			info:        system.Info{OSType: helperimage.OSTypeLinux, Architecture: "amd64"},
+			helperImage: "registry.example.com/helper:custom",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			e := &executor{}
+			e.Build = &common.Build{}
+			e.info = tc.info
+			e.Config.Docker = &common.DockerConfig{HelperImageFlavor: "alpine3.21", HelperImage: tc.helperImage}
+			e.BuildLogger = buildlogger.New(&common.Trace{Writer: &buf}, logrus.NewEntry(logrus.New()), buildlogger.Options{})
+
+			_, err := e.prepareHelperImage()
+			require.NoError(t, err)
+
+			if tc.wantWarning {
+				assert.Contains(t, buf.String(), flavorWarning)
+			} else {
+				assert.NotContains(t, buf.String(), flavorWarning)
+			}
+		})
+	}
+}
+
+// TestPlatformForImage guards against https://gitlab.com/gitlab-org/gitlab-runner/-/issues/38514:
+// a requested platform being silently dropped when the image tag resolves to
+// a different one.
+func TestPlatformForImage(t *testing.T) {
+	newExecutorWithBuffer := func(t *testing.T) (*executor, *bytes.Buffer) {
+		buffer := new(bytes.Buffer)
+		logger, _ := logrustest.NewNullLogger()
+
+		e := &executor{}
+		e.AbstractExecutor.BuildLogger = buildlogger.New(
+			&common.Trace{Writer: buffer}, logger.WithField("test", t.Name()), buildlogger.Options{},
+		)
+
+		return e, buffer
+	}
+
+	// A bare architecture takes its OS from the host (normalized to linux on
+	// hosts that aren't a container OS, e.g. macOS), so this expects windows
+	// on a Windows host. Neither request may log anything: platformForImage
+	// leaves the normalization warning to the pull manager.
+	bareArchOS := "linux"
+	if runtime.GOOS == helperimage.OSTypeWindows {
+		bareArchOS = helperimage.OSTypeWindows
+	}
+
+	for name, tc := range map[string]struct {
+		requested  string
+		expectedOS string
+	}{
+		"mixed-case request resolves to the inspected platform": {
+			requested:  "Linux/ARM64",
+			expectedOS: "linux",
+		},
+		"bare architecture request resolves to the inspected platform": {
+			requested:  "arm64",
+			expectedOS: bareArchOS,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, buffer := newExecutorWithBuffer(t)
+
+			platform := e.platformForImage(
+				&image.InspectResponse{Architecture: "arm64", Os: tc.expectedOS},
+				spec.ImageDockerOptions{Platform: tc.requested},
+			)
+
+			require.NotNil(t, platform)
+			assert.Equal(t, "arm64", platform.Architecture)
+			assert.Equal(t, tc.expectedOS, platform.OS)
+			assert.Empty(t, buffer.String())
+		})
+	}
+
+	t.Run("arm64/v8 request matches an image that records no variant", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "arm64", Os: "linux"},
+			spec.ImageDockerOptions{Platform: "linux/arm64/v8"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "v8", platform.Variant)
+		assert.Empty(t, buffer.String())
+	})
+
+	t.Run("no platform requested returns nil", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "arm64", Os: "linux"},
+			spec.ImageDockerOptions{},
+		)
+
+		assert.Nil(t, platform)
+		assert.Empty(t, buffer.String())
+	})
+
+	t.Run("nil image returns nil", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(nil, spec.ImageDockerOptions{Platform: "linux/amd64"})
+
+		assert.Nil(t, platform)
+		assert.Empty(t, buffer.String())
+	})
+
+	t.Run("requested platform matches the platform resolved by image inspection: no warning", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "amd64", Os: "linux"},
+			spec.ImageDockerOptions{Platform: "linux/amd64"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "amd64", platform.Architecture)
+		assert.Equal(t, "linux", platform.OS)
+		assert.Empty(t, buffer.String())
+	})
+
+	t.Run("requested platform differs from the platform resolved by image inspection: requests what was asked for and warns", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "arm64", Os: "linux"},
+			spec.ImageDockerOptions{Platform: "linux/amd64"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "amd64", platform.Architecture)
+		assert.Equal(t, "linux", platform.OS)
+		assert.Contains(t, buffer.String(), "Requested platform")
+		assert.Contains(t, buffer.String(), "does not match")
+	})
+
+	t.Run("platform details left implicit by the request are taken from image inspection", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{
+				Architecture: "amd64",
+				Os:           "windows",
+				OsVersion:    "10.0.17763.1234",
+			},
+			spec.ImageDockerOptions{Platform: "windows/amd64"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "amd64", platform.Architecture)
+		assert.Equal(t, "windows", platform.OS)
+		assert.Equal(t, "10.0.17763.1234", platform.OSVersion)
+		assert.Empty(t, buffer.String())
+	})
+
+	t.Run("variant left implicit by the request is taken from image inspection", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "arm", Os: "linux", Variant: "v7"},
+			spec.ImageDockerOptions{Platform: "linux/arm"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "arm", platform.Architecture)
+		assert.Equal(t, "linux", platform.OS)
+		assert.Equal(t, "v7", platform.Variant)
+		assert.Empty(t, buffer.String())
+	})
+
+	// v7 is the default arm variant, so the case above can't tell whether
+	// "linux/arm" was left without a variant or was given v7.
+	t.Run("non-default variant left implicit by the request is taken from image inspection", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "arm", Os: "linux", Variant: "v6"},
+			spec.ImageDockerOptions{Platform: "linux/arm"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "arm", platform.Architecture)
+		assert.Equal(t, "linux", platform.OS)
+		assert.Equal(t, "v6", platform.Variant)
+		assert.Empty(t, buffer.String())
+	})
+
+	t.Run("variant left implicit by the request is taken from the image descriptor", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{
+				Architecture: "arm",
+				Os:           "linux",
+				Descriptor: &v1.Descriptor{
+					Platform: &v1.Platform{OS: "linux", Architecture: "arm", Variant: "v6"},
+				},
+			},
+			spec.ImageDockerOptions{Platform: "linux/arm"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "v6", platform.Variant)
+		assert.Empty(t, buffer.String())
+	})
+
+	t.Run("requested variant differs from the one resolved by image inspection: keeps the requested one and warns", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "arm", Os: "linux", Variant: "v7"},
+			spec.ImageDockerOptions{Platform: "linux/arm/v6"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "arm", platform.Architecture)
+		assert.Equal(t, "linux", platform.OS)
+		assert.Equal(t, "v6", platform.Variant)
+		assert.Contains(t, buffer.String(), "does not match")
+	})
+
+	t.Run("requested OS version differs from the one resolved by image inspection: keeps the requested one and warns", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{
+				Architecture: "amd64",
+				Os:           "windows",
+				OsVersion:    "10.0.17763.1234",
+			},
+			spec.ImageDockerOptions{Platform: "windows(10.0.20348.5678)/amd64"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "amd64", platform.Architecture)
+		assert.Equal(t, "windows", platform.OS)
+		assert.Equal(t, "10.0.20348.5678", platform.OSVersion)
+		assert.Contains(t, buffer.String(), "does not match")
+	})
+
+	t.Run("mismatched platform does not inherit the inspected image's OS version", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{
+				Architecture: "arm64",
+				Os:           "windows",
+				OsVersion:    "10.0.17763.1234",
+				Variant:      "v8",
+			},
+			spec.ImageDockerOptions{Platform: "windows/amd64"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "amd64", platform.Architecture)
+		assert.Equal(t, "windows", platform.OS)
+		assert.Empty(t, platform.OSVersion)
+		assert.Empty(t, platform.Variant)
+		assert.Contains(t, buffer.String(), "does not match")
+	})
+
+	t.Run("normalized platform OS is not warned about again", func(t *testing.T) {
+		e, buffer := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "arm64", Os: "linux"},
+			spec.ImageDockerOptions{Platform: "darwin/arm64"},
+		)
+
+		require.NotNil(t, platform)
+		assert.Equal(t, "linux", platform.OS)
+		assert.Equal(t, "arm64", platform.Architecture)
+		assert.Empty(t, buffer.String())
+	})
+
+	// Unreachable in a job, since the pull manager fails it on an unparsable
+	// platform first, but must not request the inspected platform instead.
+	t.Run("malformed platform returns nil", func(t *testing.T) {
+		e, _ := newExecutorWithBuffer(t)
+
+		platform := e.platformForImage(
+			&image.InspectResponse{Architecture: "arm64", Os: "linux"},
+			spec.ImageDockerOptions{Platform: "linux/amd64/v8/extra"},
+		)
+
+		assert.Nil(t, platform)
+	})
+}
+
+// TestCreateContainerPassesRequestedPlatform complements TestPlatformForImage,
+// which only covers the returned value: here the platform the job asked for
+// must actually reach the daemon, even though image inspection resolved the
+// tag to a different one. Without the fix ContainerCreate gets amd64.
+func TestCreateContainerPassesRequestedPlatform(t *testing.T) {
+	tests := map[string]struct {
+		platform  string
+		variables spec.Variables
+	}{
+		"literal platform": {
+			platform: "linux/arm64",
+		},
+		// The platform must be expanded as it is for the pull; unexpanded,
+		// it fails to parse and never reaches ContainerCreate.
+		"platform from a variable": {
+			platform:  "${PLATFORM}",
+			variables: spec.Variables{{Key: "PLATFORM", Value: "linux/arm64"}},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			c, e := createExecutorForTestDockerConfiguration(t, &common.DockerConfig{}, nil)
+			e.Build.Variables = append(e.Build.Variables, tc.variables...)
+
+			c.On("ImageInspectWithRaw", mock.Anything, "alpine", mock.Anything).
+				Return(image.InspectResponse{
+					ID:           "123",
+					Os:           "linux",
+					Architecture: "amd64",
+					RepoDigests:  []string{"alpine@sha256:abc"},
+				}, []byte{}, nil).Twice()
+			c.On("ImagePullBlocking", mock.Anything, "alpine:latest", mock.Anything).
+				Return(nil).Once()
+			c.On("NetworkList", mock.Anything, mock.Anything).
+				Return([]network.Summary{}, nil).Once()
+			c.On("ContainerRemove", mock.Anything, mock.Anything, mock.Anything).
+				Return(nil).Once()
+			c.On("ContainerInspect", mock.Anything, "abc").
+				Return(container.InspectResponse{}, nil).Once()
+
+			require.NoError(t, e.createVolumesManager())
+			require.NoError(t, e.createPullManager())
+
+			imageConfig := spec.Image{
+				Name: "alpine",
+				ExecutorOptions: spec.ImageExecutorOptions{
+					Docker: spec.ImageDockerOptions{Platform: tc.platform},
+				},
+			}
+			cfgTor := newDefaultContainerConfigurator(e, buildContainerType, imageConfig, []string{"/bin/sh"}, []string{})
+
+			_, err := e.createContainer(buildContainerType, imageConfig, []string{}, cfgTor)
+			require.NoError(t, err)
+
+			require.NotNil(t, c.createdPlatform, "ContainerCreate must receive a platform")
+			assert.Equal(t, "linux", c.createdPlatform.OS)
+			assert.Equal(t, "arm64", c.createdPlatform.Architecture)
+		})
+	}
 }
 
 func TestIsContainerNotRunning(t *testing.T) {
@@ -4129,4 +4905,672 @@ func TestShouldIgnoreDockerError(t *testing.T) {
 			assert.Equal(t, tc.want, shouldIgnoreDockerError(tc.err, preds...))
 		})
 	}
+}
+
+// fakeAcquisitionKeyer stands in for the autoscaler's acquisitionRef.
+type fakeAcquisitionKeyer struct{ key string }
+
+func (f fakeAcquisitionKeyer) AcquisitionKey() string { return f.key }
+
+func setRunnerFF(cfg *common.RunnerConfig) {
+	if cfg.FeatureFlags == nil {
+		cfg.FeatureFlags = map[string]bool{}
+	}
+	cfg.FeatureFlags[featureflags.SuspendableEnvironments] = true
+}
+
+func TestCheckSuspendResumeGuards(t *testing.T) {
+	vmIsolation := &common.AutoscalerConfig{VMIsolation: common.VMIsolation{Enabled: true}}
+
+	tests := map[string]struct {
+		plainDocker    bool // no acquisition key
+		resume         bool // a runtime environment key instead of SuspendOnSuccess
+		runnerFFOff    bool
+		id             int64
+		autoscaler     *common.AutoscalerConfig
+		dialStdioCIOff bool
+		wantErr        string
+	}{
+		"plain docker suspend":                       {plainDocker: true, id: 42, wantErr: "requires the docker-autoscaler executor"},
+		"plain docker resume":                        {plainDocker: true, resume: true, id: 42, wantErr: "requires the docker-autoscaler executor"},
+		"vm_isolation suspend":                       {id: 42, autoscaler: vmIsolation, wantErr: "not supported with vm_isolation"},
+		"vm_isolation resume":                        {resume: true, runnerFFOff: true, id: 42, autoscaler: vmIsolation, wantErr: "not supported with vm_isolation"},
+		"autoscaler without vm_isolation":            {id: 42, autoscaler: &common.AutoscalerConfig{}},
+		"runner-level FF off, CI variable on":        {runnerFFOff: true, id: 42, wantErr: "FF_SUSPENDABLE_ENVIRONMENTS"},
+		"resume skips the suspend-only guards":       {resume: true, runnerFFOff: true},
+		"zero runner ID":                             {wantErr: "positive runner registration ID"},
+		"dial-stdio disabled only by CI variable":    {id: 42, dialStdioCIOff: true, wantErr: "FF_USE_DOCKER_AUTOSCALER_DIAL_STDIO"},
+		"resume, dial-stdio disabled only by CI var": {resume: true, runnerFFOff: true, dialStdioCIOff: true, wantErr: "FF_USE_DOCKER_AUTOSCALER_DIAL_STDIO"},
+		"all guards pass":                            {id: 42},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := &common.RunnerConfig{}
+			cfg.ID = tc.id
+			cfg.Autoscaler = tc.autoscaler
+			if !tc.runnerFFOff {
+				setRunnerFF(cfg)
+			}
+
+			build := &common.Build{Runner: cfg}
+			if !tc.plainDocker {
+				build.ExecutorData = fakeAcquisitionKeyer{key: "acq-key"}
+			}
+			build.Variables = append(build.Variables, spec.Variable{Key: featureflags.SuspendableEnvironments, Value: "true"})
+			if tc.dialStdioCIOff {
+				build.Variables = append(build.Variables, spec.Variable{Key: featureflags.UseDockerAutoscalerDialStdio, Value: "false"})
+			}
+			if tc.resume {
+				build.Job.SuspendOptions.RuntimeEnvironmentKey = "1/sys/acquisition-key=k"
+			} else {
+				build.Job.SuspendOptions.SuspendOnSuccess = true
+			}
+
+			err := (&executor{}).checkSuspendResumeGuards(common.ExecutorPrepareOptions{Build: build, Config: cfg})
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			var buildErr *common.BuildError
+			require.ErrorAs(t, err, &buildErr)
+			assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+			assert.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// A job the guards refuse must not dial the instance first: under
+// vm_isolation, connecting boots a VM that Cleanup then tears down.
+func TestPrepare_GuardsRunBeforeConnect(t *testing.T) {
+	connected := false
+	e := &executor{
+		dockerConnector: func(context.Context, common.ExecutorPrepareOptions, *executor) error {
+			connected = true
+			return nil
+		},
+	}
+
+	cfg := &common.RunnerConfig{RunnerSettings: common.RunnerSettings{Docker: &common.DockerConfig{}}}
+	setRunnerFF(cfg)
+	build := &common.Build{Runner: cfg}
+	build.Job.SuspendOptions.SuspendOnSuccess = true // no acquisition key: refused
+
+	err := e.Prepare(common.ExecutorPrepareOptions{Config: cfg, Build: build, Context: t.Context()})
+
+	var buildErr *common.BuildError
+	require.ErrorAs(t, err, &buildErr)
+	assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+	assert.False(t, connected, "a refused job must not connect")
+}
+
+func TestPrepareContainerLabels_EnvLabels(t *testing.T) {
+	const acqKey = "env-label-test-key"
+
+	tests := map[string]struct {
+		ffOn          bool
+		keySet        bool
+		suspend       bool
+		resume        bool
+		wantEnvLabels bool
+	}{
+		"FF on, key set, suspend → env labels present":   {ffOn: true, keySet: true, suspend: true, wantEnvLabels: true},
+		"FF on, key set, resume → env labels present":    {ffOn: true, keySet: true, resume: true, wantEnvLabels: true},
+		"FF on, key set, plain job → env labels absent":  {ffOn: true, keySet: true},
+		"FF off, key set, suspend → env labels absent":   {keySet: true, suspend: true},
+		"FF on, key empty, suspend → env labels absent":  {ffOn: true, suspend: true},
+		"FF off, key empty, suspend → env labels absent": {suspend: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			c := docker.NewMockClient(t)
+			e := newTestExecutor(t, c)
+
+			if tc.ffOn {
+				setRunnerFF(&e.Config)
+			}
+			// a fresh build, so its cached settings see the runner flag
+			e.Build = &common.Build{Runner: &e.Config}
+			if tc.keySet {
+				e.Build.ExecutorData = fakeAcquisitionKeyer{key: acqKey}
+			}
+			e.Build.Job.SuspendOptions.SuspendOnSuccess = tc.suspend
+			if tc.resume {
+				e.Build.Job.SuspendOptions.RuntimeEnvironmentKey = "7/sys/acquisition-key=" + acqKey
+			}
+			e.Config.ID = 7
+
+			e.expiresAt = time.Now().Add(time.Hour)
+			require.NoError(t, e.createLabeler())
+
+			got := e.prepareContainerLabels(nil)
+
+			if tc.wantEnvLabels {
+				assert.Equal(t, acqKey, got[labels.AcquisitionKeyLabel],
+					"acquisition key label must be present")
+				assert.Equal(t, "7", got[common.RuntimeEnvironmentRunnerIDLabel],
+					"runner-id label must carry the runner ID")
+				assert.Equal(t, common.FormatRuntimeEnvironmentExpiry(e.expiresAt),
+					got[common.RuntimeEnvironmentExpiresAtLabel], "expires-at label must be present")
+			} else {
+				assert.NotContains(t, got, labels.AcquisitionKeyLabel)
+				assert.NotContains(t, got, common.RuntimeEnvironmentRunnerIDLabel)
+				assert.NotContains(t, got, common.RuntimeEnvironmentExpiresAtLabel)
+			}
+		})
+	}
+}
+
+func TestPrepareContainerLabels_EnvLabels_CannotBeOverridden(t *testing.T) {
+	const acqKey = "override-test-key"
+
+	c := docker.NewMockClient(t)
+	e := newTestExecutor(t, c)
+
+	setRunnerFF(&e.Config)
+	e.Config.ID = 7
+	// a fresh build, so its cached settings see the runner flag
+	e.Build = &common.Build{Runner: &e.Config}
+	e.Build.ExecutorData = fakeAcquisitionKeyer{key: acqKey}
+	e.Build.Job.SuspendOptions.SuspendOnSuccess = true
+	e.expiresAt = time.Unix(1700000000, 0).UTC()
+	require.NoError(t, e.createLabeler())
+
+	e.Config.Docker.ContainerLabels = map[string]string{
+		labels.AcquisitionKeyLabel:              "attacker-value",
+		common.RuntimeEnvironmentRunnerIDLabel:  "999",
+		common.RuntimeEnvironmentExpiresAtLabel: "999",
+	}
+
+	got := e.prepareContainerLabels(nil)
+
+	assert.Equal(t, acqKey, got[labels.AcquisitionKeyLabel],
+		"raw ContainerLabels must not override the acquisition-key env label")
+	assert.Equal(t, "7", got[common.RuntimeEnvironmentRunnerIDLabel],
+		"raw ContainerLabels must not override the runner-id env label")
+	assert.Equal(t, "1700000000", got[common.RuntimeEnvironmentExpiresAtLabel],
+		"raw ContainerLabels must not override the expires-at env label")
+}
+
+func TestCreateServiceContainerConfig_EnvLabels_CannotBeOverridden(t *testing.T) {
+	const acqKey = "override-test-key"
+
+	c := docker.NewMockClient(t)
+	e := newTestExecutor(t, c)
+
+	setRunnerFF(&e.Config)
+	e.Config.ID = 7
+	// a fresh build, so its cached settings see the runner flag
+	e.Build = &common.Build{Runner: &e.Config}
+	e.Build.ExecutorData = fakeAcquisitionKeyer{key: acqKey}
+	e.Build.Job.SuspendOptions.SuspendOnSuccess = true
+	e.expiresAt = time.Unix(1700000000, 0).UTC()
+	require.NoError(t, e.createLabeler())
+
+	// The raw loop copies these unchanged; the prefixed service loop adds
+	// com.gitlab.gitlab-runner. in front, which can't match an env label.
+	// "environment.acquisition_key" is the key that matched the old name.
+	e.Config.Docker.ContainerLabels = map[string]string{
+		labels.AcquisitionKeyLabel:              "attacker-value",
+		common.RuntimeEnvironmentRunnerIDLabel:  "999",
+		common.RuntimeEnvironmentExpiresAtLabel: "999",
+		"environment.acquisition_key":           "attacker-value",
+	}
+
+	got := e.createServiceContainerConfig("redis", "7", "image-id", spec.Image{Name: "redis:7"}).Labels
+
+	assert.Equal(t, acqKey, got[labels.AcquisitionKeyLabel])
+	assert.Equal(t, "7", got[common.RuntimeEnvironmentRunnerIDLabel])
+	assert.Equal(t, "1700000000", got[common.RuntimeEnvironmentExpiresAtLabel])
+}
+
+func TestPrepare_StampsExpiry(t *testing.T) {
+	ttl := 2 * time.Hour
+	errStop := errors.New("stop after stamping")
+
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		e := &executor{
+			dockerConnector: func(context.Context, common.ExecutorPrepareOptions, *executor) error {
+				return errStop
+			},
+		}
+
+		cfg := &common.RunnerConfig{
+			RunnerSettings: common.RunnerSettings{
+				RuntimeEnvironmentTTL: &ttl,
+				Docker:                &common.DockerConfig{},
+			},
+		}
+
+		err := e.Prepare(common.ExecutorPrepareOptions{
+			Config:  cfg,
+			Build:   &common.Build{Runner: cfg},
+			Context: t.Context(),
+		})
+		require.ErrorIs(t, err, errStop)
+
+		assert.Equal(t, start.Add(ttl).UTC(), e.expiresAt)
+	})
+}
+
+func TestResumeDependencies_ServiceTransientError_NoRelease(t *testing.T) {
+	c := docker.NewMockClient(t)
+	e := newTestExecutor(t, c)
+
+	e.Build.Variables = append(e.Build.Variables,
+		spec.Variable{Key: featureflags.SuspendableEnvironments, Value: "true"},
+	)
+	e.Build.Job.SuspendOptions.RuntimeEnvironmentKey =
+		"1/system-id/build-container-id=build-cid&helper-id=helper-cid&service-ids=svc-transient"
+
+	buildInspect := container.InspectResponse{
+		ID: "build-cid",
+		Config: &container.Config{
+			Labels: map[string]string{
+				common.RuntimeEnvironmentRunnerIDLabel:  "0",
+				common.RuntimeEnvironmentExpiresAtLabel: common.FormatRuntimeEnvironmentExpiry(time.Now().Add(time.Hour)),
+			},
+		},
+		HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(network.NetworkDefault)},
+	}
+	c.On("ContainerInspect", mock.Anything, "build-cid").Return(buildInspect, nil).Once()
+	c.On("ContainerInspect", mock.Anything, "helper-cid").Return(container.InspectResponse{
+		ID:     "helper-cid",
+		Config: &container.Config{Labels: runnerOwnedLabels()},
+	}, nil).Once()
+
+	transientErr := errors.New("daemon timeout")
+	c.On("ContainerInspect", mock.Anything, "svc-transient").
+		Return(container.InspectResponse{}, transientErr).Once()
+
+	err := e.resumeDependencies()
+	require.Error(t, err)
+	require.ErrorIs(t, err, transientErr)
+	assert.False(t, e.releaseOnCleanup,
+		"transient service inspect error must not set releaseOnCleanup")
+}
+
+func TestResumeDependencies_ExpiredEnv_NotDoubleWrapped(t *testing.T) {
+	c := docker.NewMockClient(t)
+	e := newTestExecutor(t, c)
+	now := time.Now()
+
+	e.Build.Variables = append(e.Build.Variables,
+		spec.Variable{Key: featureflags.SuspendableEnvironments, Value: "true"},
+	)
+	e.Build.Job.SuspendOptions.RuntimeEnvironmentKey =
+		"1/system-id/build-container-id=build-cid&helper-id=helper-cid&service-ids="
+
+	// Expired a minute ago, although the configured TTL is the maximum: the
+	// stamp decides, not the current TTL.
+	e.Config.RuntimeEnvironmentTTL = new(common.MaxRuntimeEnvironmentTTL)
+	oldStamp := common.FormatRuntimeEnvironmentExpiry(now.Add(-time.Minute))
+	buildInspect := container.InspectResponse{
+		ID: "build-cid",
+		Config: &container.Config{
+			Labels: map[string]string{
+				common.RuntimeEnvironmentRunnerIDLabel:  "0",
+				common.RuntimeEnvironmentExpiresAtLabel: oldStamp,
+			},
+		},
+		HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(network.NetworkDefault)},
+	}
+	c.On("ContainerInspect", mock.Anything, "build-cid").Return(buildInspect, nil).Once()
+	c.On("ContainerInspect", mock.Anything, "helper-cid").Return(container.InspectResponse{
+		ID:     "helper-cid",
+		Config: &container.Config{Labels: runnerOwnedLabels()},
+	}, nil).Once()
+
+	err := e.resumeDependencies()
+	require.Error(t, err)
+	require.ErrorIs(t, err, common.ErrRuntimeEnvironmentUnavailable)
+	require.ErrorIs(t, err, common.ErrRuntimeEnvironmentExpired)
+	assert.Equal(t, 1, strings.Count(err.Error(), "runtime environment unavailable"),
+		"error should mention 'runtime environment unavailable' exactly once")
+	assert.True(t, e.releaseOnCleanup, "expired env must set releaseOnCleanup")
+}
+
+// The expiry stamped when the environment was created decides, whatever TTL
+// the resuming manager has, and objects created on resume carry that stamp.
+func TestVerifyEnvironmentExpiry_HonorsStampOverCurrentTTL(t *testing.T) {
+	now := time.Now()
+
+	tests := map[string]struct {
+		expiresAt  time.Time
+		currentTTL time.Duration
+		wantErr    bool
+	}{
+		"stamped under a longer TTL, resumed under a shorter one": {
+			// Created 2h ago under a 72h TTL; the resuming manager has 1h.
+			expiresAt:  now.Add(70 * time.Hour),
+			currentTTL: time.Hour,
+		},
+		"stamped under a shorter TTL, resumed under a longer one": {
+			// Created 2h ago under a 1h TTL; the resuming manager has 72h.
+			expiresAt:  now.Add(-time.Hour),
+			currentTTL: 72 * time.Hour,
+			wantErr:    true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			e := newTestExecutor(t, docker.NewMockClient(t))
+			setRunnerFF(&e.Config)
+			e.Config.RuntimeEnvironmentTTL = &tc.currentTTL
+			e.Build.ExecutorData = fakeAcquisitionKeyer{key: "acq-key"}
+			// a resume: only suspending or resuming jobs get environment labels
+			e.Build.Job.SuspendOptions.RuntimeEnvironmentKey = "7/sys/acquisition-key=acq-key"
+			// Prepare stamped a fresh expiry before resume read the label.
+			e.expiresAt = e.Config.RuntimeEnvironmentExpiresAt(now)
+
+			stamp := common.FormatRuntimeEnvironmentExpiry(tc.expiresAt)
+			buildInspect := container.InspectResponse{
+				Config: &container.Config{Labels: map[string]string{
+					common.RuntimeEnvironmentExpiresAtLabel: stamp,
+				}},
+			}
+
+			err := e.verifyEnvironmentExpiry(buildInspect, "build-cid")
+			if tc.wantErr {
+				require.ErrorIs(t, err, common.ErrRuntimeEnvironmentExpired)
+				return
+			}
+			require.NoError(t, err)
+
+			require.NoError(t, e.createLabeler())
+			assert.Equal(t, stamp, e.prepareContainerLabels(nil)[common.RuntimeEnvironmentExpiresAtLabel],
+				"containers created on resume must carry the original stamp")
+		})
+	}
+}
+
+func TestVerifyEnvironmentExpiry_BadStamp_EnvUnavailable(t *testing.T) {
+	for name, containerLabels := range map[string]map[string]string{
+		"missing": {},
+		"invalid": {common.RuntimeEnvironmentExpiresAtLabel: "not-a-number"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestExecutor(t, docker.NewMockClient(t))
+			err := e.verifyEnvironmentExpiry(container.InspectResponse{
+				Config: &container.Config{Labels: containerLabels},
+			}, "build-cid")
+			require.ErrorIs(t, err, common.ErrRuntimeEnvironmentUnavailable)
+		})
+	}
+}
+
+// runnerOwnedLabels are the labels this runner stamps on the containers it
+// creates; the test executors run as runner ID 0.
+func runnerOwnedLabels() map[string]string {
+	return map[string]string{common.RuntimeEnvironmentRunnerIDLabel: "0"}
+}
+
+func TestVerifyContainerOwnership_WithoutAcquisitionKey(t *testing.T) {
+	tests := map[string]struct {
+		labels  map[string]string
+		wantErr string
+	}{
+		"created by this runner": {
+			labels: map[string]string{common.RuntimeEnvironmentRunnerIDLabel: "42"},
+		},
+		"no runner ID": {
+			labels:  map[string]string{},
+			wantErr: "runner ID mismatch",
+		},
+		"created by another runner": {
+			labels:  map[string]string{common.RuntimeEnvironmentRunnerIDLabel: "7"},
+			wantErr: "runner ID mismatch",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			e := &executor{}
+			e.Config.ID = 42
+
+			err := e.verifyContainerOwnership(container.InspectResponse{
+				ID:     "cid",
+				Config: &container.Config{Labels: tt.labels},
+			}, "", "build container")
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, common.ErrRuntimeEnvironmentUnavailable)
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// A container with no config has no labels to check, so it can't be adopted.
+func TestVerifyEnvironment_NilConfig(t *testing.T) {
+	e := newTestExecutor(t, docker.NewMockClient(t))
+	noConfig := container.InspectResponse{ID: "cid"}
+
+	require.ErrorIs(t, e.verifyContainerOwnership(noConfig, "acq-key", "build container"),
+		common.ErrRuntimeEnvironmentUnavailable)
+	require.ErrorIs(t, e.verifyContainerOwnership(noConfig, "", "build container"),
+		common.ErrRuntimeEnvironmentUnavailable)
+	require.ErrorIs(t, e.verifyEnvironmentExpiry(noConfig, "cid"),
+		common.ErrRuntimeEnvironmentUnavailable)
+}
+
+func TestResumeDependencies_ForeignAcquisitionKey(t *testing.T) {
+	const myKey, foreignKey = "my-key", "foreign-key"
+
+	tests := map[string]struct {
+		keys     map[string]string // container ID -> acquisition key label
+		wantRole string
+	}{
+		"build container": {
+			keys:     map[string]string{"build-cid": foreignKey},
+			wantRole: "build container",
+		},
+		"helper container": {
+			keys:     map[string]string{"build-cid": myKey, "helper-cid": foreignKey},
+			wantRole: "helper container",
+		},
+		"service container": {
+			keys:     map[string]string{"build-cid": myKey, "helper-cid": myKey, "svc-a": foreignKey},
+			wantRole: "service container",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			c := docker.NewMockClient(t)
+			e := newTestExecutor(t, c)
+			e.Build.ExecutorData = fakeAcquisitionKeyer{key: myKey}
+			e.Build.Variables = append(e.Build.Variables,
+				spec.Variable{Key: featureflags.SuspendableEnvironments, Value: "true"},
+			)
+			e.Build.Job.SuspendOptions.RuntimeEnvironmentKey =
+				"1/system-id/build-container-id=build-cid&helper-id=helper-cid&service-ids=svc-a"
+
+			for id, key := range tt.keys {
+				inspect := container.InspectResponse{
+					ID:     id,
+					Config: &container.Config{Labels: map[string]string{labels.AcquisitionKeyLabel: key}},
+				}
+				if id == "build-cid" {
+					inspect.HostConfig = &container.HostConfig{NetworkMode: container.NetworkMode(network.NetworkDefault)}
+				}
+				c.On("ContainerInspect", mock.Anything, id).Return(inspect, nil).Once()
+			}
+
+			err := e.resumeDependencies()
+			require.ErrorIs(t, err, common.ErrRuntimeEnvironmentUnavailable)
+			assert.ErrorContains(t, err, tt.wantRole+" ")
+			assert.ErrorContains(t, err, "acquisition key mismatch")
+			var buildErr *common.BuildError
+			require.ErrorAs(t, err, &buildErr)
+			assert.Equal(t, common.RuntimeEnvironmentUnavailable, buildErr.FailureReason)
+			assert.True(t, e.releaseOnCleanup)
+		})
+	}
+}
+
+// Cleanup of an expired, lost or foreign environment releases it by label and
+// skips the normal teardown: the mock fails on any call the test does not set
+// up, such as removing e.temporary.
+func TestCleanup_ReleaseOnCleanup_ReleasesByLabel(t *testing.T) {
+	ours := mock.MatchedBy(func(o client.ContainerListOptions) bool {
+		return o.All && o.Filters["label"][labels.AcquisitionKeyLabel+"=acq-key"] &&
+			o.Filters["label"][common.RuntimeEnvironmentRunnerIDLabel+"=7"]
+	})
+
+	tests := map[string]struct {
+		containers []container.Summary
+		listErr    error
+		wantError  bool
+	}{
+		"environment objects are removed": {
+			containers: []container.Summary{{ID: "env-ctr"}},
+		},
+		"environment already gone is not an error": {},
+		"release failure is logged as an error": {
+			listErr:   errors.New("daemon unavailable"),
+			wantError: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			c := docker.NewMockClient(t)
+			e := newTestExecutor(t, c)
+			e.Config.ID = 7
+			e.Build.ExecutorData = fakeAcquisitionKeyer{key: "acq-key"}
+			e.temporary = []string{"tmp-ctr"}
+			e.releaseOnCleanup = true
+
+			var trace bytes.Buffer
+			e.BuildLogger = buildlogger.New(&common.Trace{Writer: &trace}, logrus.NewEntry(logrus.New()), buildlogger.Options{})
+
+			c.On("ContainerList", mock.Anything, ours).Return(tt.containers, tt.listErr).Once()
+			if tt.listErr == nil {
+				for _, ctr := range tt.containers {
+					c.On("ContainerRemove", mock.Anything, ctr.ID, mock.Anything).Return(nil).Once()
+				}
+				c.On("NetworkList", mock.Anything, mock.Anything).Return([]network.Summary{}, nil).Once()
+				c.On("VolumeList", mock.Anything, mock.Anything).Return(client.VolumeListResult{}, nil).Once()
+			}
+			c.On("Close").Return(nil).Once()
+
+			e.Cleanup()
+
+			assert.Equal(t, tt.wantError, bytes.Contains(trace.Bytes(), []byte("Label-based release failed")), trace.String())
+		})
+	}
+}
+
+// TestPrepareHelperImageWindows covers prepareHelperImage behaviour for
+// unsupported, fallback, and exact-match Windows kernel versions across the
+// relevant isolation combinations.
+func TestPrepareHelperImageWindows(t *testing.T) {
+	const (
+		fbKernel     = "10.0 26400 (26400.1.amd64fre.ge_release.240331-1435)"
+		exactKernel  = "10.0 26100 (26100.1.amd64fre.ge_release.240331-1435)"
+		unsupKernel  = "10.0 17134 (17134.1)" // below the oldest known build (10.0.17763)
+		fallbackNote = "Windows build 10.0.26400 is not a known build"
+		fallbackWarn = "WARNING: Windows build 10.0.26400"
+		processHint  = "Process isolation may not run"
+		overrideWarn = "WARNING: unsupported Windows version"
+	)
+
+	tests := []struct {
+		name            string
+		kernelVersion   string
+		configIsolation string
+		daemonIsolation container.Isolation
+		helperImage     string
+		wantErr         bool
+		contains        []string
+		notContains     []string
+	}{
+		{name: "fallback + daemon hyperv: info only", kernelVersion: fbKernel, daemonIsolation: container.IsolationHyperV,
+			contains:    []string{fallbackNote},
+			notContains: []string{fallbackWarn, processHint},
+		},
+		{name: "fallback + daemon process: warning + hint", kernelVersion: fbKernel, daemonIsolation: container.IsolationProcess,
+			contains: []string{fallbackWarn, processHint},
+		},
+		{name: "fallback + daemon unknown: warning + hint", kernelVersion: fbKernel,
+			contains: []string{fallbackWarn, processHint},
+		},
+		{name: "hyperv config overrides process daemon: info only", kernelVersion: fbKernel, configIsolation: "hyperv", daemonIsolation: container.IsolationProcess,
+			contains:    []string{fallbackNote},
+			notContains: []string{fallbackWarn, processHint},
+		},
+		{name: "default config + hyperv daemon: info only", kernelVersion: fbKernel, configIsolation: "default", daemonIsolation: container.IsolationHyperV,
+			contains:    []string{fallbackNote},
+			notContains: []string{fallbackWarn},
+		},
+		{name: "process config overrides hyperv daemon: warning + hint", kernelVersion: fbKernel, configIsolation: "process", daemonIsolation: container.IsolationHyperV,
+			contains: []string{fallbackWarn, processHint},
+		},
+		{name: "exact match kernel: no fallback note", kernelVersion: exactKernel, daemonIsolation: container.IsolationProcess,
+			notContains: []string{"is not a known build", processHint},
+		},
+		{name: "unsupported + no helper_image: error", kernelVersion: unsupKernel, wantErr: true},
+		{name: "unsupported + helper_image: override warning, no hint", kernelVersion: unsupKernel, helperImage: "my.registry.com/helper:latest",
+			contains:    []string{overrideWarn},
+			notContains: []string{processHint},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			e := &executor{}
+			e.Build = &common.Build{}
+			e.info = system.Info{OSType: helperimage.OSTypeWindows, KernelVersion: tt.kernelVersion, Isolation: tt.daemonIsolation}
+			e.Config.Docker = &common.DockerConfig{Isolation: tt.configIsolation, HelperImage: tt.helperImage}
+			e.BuildLogger = buildlogger.New(&common.Trace{Writer: &buf}, logrus.NewEntry(logrus.New()), buildlogger.Options{})
+
+			info, err := e.prepareHelperImage()
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, windows.ErrUnsupportedWindowsVersion)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, helperimage.OSTypeWindows, info.OSType)
+			got := buf.String()
+			for _, s := range tt.contains {
+				assert.Contains(t, got, s)
+			}
+			for _, s := range tt.notContains {
+				assert.NotContains(t, got, s)
+			}
+		})
+	}
+}
+
+// TestGetHelperImageLogLineWhenTagEmpty verifies that when helper_image is
+// configured but no default tag could be determined (Info.Tag == ""), the log
+// says "default could not be determined" rather than "default would be :".
+func TestGetHelperImageLogLineWhenTagEmpty(t *testing.T) {
+	const helperImg = "my.registry.com/helper:latest"
+	var buf bytes.Buffer
+
+	p := pull.NewMockManager(t)
+	p.On("GetDockerImage", helperImg, spec.ImageDockerOptions{}, []common.DockerPullPolicy(nil)).
+		Return(&image.InspectResponse{ID: "img"}, nil).Once()
+
+	e := executorWithMockClient(docker.NewMockClient(t))
+	e.pullManager = p
+	e.BuildLogger = buildlogger.New(&common.Trace{Writer: &buf}, logrus.NewEntry(logrus.New()), buildlogger.Options{})
+	e.Config.Docker = &common.DockerConfig{HelperImage: helperImg}
+	e.helperImageInfo = helperimage.Info{OSType: helperimage.OSTypeWindows}
+
+	got, err := e.getHelperImage()
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.NotContains(t, buf.String(), "default would be")
+	assert.Contains(t, buf.String(), "default could not be determined")
 }

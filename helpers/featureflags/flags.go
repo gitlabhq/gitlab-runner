@@ -14,11 +14,11 @@ const (
 	UseFastzip                           string = "FF_USE_FASTZIP"
 	DisableUmaskForDockerExecutor        string = "FF_DISABLE_UMASK_FOR_DOCKER_EXECUTOR"
 	EnableBashExitCodeCheck              string = "FF_ENABLE_BASH_EXIT_CODE_CHECK"
-	UseWindowsLegacyProcessStrategy      string = "FF_USE_WINDOWS_LEGACY_PROCESS_STRATEGY"
 	UseLegacyBashEval                    string = "FF_USE_LEGACY_BASH_EVAL"
 	UsePowershellPathResolver            string = "FF_USE_POWERSHELL_PATH_RESOLVER"
 	UseDynamicTraceForceSendInterval     string = "FF_USE_DYNAMIC_TRACE_FORCE_SEND_INTERVAL"
 	ScriptSections                       string = "FF_SCRIPT_SECTIONS"
+	CollapseBuildSections                string = "FF_COLLAPSE_BUILD_SECTIONS"
 	EnableJobCleanup                     string = "FF_ENABLE_JOB_CLEANUP"
 	KubernetesHonorEntrypoint            string = "FF_KUBERNETES_HONOR_ENTRYPOINT"
 	PosixlyCorrectEscapes                string = "FF_POSIXLY_CORRECT_ESCAPES"
@@ -60,6 +60,10 @@ const (
 	SuspendableEnvironments              string = "FF_SUSPENDABLE_ENVIRONMENTS"
 	UseNativeContainerStop               string = "FF_USE_NATIVE_CONTAINER_STOP"
 	MachineOptionsExpandEnv              string = "FF_MACHINE_OPTIONS_EXPAND_ENV"
+	DockerMachineJSONOutput              string = "FF_DOCKER_MACHINE_JSON_OUTPUT"
+	KubernetesHealthCheckInspectImages   string = "FF_KUBERNETES_HEALTH_CHECK_INSPECT_IMAGES"
+	KubernetesAnchorOverwriteAllowed     string = "FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED"
+	UseFastzipStableFileOrder            string = "FF_USE_FASTZIP_STABLE_FILE_ORDER"
 )
 
 type FeatureFlag struct {
@@ -94,32 +98,43 @@ var flags = []FeatureFlag{
 	{
 		Name:            UseLegacyKubernetesExecutionStrategy,
 		DefaultValue:    false,
-		Deprecated:      false,
-		ToBeRemovedWith: "",
-		Description: "When set to `false` disables execution of remote Kubernetes commands through `exec` in " +
+		Deprecated:      true,
+		ToBeRemovedWith: "19.10",
+		Description: "When set to `false`, disables execution of remote Kubernetes commands through `exec` in " +
 			"favor of `attach` to solve problems like " +
-			"[#4119](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4119). " +
-			"This feature flag requires the Service Account to have specific permissions. " +
-			"For more information, see [configure runner API permissions](../executors/kubernetes/_index.md#configure-runner-api-permissions).",
+			"[issue 4119](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4119). " +
+			"This feature flag requires the service account to have specific permissions. " +
+			"For more information, see [configure runner API permissions](../executors/kubernetes/_index.md#configure-runner-api-permissions). " +
+			"Deprecated: The legacy `exec` execution strategy and this flag are removed in GitLab Runner 19.10, " +
+			"after which the `attach` strategy is always used. " +
+			"See [job execution](../executors/kubernetes/_index.md#job-execution).",
 	},
 	{
 		Name:            UseDirectDownload,
 		DefaultValue:    true,
-		Deprecated:      false,
-		ToBeRemovedWith: "",
-		Description: "When set to `true` Runner tries to direct-download all artifacts instead of proxying " +
-			"through GitLab on a first try. Enabling might result in a download failures due to problem validating " +
-			"TLS certificate of Object Storage if it is enabled by GitLab. " +
-			"See [Self-signed certificates or custom Certification Authorities](tls-self-signed.md)",
+		Deprecated:      true,
+		ToBeRemovedWith: "19.9",
+		Description: "When set to `true`, runner sends `direct_download=true` and `download_mode=direct` on the first artifact download attempt. " +
+			"This action asks GitLab to redirect artifact downloads to object storage, such as AWS S3, instead of proxying the artifact bytes through GitLab. " +
+			"GitLab honors direct mode only when the administrator allows it. Otherwise, GitLab uses the configured `proxy_download` mode. " +
+			"On retries, runner omits both parameters and uses the configured download mode. " +
+			"If a network error causes a retry, GitLab can proxy the retry when `proxy_download` is enabled. " +
+			"HTTP `401` and `403` responses are not retried. " +
+			"Direct downloads might fail if runner cannot validate the Object Storage TLS certificate. " +
+			"See [allow client override for proxy download](https://docs.gitlab.com/administration/object_storage/#allow-client-override-for-proxy-download) " +
+			"and [self-signed certificates or custom Certification Authorities](tls-self-signed.md). " +
+			"Deprecated. Use [`direct_download`](advanced-configuration.md#the-runnersartifact-section) in `[runners.artifact]` " +
+			"or the `ARTIFACT_DIRECT_DOWNLOAD` CI/CD variable instead. " +
+			"This flag was deprecated in GitLab Runner 19.6 and is planned for removal in GitLab Runner 19.9.",
 	},
 	{
 		Name:            UseFastzip,
 		DefaultValue:    true,
 		Deprecated:      true,
-		ToBeRemovedWith: "19.7",
+		ToBeRemovedWith: "19.9",
 		Description: "Fastzip is a performant archiver for cache/artifact archiving and extraction. " +
 			"Enabled by default. Set to `false` to use the legacy zip implementation. " +
-			"Deprecated: The legacy zip implementation and this flag are removed in GitLab Runner 19.7, " +
+			"Deprecated: The legacy zip implementation and this flag are removed in GitLab Runner 19.9, " +
 			"after which fastzip is always used.",
 	},
 	{
@@ -127,12 +142,13 @@ var flags = []FeatureFlag{
 		DefaultValue:    false,
 		Deprecated:      false,
 		ToBeRemovedWith: "",
-		Description: "If enabled will remove the usage of `umask 0000` call for jobs executed with `docker` " +
-			"executor. Instead Runner will try to discover the UID and GID of the user configured for the image used " +
-			"by the build container and will change the ownership of the working directory and files by running the " +
-			"`chmod` command in the predefined container (after updating sources, restoring cache and " +
-			"downloading artifacts). POSIX utility `id` must be installed and operational in the build image " +
-			"for this feature flag. Runner will execute `id` with options `-u` and `-g` to retrieve the UID and GID.",
+		Description: "When enabled, removes the usage of `umask 0000` call for jobs executed with `docker` executor. " +
+			"Instead, the runner discovers the UID and GID of the user configured for the build container image. " +
+			"The runner then changes the ownership of the build directory and its files by running the `chmod` " +
+			"command in the predefined container (after updating sources, restoring cache and downloading artifacts). " +
+			"When the build directory is on a mounted volume (potentially shared), only the ownership of the checkout " +
+			"and temporary files is changed. The POSIX utility `id` must be installed and operational in the build " +
+			"image. The runner runs `id` with the `-u` and `-g` options to retrieve the UID and GID.",
 	},
 	{
 		Name:            EnableBashExitCodeCheck,
@@ -141,17 +157,6 @@ var flags = []FeatureFlag{
 		ToBeRemovedWith: "",
 		Description: "If enabled, bash scripts don't rely solely on `set -e`, but check for a non-zero exit code " +
 			"after each script command is executed.",
-	},
-	{
-		Name:            UseWindowsLegacyProcessStrategy,
-		DefaultValue:    false,
-		Deprecated:      false,
-		ToBeRemovedWith: "",
-		Description: "In GitLab Runner 16.10 and later, the default is `false`. In GitLab Runner 16.9 and earlier, the default is `true`. " +
-			"When disabled, processes that Runner creates on Windows (shell and custom executor) will be " +
-			"created with additional setup that should improve process termination. When set to `true`, legacy " +
-			"process setup is used. To successfully and gracefully drain a Windows Runner, this feature flag should " +
-			"be set to `false`.",
 	},
 	{
 		Name:            UseLegacyBashEval,
@@ -188,6 +193,14 @@ var flags = []FeatureFlag{
 		Description: "When enabled, multi-line script commands appear as collapsible sections in the job log, " +
 			"while single-line commands are printed directly with a `$` prefix. This is a known issue. " +
 			"For more information, see [issue 39294](https://gitlab.com/gitlab-org/gitlab-runner/-/work_items/39294).",
+	},
+	{
+		Name:         CollapseBuildSections,
+		DefaultValue: false,
+		Description: "When enabled, GitLab Runner collapses its own setup and cleanup sections in job logs by default. " +
+			"The `step_script`, `after_script`, `step_*`, and `concrete` sections stay expanded. " +
+			"With `FF_CONCRETE` enabled, the sections inside the `concrete` section are not collapsed. " +
+			"Failed setup and cleanup sections also stay collapsed.",
 	},
 	{
 		Name:            EnableJobCleanup,
@@ -434,7 +447,7 @@ var flags = []FeatureFlag{
 	},
 	{
 		Name:         HashCacheKeys,
-		DefaultValue: false,
+		DefaultValue: true,
 		Deprecated:   false,
 		Description: "When GitLab Runner creates or extracts caches, it hashes the cache keys (SHA256) before using them, both for local " +
 			"and distributed caches (for example, S3). For more information, see [cache key handling](advanced-configuration.md#cache-key-handling).",
@@ -443,7 +456,7 @@ var flags = []FeatureFlag{
 		Name:         EnableJobInputsInterpolation,
 		DefaultValue: true,
 		Deprecated:   false,
-		Description:  "When enabled, job inputs are interpolated. For more information, see [&17833](https://gitlab.com/groups/gitlab-org/-/work_items/17833).",
+		Description:  "When enabled, job inputs are interpolated. For more information, see [&17833](https://gitlab.com/groups/gitlab-org/-/work_items/17833). All job input expressions in one job can render at most 8 MiB in total. A job that goes over this limit fails with an `output too large` error.",
 	},
 	{
 		Name:         UseJobRouter,
@@ -503,6 +516,51 @@ var flags = []FeatureFlag{
 			"of the `[runners.machine]` section are replaced with values from the runner's environment " +
 			"when a machine is created. `${GITLAB_RUNNER_MACHINE_NAME}` is the name of the machine being " +
 			"created, which replaces `MachineOptionsWithName`.",
+	},
+	{
+		Name:         DockerMachineJSONOutput,
+		DefaultValue: false,
+		Description: "When enabled, `docker-machine create` runs with `--log-format=json` (requires Docker Machine " +
+			"`0.16.2-gitlab.55` or later). The runner logs Docker Machine's fields as structured fields under " +
+			"`docker_machine` and records creation timings for each phase in " +
+			"`gitlab_runner_autoscaling_machine_creation_phase_duration_seconds`.",
+	},
+	{
+		Name:         KubernetesHealthCheckInspectImages,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description: "When enabled, the Kubernetes executor waits for a service without `HEALTHCHECK_TCP_PORT` " +
+			"until one of the TCP ports exposed by its image accepts a connection, like the Docker executor. " +
+			"The helper container reads the exposed ports from the registry on every job, which counts as a pull " +
+			"on Docker Hub. It authenticates with the job's own credentials. Private images that need " +
+			"`image_pull_secrets` also need `image_pull_secrets_readable_by_jobs`. The wait ends after 30 seconds " +
+			"with a warning. The helper image must be the same version as the runner. Not supported for native steps jobs.",
+	},
+	{
+		Name:         KubernetesAnchorOverwriteAllowed,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description: "When enabled, the Kubernetes executor matches each `*_overwrite_allowed` regular expression " +
+			"against the whole value, as if it started with `^` and ended with `$`. " +
+			"When disabled, an expression matches any part of the value unless it is anchored. " +
+			"For more information, see [regular expressions in overwrite settings](../executors/kubernetes/_index.md#regular-expressions-in-overwrite-settings). " +
+			"To turn it on for every job, set it in the " +
+			"[`[runners.feature_flags]` configuration](#enable-feature-flag-in-runner-configuration), " +
+			"which a job cannot override. Where that configuration does not set it, " +
+			"a job can turn it on for itself with a CI/CD variable.",
+	},
+	{
+		Name:         UseFastzipStableFileOrder,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description: "When enabled, the fastzip archiver writes entries in sorted order instead of the order " +
+			"in which their compression finishes, so archiving unchanged files again produces an identical archive. " +
+			"A retried artifact upload then has the same checksum as the stored artifact, and GitLab accepts it " +
+			"instead of failing the job. By default, artifact uploads compress one file at a time, which is already " +
+			"in order, so for artifacts the flag has an effect only when `FASTZIP_ARCHIVER_CONCURRENCY` is more than 1. " +
+			"The flag also applies to `zip` and `zipzstd` cache archives, but not `tarzstd`. Where the flag has an " +
+			"effect, peak archiver memory can double, and archiving many small files can be slower. Caches don't " +
+			"need a stable order, so for caches the flag only adds these costs.",
 	},
 }
 

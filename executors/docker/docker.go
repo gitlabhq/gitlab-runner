@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/containerd/errdefs"
+	"github.com/containerd/platforms"
 	"github.com/docker/cli/opts"
 	"github.com/hashicorp/go-version"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -45,6 +48,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/volumes/parser"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/volumes/permission"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/wait"
+	autoscaler "gitlab.com/gitlab-org/gitlab-runner/executors/internal/autoscaler"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/helperimage"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
@@ -95,10 +99,16 @@ type executor struct {
 	info                      system.Info
 	serverAPIVersion          *version.Version
 	waiter                    wait.KillWaiter
+	isPodman                  bool
 
 	temporary        []string // IDs of containers that should be removed
 	buildContainerID string
 	suspended        bool // When true, Cleanup preserves containers/volumes/network on the VM
+	releaseOnCleanup bool // When true, Cleanup runs label-based release instead of normal teardown
+
+	// expiresAt is stamped on every docker object so resume checks the expiry
+	// set when the environment was created, whatever TTL the checking manager has.
+	expiresAt time.Time
 
 	buildContainer  *container.InspectResponse
 	helperContainer *container.InspectResponse
@@ -169,30 +179,13 @@ func newDockerTunnel(
 		}
 
 		// We tunnel the docker connection for remote environments.
-		//
-		// To do this, we create a new dial context for Docker's client, whilst
-		// also overridding the daemon hostname it would typically use (if it were to use
-		// its own dialer).
-		scheme, dialer, err := environmentDialContext(ctx, tc, creds.Host, build.IsFeatureFlagOn(featureflags.UseDockerAutoscalerDialStdio))
+		opts, creds, err := tunnelOpts(ctx, tc, creds, build.IsFeatureFlagOn(featureflags.UseDockerAutoscalerDialStdio))
 		if err != nil {
 			_ = tc.Close()
 			return nil, fmt.Errorf("creating env dialer: %w", err)
 		}
 
-		// If the scheme (docker uses it to define the protocol used) is "npipe" or "unix", we
-		// need to use a "fake" host, otherwise when dialing from Linux to Windows or vice-versa
-		// docker will complain because it doesn't think Linux can support "npipe" and doesn't
-		// think Windows can support "unix".
-		switch scheme {
-		case "unix", "npipe", "dial-stdio":
-			creds.Host = internalFakeTunnelHostname
-		}
-
-		return &dockerTunnel{
-			client: tc,
-			opts:   []client.Opt{client.WithDialContext(dialer)},
-			creds:  creds,
-		}, nil
+		return &dockerTunnel{client: tc, opts: opts, creds: creds}, nil
 	}
 
 	return &dockerTunnel{client: nil, opts: nil, creds: creds}, nil
@@ -272,6 +265,39 @@ func createDockerConnection(ctx context.Context, opts common.ExecutorPrepareOpti
 
 var version1_44 = version.Must(version.NewVersion("1.44"))
 
+// acquisitionKeyer is implemented by the autoscaler's acquisitionRef. It is
+// asserted on Build.ExecutorData so docker need not import the autoscaler.
+type acquisitionKeyer interface {
+	AcquisitionKey() string
+}
+
+func acquisitionKey(b *common.Build) string {
+	if keyer, ok := b.ExecutorData.(acquisitionKeyer); ok {
+		return keyer.AcquisitionKey()
+	}
+	return ""
+}
+
+// acquisitionSlotter is implemented by the autoscaler's acquisitionRef. The
+// slot is unique per instance and stable across jobs, unlike the build's
+// fleet-wide project runner ID.
+type acquisitionSlotter interface {
+	AcquisitionSlot() int
+}
+
+// useAcquisitionSlot names volumes and the shared builds directory after the
+// instance slot, so every job that runs in that slot uses the same ones.
+func useAcquisitionSlot(b *common.Build) {
+	slotter, ok := b.ExecutorData.(acquisitionSlotter)
+	if !ok {
+		return
+	}
+
+	if slot := slotter.AcquisitionSlot(); slot >= 0 {
+		b.UseSlotForStorage(slot)
+	}
+}
+
 func (e *executor) expandAndGetDockerImage(
 	imageName string,
 	allowedImages []string,
@@ -295,13 +321,18 @@ func (e *executor) expandAndGetDockerImage(
 
 func (e *executor) getHelperImage() (*image.InspectResponse, error) {
 	if imageNameFromConfig := e.ExpandValue(e.Config.Docker.HelperImage); imageNameFromConfig != "" {
+		// This early return makes an empty helperImageInfo.Tag safe: the configured image is always pulled directly.
 		e.BuildLogger.Debugln(
 			"Pull configured helper_image for predefined container instead of import bundled image",
 			imageNameFromConfig,
 			"...",
 		)
 
-		e.BuildLogger.Println("Using helper image: ", imageNameFromConfig, " (overridden, default would be ", e.helperImageInfo, ")")
+		if e.helperImageInfo.Tag == "" {
+			e.BuildLogger.Println("Using helper image: ", imageNameFromConfig, " (overridden; default could not be determined)")
+		} else {
+			e.BuildLogger.Println("Using helper image: ", imageNameFromConfig, " (overridden, default would be ", e.helperImageInfo, ")")
+		}
 
 		return e.pullManager.GetDockerImage(imageNameFromConfig, spec.ImageDockerOptions{}, nil)
 	}
@@ -507,8 +538,8 @@ func (e *executor) createService(
 		return nil, err
 	}
 
-	platform := platformForImage(serviceImage, definition.ExecutorOptions)
-	networkConfig, err := e.networkConfig(linkNames)
+	platform := e.platformForImage(serviceImage, dockerOptions)
+	networkConfig, err := e.networkConfig(linkNames, "")
 	if err != nil {
 		return nil, err
 	}
@@ -568,17 +599,42 @@ func parseMACAddress(mac string) (network.HardwareAddr, error) {
 	return network.HardwareAddr(hw), nil
 }
 
-func platformForImage(image *image.InspectResponse, opts spec.ImageExecutorOptions) *v1.Platform {
-	if image == nil || opts.Docker.Platform == "" {
+// platformForImage returns the platform to pass to ContainerCreate, or nil if
+// none was requested. It returns the requested platform itself rather than
+// image's inspect data, since a tag can resolve to the wrong manifest (see
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/38514); a mismatch is
+// logged as a warning. dockerOptions must already be expanded, as they were
+// for the pull that returned image.
+func (e *executor) platformForImage(image *image.InspectResponse, dockerOptions spec.ImageDockerOptions) *v1.Platform {
+	if image == nil || dockerOptions.Platform == "" {
 		return nil
 	}
 
-	return &v1.Platform{
-		Architecture: image.Architecture,
-		OS:           image.Os,
-		OSVersion:    image.OsVersion,
-		Variant:      image.Variant,
+	// The pull manager already failed the job on an unparsable platform, and
+	// warned about a normalized one.
+	platform, err := pull.ParsePlatform(dockerOptions.Platform, nil)
+	if err != nil {
+		e.BuildLogger.Debugln(fmt.Sprintf("Ignoring unparsable platform %q: %v", dockerOptions.Platform, err))
+		return nil
 	}
+
+	if pull.PlatformMatchesImage(platform, image) {
+		have := pull.ImagePlatform(image)
+		if platform.OSVersion == "" {
+			platform.OSVersion = have.OSVersion
+		}
+		if platform.Variant == "" {
+			platform.Variant = have.Variant
+		}
+	} else {
+		e.BuildLogger.Warningln(fmt.Sprintf(
+			"Requested platform %q does not match platform %s resolved from image inspection; "+
+				"requesting %s explicitly when creating the container",
+			dockerOptions.Platform, pull.FormatImagePlatform(image), platforms.FormatAll(*platform),
+		))
+	}
+
+	return platform
 }
 
 // imageReferenceForCreate returns the reference to use as a container's
@@ -596,6 +652,7 @@ func imageReferenceForCreate(image *image.InspectResponse) string {
 }
 
 // processSecurityOpt processes security options and converts seccomp profile paths to inline JSON
+// if using Docker Engine (Podman uses the path directly).
 func (e *executor) processSecurityOpt(securityOpts []string) ([]string, error) {
 	if len(securityOpts) == 0 {
 		return securityOpts, nil
@@ -608,6 +665,12 @@ func (e *executor) processSecurityOpt(securityOpts []string) ([]string, error) {
 
 		// Check if this is a seccomp option with a file path
 		if ok && key == "seccomp" && !strings.HasPrefix(value, "{") && value != "unconfined" && value != "builtin" {
+			if e.isPodman {
+				processed = append(processed, opt)
+				e.BuildLogger.Debugln("Podman runtime detected, passing seccomp profile path through:", value)
+				continue
+			}
+
 			// Read the seccomp profile from file
 			profileJSON, err := os.ReadFile(value)
 			if err != nil {
@@ -633,7 +696,7 @@ func (e *executor) processSecurityOpt(securityOpts []string) ([]string, error) {
 func (e *executor) createHostConfigForService(imageIsPrivileged bool, devices []container.DeviceMapping, deviceRequests []container.DeviceRequest) (*container.HostConfig, error) {
 	nanoCPUs, err := e.Config.Docker.GetServiceNanoCPUs()
 	if err != nil {
-		return nil, fmt.Errorf("service nano cpus: %w", err)
+		return nil, &common.BuildError{Inner: fmt.Errorf("service nano cpus: %w", err), FailureReason: common.ConfigurationError}
 	}
 
 	privileged := e.Config.Docker.Privileged
@@ -644,8 +707,11 @@ func (e *executor) createHostConfigForService(imageIsPrivileged bool, devices []
 
 	isolation := container.Isolation(e.Config.Docker.Isolation)
 	if !isolation.IsValid() {
-		return nil, fmt.Errorf("the isolation value %q is not valid. "+
-			"the valid values are: 'process', 'hyperv', 'default' and an empty string", isolation)
+		return nil, &common.BuildError{
+			Inner: fmt.Errorf("the isolation value %q is not valid. "+
+				"the valid values are: 'process', 'hyperv', 'default' and an empty string", isolation),
+			FailureReason: common.ConfigurationError,
+		}
 	}
 
 	var useInit *bool
@@ -657,7 +723,7 @@ func (e *executor) createHostConfigForService(imageIsPrivileged bool, devices []
 	// Process security options to handle seccomp profile paths
 	servicesSecurityOpt, err := e.processSecurityOpt(e.Config.Docker.ServicesSecurityOpt)
 	if err != nil {
-		return nil, fmt.Errorf("processing services security options: %w", err)
+		return nil, &common.BuildError{Inner: fmt.Errorf("processing services security options: %w", err), FailureReason: common.ConfigurationError}
 	}
 
 	dns, err := dnsServerAddrs(e.Config.Docker.DNS)
@@ -665,11 +731,20 @@ func (e *executor) createHostConfigForService(imageIsPrivileged bool, devices []
 		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
+	memory, err := memoryResources(
+		e.Config.Docker.GetServiceMemory,
+		e.Config.Docker.GetServiceMemorySwap,
+		e.Config.Docker.GetServiceMemoryReservation,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	return &container.HostConfig{
 		Resources: container.Resources{
-			Memory:            e.Config.Docker.GetServiceMemory(),
-			MemorySwap:        e.Config.Docker.GetServiceMemorySwap(),
-			MemoryReservation: e.Config.Docker.GetServiceMemoryReservation(),
+			Memory:            memory.Memory,
+			MemorySwap:        memory.MemorySwap,
+			MemoryReservation: memory.MemoryReservation,
 			CgroupParent:      e.getServiceCgroupParent(),
 			CpusetCpus:        e.Config.Docker.ServiceCPUSetCPUs,
 			CPUShares:         e.Config.Docker.ServiceCPUShares,
@@ -759,13 +834,13 @@ func (e *executor) getServicesDeviceRequests() ([]container.DeviceRequest, error
 	return e.bindContainerDeviceRequests(e.Config.Docker.ServiceGpus)
 }
 
-func (e *executor) networkConfig(aliases []string) (*network.NetworkingConfig, error) {
+func (e *executor) networkConfig(aliases []string, macAddress string) (*network.NetworkingConfig, error) {
 	// setting a container's mac-address changed in API version 1.44
 	if e.serverAPIVersion.LessThan(version1_44) {
-		return e.networkConfigLegacy(aliases), nil
+		return e.networkConfigLegacy(aliases, macAddress), nil
 	}
 
-	mac, err := parseMACAddress(e.Config.Docker.MacAddress)
+	mac, err := parseMACAddress(macAddress)
 	if err != nil {
 		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
@@ -797,8 +872,8 @@ func (e *executor) networkConfig(aliases []string) (*network.NetworkingConfig, e
 //
 // There is no equivalent of the pre-1.44 top-level container.Config.MacAddress field in this API version, so a
 // configured mac_address cannot be applied here and is silently unavailable unless we warn about it explicitly.
-func (e *executor) networkConfigLegacy(aliases []string) *network.NetworkingConfig {
-	if e.Config.Docker.MacAddress != "" {
+func (e *executor) networkConfigLegacy(aliases []string, macAddress string) *network.NetworkingConfig {
+	if macAddress != "" {
 		e.BuildLogger.Warningln(
 			"mac_address is configured, but the Docker daemon's API version is older than 1.44; " +
 				"it cannot be applied to this container")
@@ -852,12 +927,12 @@ func (e *executor) createBuildNetwork() error {
 }
 
 func (e *executor) cleanupNetwork(ctx context.Context) error {
-	if e.networksManager == nil {
-		return errNetworksManagerUndefined
-	}
-
 	if e.networkMode.UserDefined() == "" {
 		return nil
+	}
+
+	if e.networksManager == nil {
+		return errNetworksManagerUndefined
 	}
 
 	inspectResponse, err := e.networksManager.Inspect(ctx)
@@ -936,7 +1011,49 @@ func (c *defaultContainerConfigurator) HostConfig() (*container.HostConfig, erro
 }
 
 func (c *defaultContainerConfigurator) NetworkConfig(aliases []string) (*network.NetworkingConfig, error) {
-	return c.e.networkConfig(aliases)
+	return c.e.networkConfig(aliases, c.e.Config.Docker.MacAddress)
+}
+
+type userProbeContainerConfigurator struct {
+	*defaultContainerConfigurator
+}
+
+var _ containerConfigurator = &userProbeContainerConfigurator{}
+
+func newUserProbeContainerConfigurator(
+	e *executor,
+	imageDefinition spec.Image,
+) *userProbeContainerConfigurator {
+	return &userProbeContainerConfigurator{
+		defaultContainerConfigurator: newDefaultContainerConfigurator(
+			e,
+			userProbeContainerType,
+			imageDefinition,
+			[]string{},
+			[]string{},
+		),
+	}
+}
+
+func (c *userProbeContainerConfigurator) ContainerConfig(
+	image *image.InspectResponse,
+) (*container.Config, error) {
+	config, err := c.defaultContainerConfigurator.ContainerConfig(image)
+	if err != nil {
+		return nil, err
+	}
+
+	configuredUser, err := c.e.getBuildContainerUser(c.imageDefinition)
+	if err != nil {
+		return nil, err
+	}
+
+	config.User = configuredUser
+	config.Entrypoint = []string{"id"}
+	config.Cmd = []string{}
+	config.Env = nil
+
+	return config, nil
 }
 
 func (e *executor) createContainer(
@@ -978,8 +1095,9 @@ func (e *executor) createContainer(
 
 	var platform *v1.Platform
 	// predefined/helper container always uses native platform
-	if containerType == buildContainerType {
-		platform = platformForImage(image, imageDefinition.ExecutorOptions)
+	if containerType == buildContainerType || containerType == userProbeContainerType {
+		dockerOptions := imageDefinition.ExecutorOptions.Docker.Expand(e.Build.GetAllVariables())
+		platform = e.platformForImage(image, dockerOptions)
 	}
 
 	// this will fail potentially some builds if there's name collision
@@ -1049,7 +1167,8 @@ func (e *executor) createContainerConfig(
 
 	//nolint:nestif
 	if containerType == buildContainerType {
-		if e.Build.UseNativeSteps() {
+		switch {
+		case e.Build.UseNativeSteps():
 			config.Cmd = append([]string{bootstrappedBinary, "steps", "serve"}, config.Cmd...)
 
 			// Recovery for `sh -c` entrypoints that drop CMD[1:] as positional
@@ -1062,6 +1181,20 @@ func (e *executor) createContainerConfig(
 			// Job env vars are delivered by step-runner; the recovery var is
 			// the only one we set here.
 			config.Env = []string{steps.RecoveryEnvVar + "=" + recoveryArgv}
+
+		case e.Config.IsProxyExec() && len(config.Cmd) > 1:
+			// With proxy_exec, Cmd[0] is the bootstrapped helper and Cmd[1:]
+			// is `proxy-exec <shell...>`. An `sh -c` style image entrypoint
+			// drops Cmd[1:] exactly as above, leaving the helper with no
+			// subcommand: it prints usage, exits 0, and the job passes without
+			// running anything. Hand the helper its argv via the environment
+			// so the image entrypoint can stay in place.
+			recoveryArgv, err := steps.EncodeRecoveryArgv(config.Cmd[1:])
+			if err != nil {
+				return nil, fmt.Errorf("encoding proxy-exec recovery argv: %w", err)
+			}
+
+			config.Env = append(config.Env, steps.RecoveryEnvVar+"="+recoveryArgv)
 		}
 
 		// user config should only be set in build containers
@@ -1130,8 +1263,10 @@ func (e *executor) getBuildContainerUser(imageDefinition spec.Image) (string, er
 	}
 
 	if !e.Config.Docker.IsUserAllowed(user) {
-		return "", fmt.Errorf("user %q is not an allowed user: %v",
-			user, e.Config.Docker.AllowedUsers)
+		return "", &common.BuildError{
+			Inner:         fmt.Errorf("user %q is not an allowed user: %v", user, e.Config.Docker.AllowedUsers),
+			FailureReason: common.ConfigurationError,
+		}
 	}
 
 	return user, nil
@@ -1153,21 +1288,48 @@ func (e *executor) getServiceCgroupParent() string {
 	return e.Config.Docker.ServiceCgroupParent
 }
 
+// memoryResources parses a container's memory, memory_swap and memory_reservation
+// settings. An invalid value is a configuration error that fails only the job.
+func memoryResources(memory, swap, reservation func() (int64, error)) (container.Resources, error) {
+	var (
+		r   container.Resources
+		err error
+	)
+
+	for _, f := range []struct {
+		dst *int64
+		get func() (int64, error)
+	}{
+		{&r.Memory, memory},
+		{&r.MemorySwap, swap},
+		{&r.MemoryReservation, reservation},
+	} {
+		if *f.dst, err = f.get(); err != nil {
+			return container.Resources{}, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
+		}
+	}
+
+	return r, nil
+}
+
 func (e *executor) createHostConfig(isBuildContainer, imageIsPrivileged bool) (*container.HostConfig, error) {
 	nanoCPUs, err := e.Config.Docker.GetNanoCPUs()
 	if err != nil {
-		return nil, err
+		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
 	isolation := container.Isolation(e.Config.Docker.Isolation)
 	if !isolation.IsValid() {
-		return nil, fmt.Errorf("the isolation value %q is not valid. "+
-			"the valid values are: 'process', 'hyperv', 'default' and an empty string", isolation)
+		return nil, &common.BuildError{
+			Inner: fmt.Errorf("the isolation value %q is not valid. "+
+				"the valid values are: 'process', 'hyperv', 'default' and an empty string", isolation),
+			FailureReason: common.ConfigurationError,
+		}
 	}
 
 	ulimits, err := e.Config.Docker.GetUlimits()
 	if err != nil {
-		return nil, err
+		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
 	var (
@@ -1185,7 +1347,7 @@ func (e *executor) createHostConfig(isBuildContainer, imageIsPrivileged bool) (*
 	// Process security options to handle seccomp profile paths
 	securityOpt, err := e.processSecurityOpt(e.Config.Docker.SecurityOpt)
 	if err != nil {
-		return nil, fmt.Errorf("processing security options: %w", err)
+		return nil, &common.BuildError{Inner: fmt.Errorf("processing security options: %w", err), FailureReason: common.ConfigurationError}
 	}
 
 	dns, err := dnsServerAddrs(e.Config.Docker.DNS)
@@ -1193,11 +1355,20 @@ func (e *executor) createHostConfig(isBuildContainer, imageIsPrivileged bool) (*
 		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
 	}
 
+	memory, err := memoryResources(
+		e.Config.Docker.GetMemory,
+		e.Config.Docker.GetMemorySwap,
+		e.Config.Docker.GetMemoryReservation,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	return &container.HostConfig{
 		Resources: container.Resources{
-			Memory:            e.Config.Docker.GetMemory(),
-			MemorySwap:        e.Config.Docker.GetMemorySwap(),
-			MemoryReservation: e.Config.Docker.GetMemoryReservation(),
+			Memory:            memory.Memory,
+			MemorySwap:        memory.MemorySwap,
+			MemoryReservation: memory.MemoryReservation,
 			CgroupParent:      e.getCgroupParent(),
 			CpusetCpus:        e.Config.Docker.CPUSetCPUs,
 			CpusetMems:        e.Config.Docker.CPUSetMems,
@@ -1299,6 +1470,32 @@ func (e *executor) removeContainer(ctx context.Context, id string) error {
 	return nil
 }
 
+// shouldDisconnectContainer reports whether the container identified by id
+// (either a container ID or a container name) should be explicitly
+// disconnected from a network it is plugged into.
+//
+// Matching by container ID is Windows-only. The HNS backend does not release
+// endpoints on container removal, so every container (which callers identify
+// by ID) must be force-disconnected first (see
+// https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6872 and
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39382).
+//
+// On Linux the ID match is intentionally skipped. ContainerRemove with Force
+// already tears networking down, and force-disconnecting a container that has
+// exited but is not yet cleaned up triggers a Podman/netavark bug that drops
+// the network from Podman's store without a teardown, orphaning the bridge,
+// its route and its nftables chain
+// (https://github.com/containers/podman/issues/30106). With
+// FF_NETWORK_PER_BUILD this leaks one bridge per affected job. The name match
+// is kept on all platforms: it only matches the name-based callers that remove
+// a stale, same-named container, preserving the pre-19.2.0 behavior.
+func (e *executor) shouldDisconnectContainer(id, containerID, pluggedName string) bool {
+	if id == pluggedName {
+		return true
+	}
+	return e.info.OSType == osTypeWindows && id == containerID
+}
+
 func (e *executor) disconnectNetwork(ctx context.Context, id string) {
 	e.BuildLogger.Debugln("Disconnecting container", id, "from networks")
 
@@ -1317,12 +1514,12 @@ func (e *executor) disconnectNetwork(ctx context.Context, id string) {
 		}
 
 		for containerID, pluggedContainer := range inspected.Containers {
-			if id == containerID || id == pluggedContainer.Name {
+			if e.shouldDisconnectContainer(id, containerID, pluggedContainer.Name) {
 				// Docker container names include a leading "/", strip it for cleaner logs
 				containerName := strings.TrimPrefix(pluggedContainer.Name, "/")
 				err = e.dockerConn.NetworkDisconnect(ctx, netSummary.ID, id, true)
 				if err != nil {
-					e.BuildLogger.Warningln(
+					e.BuildLogger.Debugln(
 						"Can't disconnect container",
 						containerName,
 						"from network",
@@ -1331,7 +1528,7 @@ func (e *executor) disconnectNetwork(ctx context.Context, id string) {
 						err,
 					)
 				} else {
-					e.BuildLogger.Infoln(
+					e.BuildLogger.Debugln(
 						"Container",
 						containerName,
 						"disconnected from network",
@@ -1438,9 +1635,22 @@ func connectDocker(ctx context.Context, options common.ExecutorPrepareOptions, e
 	e.dockerConn = dockerConnection
 	e.info = info
 	e.serverAPIVersion = serverAPIVersion
+	e.isPodman = isPodmanRuntime(serverVersion)
 	e.waiter = wait.NewDockerKillWaiter(dockerConnection)
 
 	return nil
+}
+
+// isPodmanRuntime reports whether we're connected to Podman's Docker-compatible API
+// rather than Docker Engine.
+func isPodmanRuntime(v client.ServerVersionResult) bool {
+	if strings.Contains(strings.ToLower(v.Version), "podman") {
+		return true
+	}
+
+	return slices.ContainsFunc(v.Components, func(c system.ComponentVersion) bool {
+		return strings.Contains(strings.ToLower(c.Name), "podman")
+	})
 }
 
 type contextDialerFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -1530,26 +1740,83 @@ func (e *executor) createDependencies() error {
 func (e *executor) resumeDependencies() error {
 	envKey, err := common.ParseRuntimeEnvironmentKey(e.Build.RuntimeEnvironmentKey())
 	if err != nil {
-		return err
+		e.releaseOnCleanup = true
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf("parse runtime environment key: %w", err))
 	}
 	fields, err := parseEnvKeyFields(envKey.Fields)
 	if err != nil {
-		return err
+		e.releaseOnCleanup = true
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf("parse environment key fields: %w", err))
 	}
+
+	// Verify every container before adopting or starting anything.
+	acqKey := acquisitionKey(e.Build)
 
 	buildInspect, err := e.dockerConn.ContainerInspect(e.Context, fields.buildContainerID)
 	if err != nil {
-		return fmt.Errorf("build container %s not found: %w", fields.buildContainerID, err)
+		if docker.IsErrNotFound(err) {
+			e.releaseOnCleanup = true
+			return common.NewRuntimeEnvironmentUnavailableError(
+				fmt.Errorf("build container %s not found: %w", fields.buildContainerID, err))
+		}
+		return fmt.Errorf("build container %s inspect: %w", fields.buildContainerID, err)
 	}
-	e.buildContainerID = buildInspect.ID
-	e.buildContainer = &buildInspect
+
+	if err := e.verifyContainerOwnership(buildInspect, acqKey, "build container"); err != nil {
+		e.releaseOnCleanup = true
+		return err
+	}
 
 	helperInspect, err := e.dockerConn.ContainerInspect(e.Context, fields.helperContainerID)
 	if err != nil {
-		return fmt.Errorf("helper container %s not found: %w", fields.helperContainerID, err)
+		if docker.IsErrNotFound(err) {
+			e.releaseOnCleanup = true
+			return common.NewRuntimeEnvironmentUnavailableError(
+				fmt.Errorf("helper container %s not found: %w", fields.helperContainerID, err))
+		}
+		return fmt.Errorf("helper container %s inspect: %w", fields.helperContainerID, err)
 	}
+	if err := e.verifyContainerOwnership(helperInspect, acqKey, "helper container"); err != nil {
+		e.releaseOnCleanup = true
+		return err
+	}
+
+	serviceInspects, err := e.inspectServiceContainers(fields.serviceContainerIDs, acqKey)
+	if err != nil {
+		// A transient daemon error must not destroy a healthy environment.
+		if errors.Is(err, common.ErrRuntimeEnvironmentUnavailable) {
+			e.releaseOnCleanup = true
+		}
+		return err
+	}
+
+	if err := e.verifyEnvironmentExpiry(buildInspect, fields.buildContainerID); err != nil {
+		e.releaseOnCleanup = true
+		return err
+	}
+
+	e.buildContainerID = buildInspect.ID
+	e.buildContainer = &buildInspect
 	e.helperContainer = &helperInspect
 
+	if err := e.resumeSetupChain(buildInspect, fields, serviceInspects); err != nil {
+		return err
+	}
+
+	// Register containers for cleanup only after all steps succeed.
+	// On failure, the environment stays intact on the VM for retry.
+	e.temporary = append(e.temporary, buildInspect.ID, fields.helperContainerID)
+
+	return nil
+}
+
+// resumeSetupChain adopts the suspended environment's network, volumes and
+// services.
+func (e *executor) resumeSetupChain(
+	buildInspect container.InspectResponse,
+	fields envKeyFields,
+	serviceInspects []container.InspectResponse,
+) error {
 	if err := e.createLabeler(); err != nil {
 		return err
 	}
@@ -1580,15 +1847,72 @@ func (e *executor) resumeDependencies() error {
 		return err
 	}
 
-	if err := e.resumeServices(fields.serviceContainerIDs); err != nil {
-		return err
+	return e.resumeServices(serviceInspects)
+}
+
+// verifyContainerOwnership checks the acquisition key label, or the runner ID
+// label when there is no acquisition key.
+func (e *executor) verifyContainerOwnership(inspect container.InspectResponse, acqKey, role string) error {
+	if inspect.Config == nil {
+		return common.NewRuntimeEnvironmentUnavailableError(
+			fmt.Errorf("%s %s has no config (label missing)", role, inspect.ID))
 	}
-
-	// Register containers for cleanup only after all steps succeed.
-	// On failure, the environment stays intact on the VM for retry.
-	e.temporary = append(e.temporary, buildInspect.ID, fields.helperContainerID)
-
+	if acqKey == "" {
+		got, want := inspect.Config.Labels[common.RuntimeEnvironmentRunnerIDLabel], strconv.FormatInt(e.Config.ID, 10)
+		if got != want {
+			return common.NewRuntimeEnvironmentUnavailableError(
+				fmt.Errorf("%s %s runner ID mismatch: got %q, want %q", role, inspect.ID, got, want))
+		}
+		return nil
+	}
+	got := inspect.Config.Labels[labels.AcquisitionKeyLabel]
+	if got != acqKey {
+		return common.NewRuntimeEnvironmentUnavailableError(
+			fmt.Errorf("%s %s acquisition key mismatch: got %q, want %q",
+				role, inspect.ID, got, acqKey))
+	}
 	return nil
+}
+
+func (e *executor) inspectServiceContainers(serviceIDs []string, acqKey string) ([]container.InspectResponse, error) {
+	inspects := make([]container.InspectResponse, 0, len(serviceIDs))
+	for _, svcID := range serviceIDs {
+		svcInspect, err := e.dockerConn.ContainerInspect(e.Context, svcID)
+		if err != nil {
+			if docker.IsErrNotFound(err) {
+				return nil, common.NewRuntimeEnvironmentUnavailableError(
+					fmt.Errorf("service container %s not found: %w", svcID, err))
+			}
+			return nil, fmt.Errorf("service container %s inspect: %w", svcID, err)
+		}
+		if err := e.verifyContainerOwnership(svcInspect, acqKey, "service container"); err != nil {
+			return nil, err
+		}
+		inspects = append(inspects, svcInspect)
+	}
+	return inspects, nil
+}
+
+// verifyEnvironmentExpiry checks the expiry stamped on the build container,
+// not the runner's current TTL.
+func (e *executor) verifyEnvironmentExpiry(buildInspect container.InspectResponse, containerID string) error {
+	if buildInspect.Config == nil {
+		return common.NewRuntimeEnvironmentUnavailableError(
+			fmt.Errorf("build container %s has no config", containerID))
+	}
+	stamp, ok := buildInspect.Config.Labels[common.RuntimeEnvironmentExpiresAtLabel]
+	if !ok || stamp == "" {
+		return common.NewRuntimeEnvironmentUnavailableError(
+			fmt.Errorf("build container %s missing expiry stamp", containerID))
+	}
+	expiresAt, err := common.ParseRuntimeEnvironmentExpiry(stamp)
+	if err != nil {
+		return common.NewRuntimeEnvironmentUnavailableError(
+			fmt.Errorf("build container %s invalid expiry stamp: %w", containerID, err))
+	}
+	// Keep the original expiry so objects created on resume carry it forward.
+	e.expiresAt = expiresAt
+	return common.CheckRuntimeEnvironmentExpiry(expiresAt, time.Now())
 }
 
 func (e *executor) createVolumes() error {
@@ -1650,7 +1974,11 @@ func (e *executor) Prepare(options common.ExecutorPrepareOptions) error {
 		}
 	}
 
+	e.expiresAt = options.Config.RuntimeEnvironmentExpiresAt(time.Now())
+
 	e.AbstractExecutor.PrepareConfiguration(options)
+
+	useAcquisitionSlot(e.Build)
 
 	var err error
 	e.logConfig, err = options.Config.Docker.GetLogConfig()
@@ -1659,6 +1987,17 @@ func (e *executor) Prepare(options common.ExecutorPrepareOptions) error {
 			Inner:         fmt.Errorf("creating docker log configuration: %w", err),
 			FailureReason: common.ConfigurationError,
 		}
+	}
+
+	if err := options.Config.Docker.ValidateMemory(); err != nil {
+		return &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
+	}
+
+	// The guards read only the build and config, so they run before Connect:
+	// a refused job neither dials the instance nor creates a docker object.
+	// Each returns a BuildError, so prepare is not retried.
+	if err := e.checkSuspendResumeGuards(options); err != nil {
+		return err
 	}
 
 	err = e.dockerConnector.Connect(e.Context, options, e)
@@ -1754,15 +2093,62 @@ func (e *executor) setupDefaultExecutorOptions(os string) {
 }
 
 func (e *executor) prepareHelperImage() (helperimage.Info, error) {
-	return helperimage.Get(common.AppVersion.Version, helperimage.Config{
-		OSType:        e.info.OSType,
-		Architecture:  e.info.Architecture,
-		KernelVersion: e.info.KernelVersion,
-		Shell:         e.Config.Shell,
-		Flavor:        e.ExpandValue(e.Config.Docker.HelperImageFlavor),
-		ProxyExec:     e.Config.IsProxyExec(),
-		Concrete:      e.Build.IsFeatureFlagOn(featureflags.UseConcrete),
-	})
+	cfg := helperimage.Config{
+		OSType:                e.info.OSType,
+		Architecture:          e.info.Architecture,
+		KernelVersion:         e.info.KernelVersion,
+		Shell:                 e.Config.Shell,
+		Flavor:                e.ExpandValue(e.Config.Docker.HelperImageFlavor),
+		ProxyExec:             e.Config.IsProxyExec(),
+		Concrete:              e.Build.IsFeatureFlagOn(featureflags.UseConcrete),
+		HelperImageOverridden: e.ExpandValue(e.Config.Docker.HelperImage) != "",
+	}
+	if warning := helperimage.FlavorWarning(cfg); warning != "" {
+		e.BuildLogger.Warningln(warning)
+	}
+
+	info, err := helperimage.Get(common.AppVersion.Version, cfg)
+	if err != nil {
+		return info, err
+	}
+	if info.VersionFallback {
+		e.logVersionFallback(info.Warnings)
+		return info, nil
+	}
+	for _, w := range info.Warnings {
+		e.BuildLogger.Warningln(w)
+	}
+	return info, nil
+}
+
+// logVersionFallback logs the note that an older helper image was chosen for an
+// unknown Windows build. Windows runs older container images on newer hosts under
+// Hyper-V isolation. Under process isolation it depends on the host: on Azure,
+// Server 2025 ran the 21H2 image but not 1809, Server 2022 did not run 1809, and
+// Windows 11 24H2 ran 21H2 but not 1809
+// (https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39956).
+// Microsoft publishes no rule we can compute, so we fall back and warn rather
+// than block.
+// https://learn.microsoft.com/en-us/virtualization/windowscontainers/deploy-containers/version-compatibility
+func (e *executor) logVersionFallback(notes []string) {
+	iso := container.Isolation(e.Config.Docker.Isolation)
+	if iso.IsDefault() {
+		iso = e.info.Isolation
+	}
+	if iso.IsHyperV() {
+		for _, n := range notes {
+			e.BuildLogger.Println(n)
+		}
+		return
+	}
+	for _, n := range notes {
+		e.BuildLogger.Warningln(n)
+	}
+	e.BuildLogger.Warningln(
+		"Process isolation may not run an older Windows container image on this host." +
+			" If the helper container fails to start, set isolation = \"hyperv\"" +
+			" or configure helper_image.",
+	)
 }
 
 func (e *executor) prepareBuildsDir(options common.ExecutorPrepareOptions) error {
@@ -1787,6 +2173,69 @@ func (e *executor) prepareBuildsDir(options common.ExecutorPrepareOptions) error
 	return nil
 }
 
+// checkSuspendResumeGuards refuses suspend/resume setups whose environments
+// the cleanup can't reach.
+func (e *executor) checkSuspendResumeGuards(options common.ExecutorPrepareOptions) error {
+	build := options.Build
+	cfg := options.Config
+
+	rtKey := build.RuntimeEnvironmentKey()
+	acqKey := acquisitionKey(build)
+	willSuspend := build.WillSuspend()
+
+	if (willSuspend || rtKey != "") && acqKey == "" {
+		return &common.BuildError{
+			Inner:         errors.New("docker TTL suspend/resume requires the docker-autoscaler executor"),
+			FailureReason: common.ConfigurationError,
+		}
+	}
+
+	if (willSuspend || rtKey != "") && cfg.Autoscaler != nil && cfg.Autoscaler.VMIsolation.Enabled {
+		return &common.BuildError{
+			Inner:         errors.New("docker TTL suspend/resume is not supported with vm_isolation"),
+			FailureReason: common.ConfigurationError,
+		}
+	}
+
+	// The two dial modes can reach different daemons (environmentDialContext).
+	// Release only sees the runner config value, and a resume with a different
+	// value would look for its containers on another daemon.
+	if willSuspend || rtKey != "" {
+		buildDialStdio := build.IsFeatureFlagOn(featureflags.UseDockerAutoscalerDialStdio)
+		configDialStdio := cfg.IsFeatureFlagOn(featureflags.UseDockerAutoscalerDialStdio)
+		if buildDialStdio != configDialStdio {
+			return &common.BuildError{
+				Inner:         errors.New("FF_USE_DOCKER_AUTOSCALER_DIAL_STDIO must be set at the runner level, not as a CI variable"),
+				FailureReason: common.ConfigurationError,
+			}
+		}
+	}
+
+	if !willSuspend {
+		return nil
+	}
+
+	// Must be enabled at the runner level. A CI variable alone would create
+	// environments the shared sweep never visits (it gates on the runner-level FF).
+	if !cfg.IsFeatureFlagOn(featureflags.SuspendableEnvironments) {
+		return &common.BuildError{
+			Inner:         errors.New("FF_SUSPENDABLE_ENVIRONMENTS must be enabled at the runner level"),
+			FailureReason: common.ConfigurationError,
+		}
+	}
+
+	// Release filters by the runner-id label. A zero ID would match the
+	// environments of every runner with an unset ID.
+	if cfg.ID <= 0 {
+		return &common.BuildError{
+			Inner:         errors.New("docker TTL suspend requires a positive runner registration ID"),
+			FailureReason: common.ConfigurationError,
+		}
+	}
+
+	return nil
+}
+
 func (e *executor) Cleanup() {
 	if e.Config.Docker == nil {
 		// if there's no Docker config, we got here because Prepare() failed
@@ -1801,6 +2250,14 @@ func (e *executor) Cleanup() {
 			e.BuildLogger.WithFields(log.DeprecatedField("error", err)).Debugln("Failed to close the client")
 		}
 	}()
+
+	// Release by label while the tunnel is still open: the defer above closes it
+	// after this block returns.
+	if e.releaseOnCleanup {
+		e.performLabelRelease()
+		e.AbstractExecutor.Cleanup()
+		return
+	}
 
 	if e.suspended {
 		e.BuildLogger.Debugln("Job suspended; preserving containers, volumes, and network")
@@ -1841,6 +2298,31 @@ func (e *executor) Cleanup() {
 	}
 
 	e.AbstractExecutor.Cleanup()
+}
+
+// performLabelRelease runs label-based teardown for an expired or
+// label-mismatched suspended environment.
+func (e *executor) performLabelRelease() {
+	acqKey := acquisitionKey(e.Build)
+	if e.dockerConn == nil {
+		e.BuildLogger.WithFields(logrus.Fields{"acquisition_key": acqKey}).
+			Errorln("Environment unreachable during label-based release; containers left on instance")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dockerCleanupTimeout)
+	defer cancel()
+	err := releaseByLabel(ctx, e.dockerConn, e.Config.ID, acqKey)
+	switch {
+	case err == nil:
+	case errors.Is(err, autoscaler.ErrEnvironmentNotFound):
+		// Expected when a resume found the environment's containers gone.
+		e.BuildLogger.Debugln("Label-based release found no containers; the environment is already gone")
+	default:
+		releaseFields := logrus.Fields{"acquisition_key": acqKey}
+		log.AddDeprecatedField(releaseFields, "error", err)
+		e.BuildLogger.WithFields(releaseFields).
+			Errorln("Label-based release failed; some resources may remain on instance")
+	}
 }
 
 // sendSIGTERMToContainerProcs exec's into the specified container and executes the script
@@ -1942,7 +2424,7 @@ func (e *executor) createHostConfigForServiceHealthCheck(service *serviceInfo) *
 	// we only get a service IP from the default network, for other networks, Docker
 	// already provides DNS entries
 	for _, ip := range service.IP {
-		extraHosts = []string{service.ID[:min(12, len(service.ID))] + ":" + ip}
+		extraHosts = append(extraHosts, service.ID[:min(12, len(service.ID))]+":"+ip)
 	}
 
 	return &container.HostConfig{
@@ -2091,6 +2573,10 @@ func (e *executor) prepareContainerLabels(otherLabels map[string]string) map[str
 	for k, v := range e.Config.Docker.ContainerLabels {
 		l[k] = e.Build.Variables.ExpandValue(v)
 	}
+
+	// The raw container_labels above can name an environment label, so the
+	// environment labels are applied again on top.
+	maps.Copy(l, e.labeler.EnvLabels())
 
 	return l
 }

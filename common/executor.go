@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"time"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
@@ -90,6 +91,12 @@ type Executor interface {
 	SetCurrentStage(stage ExecutorStage)
 }
 
+// ContextSetter is an optional interface that executors can implement
+// to receive the build's execution context after preparation completes.
+type ContextSetter interface {
+	SetContext(ctx context.Context)
+}
+
 // SuspendableExecutor is implemented by executors that can preserve a job's
 // workload state across job boundaries.
 type SuspendableExecutor interface {
@@ -100,6 +107,20 @@ type SuspendableExecutor interface {
 	// Resume rebuilds the workload state from the fields produced by a prior
 	// Suspend call.
 	Resume(ctx context.Context, fields url.Values) error
+}
+
+// RuntimeEnvironmentSweeper is implemented by executor providers that can
+// find and remove suspended environments past the TTL. The runner manager
+// calls it periodically for every runner with suspendable environments
+// enabled. Implementations discover environments from the backing
+// infrastructure or from state they persist, never from in-memory state
+// alone, so cleanup survives a manager restart.
+type RuntimeEnvironmentSweeper interface {
+	// SweepRuntimeEnvironments removes this runner's suspended environments
+	// whose expiry stamp is sweepable at now (see RuntimeEnvironmentSweepable).
+	// Environments still in use by a job and environments without an expiry
+	// stamp must be left alone.
+	SweepRuntimeEnvironments(ctx context.Context, config *RunnerConfig, now time.Time) error
 }
 
 var ErrExecutorStepRunnerConnectNotSupported = fmt.Errorf("executor does not support step-runner connect")
@@ -118,7 +139,9 @@ type ManagedExecutorProvider interface {
 	// Init method is a hook allowing to add such behavior.
 	//
 	// Init MUST BE NON-BLOCKING!
-	Init()
+	//
+	// The argument receives the global configuration, which may be nil.
+	Init(config *Config)
 
 	// Shutdown terminates the executor provider.
 	//
@@ -134,6 +157,37 @@ type ManagedExecutorProvider interface {
 	// configured timeout.
 	// Second argument receives the global configuration, which may be nil.
 	Shutdown(ctx context.Context, config *Config)
+}
+
+// CanaryAcquirer is an optional interface for executor providers whose Acquire
+// can decline a job until capacity is free, when the boot-verify canary is
+// itself what frees that capacity and so must not wait for it.
+type CanaryAcquirer interface {
+	// AcquireCanary is Acquire without the capacity check. The data is released with Release.
+	AcquireCanary(config *RunnerConfig) (ExecutorData, error)
+}
+
+// WarmupReporter is an optional interface for executor providers that build
+// capacity at startup. /health/ready waits for it after boot-verify.
+type WarmupReporter interface {
+	// WarmupReady reports whether every runner in runners has enough capacity
+	// or has run out of warm-up time. pending describes what is still being
+	// waited on.
+	WarmupReady(runners []*RunnerConfig) (ready bool, pending string)
+}
+
+// ShutdownAwareExecutorProvider can release resources while jobs are still running.
+type ShutdownAwareExecutorProvider interface {
+	ManagedExecutorProvider
+
+	// BeginShutdown is called when the runner stops requesting jobs and starts
+	// waiting for the running ones. Acquire calls already in progress complete;
+	// Release and Shutdown are still called afterwards.
+	//
+	// BeginShutdown MUST BE NON-BLOCKING.
+	//
+	// The argument receives the global configuration, which may be nil.
+	BeginShutdown(config *Config)
 }
 
 // ExecutorProvider is responsible for managing the lifetime of executors, acquiring resources,

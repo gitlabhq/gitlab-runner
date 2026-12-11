@@ -1,4 +1,4 @@
-image: registry.gitlab.com/gitlab-org/ci-cd/runner-tools/runner-linters:2.12.2-go1.26.5
+image: registry.gitlab.com/gitlab-org/ci-cd/runner-tools/runner-linters:2.15.0-go1.26.11
 
 setup_script:
   - export GOTOOLCHAIN=local
@@ -36,5 +36,5 @@ cache:
     - .cache/node/        # Node.js runtime — version-checked, skips download on hit
     - .cache/gomod/       # Go module cache (GOMODCACHE redirected here)
     - .cache/npm-global/  # duo-cli and other global npm packages
-    - .tmp/               # make tools: golangci-lint, mockery, etc.
+    - .tmp/               # make tools: protoc, mage, gitlab-changelog, etc.
     - tmp/                # make development_setup: test git fixtures

@@ -21,9 +21,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/distribution/reference"
 	"github.com/docker/cli/cli/config/types"
 	jsonpatch "github.com/evanphx/json-patch"
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/jpillora/backoff"
 	"github.com/sirupsen/logrus"
 	api "k8s.io/api/core/v1"
@@ -60,9 +61,10 @@ import (
 )
 
 const (
-	buildContainerName          = "build"
-	helperContainerName         = "helper"
-	initPermissionContainerName = "init-permissions"
+	buildContainerName           = "build"
+	helperContainerName          = "helper"
+	initPermissionContainerName  = "init-permissions"
+	uidGIDCollectorContainerName = "init-build-uid-gid-collector"
 
 	detectShellScriptName         = "detect_shell_script"
 	pwshJSONTerminationScriptName = "terminate_with_json_script"
@@ -91,6 +93,11 @@ const (
 
 	serviceContainerPrefix = "svc-"
 
+	registryAuthMountPath    = "/etc/gitlab-runner-helper/registry-auth"
+	registryAuthVolumePrefix = "registry-auth-"
+	// Credentials the job can already read, next to .dockercfg in the same secret.
+	jobDockerConfigKey = "job.dockercfg"
+
 	// runnerLabelNamespace is used to build the k8s objects' labels and annotations, and for checking if user-defined
 	// labels and label overwrites are allowed; i.e. labels within this namespace cannot be set or overwritten by
 	// users, though other labels can.
@@ -108,12 +115,13 @@ const (
 	//   key (UID:count) ≈ 40 B + string header 16 B + time.Time 24 B + LRU links 16 B ≈ 96 B
 	//   For 100k entries, worst‑case RAM ≈ 10 MB.
 	podEventLRUCapacity = 100000
-	podEventStateTTL    = 2 * time.Hour
 
 	suspendBuildsSubPath = "builds"
 )
 
 var (
+	// Duplicated in executors/kubernetes/autoscaler for pause pod labels, because that
+	// package cannot import this one. Keep the two definitions in sync.
 	runnerLabelNamespacePattern = regexp.MustCompile(`(?i)(^|.*\.)` + regexp.QuoteMeta(runnerLabelNamespace) + `(\/.*|$)`)
 
 	PropagationPolicy = metav1.DeletePropagationBackground
@@ -246,8 +254,156 @@ type podContainerError struct {
 	reason        string
 }
 
-func (p *podContainerError) Error() string {
-	return fmt.Sprintf("Error in container %s: exit code: %d, reason: '%s'", p.containerName, p.exitCode, p.reason)
+func (e *podContainerError) Error() string {
+	if e.reason == containerOOMKilledReason {
+		return fmt.Sprintf("Error in container %s: exit code: %d, reason: '%s'\n%s", e.containerName, e.exitCode, e.reason, containerMemoryDocsURL)
+	}
+	return fmt.Sprintf("Error in container %s: exit code: %d, reason: '%s'", e.containerName, e.exitCode, e.reason)
+}
+
+// podContainerBuildError classifies a podContainerError that reports an OOM
+// kill as a configuration error, keeping the container's exit code so that
+// allow_failure: exit_codes still matches. An error that is already a
+// *common.BuildError has been classified and is returned as is.
+func podContainerBuildError(err error) error {
+	var buildErr *common.BuildError
+	if errors.As(err, &buildErr) {
+		return err
+	}
+
+	var containerErr *podContainerError
+	if errors.As(err, &containerErr) && containerErr.reason == containerOOMKilledReason {
+		return &common.BuildError{
+			Inner:         err,
+			ExitCode:      common.NormalizeExitCode(containerErr.exitCode),
+			FailureReason: common.ConfigurationError,
+		}
+	}
+
+	return err
+}
+
+const (
+	containerOOMKilledReason = "OOMKilled"
+
+	// oomKilledExitStatus is the exit status a process killed by the OOM
+	// killer leaves behind (128 + SIGKILL).
+	oomKilledExitStatus = 137
+
+	// containerNotFoundErrorFragment matches the error the API server returns
+	// when attaching to or exec'ing into a container that is no longer
+	// running. client-go surfaces it from the SPDY upgrade as, for example:
+	//
+	//	unable to upgrade connection: container not found ("helper")
+	//
+	// It is not a typed error, so it can only be recognised by its message.
+	containerNotFoundErrorFragment = "container not found"
+
+	containerMemoryDocsURL = "https://docs.gitlab.com/runner/executors/kubernetes/#memory-requests-and-limits"
+)
+
+// containerOOMKilledError wraps an attach/exec failure that turned out to be
+// caused by the target container having been OOM-killed. The inner error is
+// either the API server's "container not found" or the exec's exit status
+// 137, neither of which names the cause, so the message states it and links
+// to the memory limits documentation.
+type containerOOMKilledError struct {
+	containerName string
+	inner         error
+}
+
+func (e *containerOOMKilledError) Error() string {
+	return fmt.Sprintf(
+		"%s container was OOM-killed (memory limit exceeded). See: %s\nOriginal error: %v",
+		e.containerName,
+		containerMemoryDocsURL,
+		e.inner,
+	)
+}
+
+func (e *containerOOMKilledError) Unwrap() error {
+	return e.inner
+}
+
+// containerOOMKilledExitCode reports whether the named container in pod is,
+// or was last, terminated with reason OOMKilled, and if so the exit code it
+// terminated with.
+func containerOOMKilledExitCode(pod *api.Pod, containerName string) (int, bool) {
+	if pod == nil {
+		return 0, false
+	}
+
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != containerName {
+			continue
+		}
+
+		if t := cs.State.Terminated; t != nil && t.Reason == containerOOMKilledReason {
+			return int(t.ExitCode), true
+		}
+		if t := cs.LastTerminationState.Terminated; t != nil && t.Reason == containerOOMKilledReason {
+			return int(t.ExitCode), true
+		}
+	}
+
+	return 0, false
+}
+
+// classifyOOMKilledError checks whether an attach/exec error was caused by the
+// target container being OOM-killed. It looks the pod up when the API server
+// reports the container as gone ("container not found"), or when the command
+// exited with status 137, which is all an OOM kill leaves behind in legacy
+// exec mode where nothing watches the pod while a stage runs.
+//
+// If the container was OOM-killed, the error is wrapped in a
+// containerOOMKilledError inside a common.BuildError classified as a
+// configuration error and carrying the container's exit code. Any other error,
+// or a failure to look up the pod, is returned unchanged.
+//
+// The exit-137 check is best-effort: the pod is fetched right after the exec
+// returns, and the kubelet may not have recorded the container as terminated
+// yet, in which case the OOM kill is not detected and the original error is
+// returned.
+func (s *executor) classifyOOMKilledError(ctx context.Context, containerName string, err error) error {
+	if err == nil {
+		return nil
+	}
+
+	isNotFound := strings.Contains(err.Error(), containerNotFoundErrorFragment)
+
+	var exitErr exec.CodeExitError
+	isOOMExitCode := errors.As(err, &exitErr) && exitErr.ExitStatus() == oomKilledExitStatus
+
+	if !isNotFound && !isOOMExitCode {
+		return err
+	}
+
+	var pod *api.Pod
+	getErr := retry.WithFn(s, func() error {
+		var innerErr error
+		// kubeAPI: pods, get
+		pod, innerErr = s.kubeClient.CoreV1().
+			Pods(s.pod.Namespace).Get(ctx, s.pod.Name, metav1.GetOptions{})
+		return innerErr
+	}).Run()
+	if getErr != nil {
+		s.BuildLogger.Debugln(fmt.Sprintf(
+			"Could not get pod %q to check whether container %q was OOM-killed: %v",
+			s.pod.Name, containerName, getErr,
+		))
+		return err
+	}
+
+	exitCode, oomKilled := containerOOMKilledExitCode(pod, containerName)
+	if !oomKilled {
+		return err
+	}
+
+	return &common.BuildError{
+		Inner:         &containerOOMKilledError{containerName: containerName, inner: err},
+		ExitCode:      common.NormalizeExitCode(exitCode),
+		FailureReason: common.ConfigurationError,
+	}
 }
 
 type kubernetesOptions struct {
@@ -315,6 +471,8 @@ type executor struct {
 
 	newLogProcessor func() logProcessor
 
+	remoteExecutor RemoteExecutor
+
 	remoteProcessTerminated chan shells.StageCommandStatus
 
 	requireSharedBuildsDir *bool
@@ -344,11 +502,16 @@ type executor struct {
 	// only used when FF_SUSPENDABLE_ENVIRONMENTS is enabled
 	isResume                bool
 	suspendServiceDataPaths map[string]string // canonical service name → SuspendDataPath from runner config
+
+	// resumeStarted is true once Run is called, so a resume whose Prepare
+	// failed, even after its pod was created, keeps the suspended environment.
+	// A resume that fails in Run before its pod exists keeps it too.
+	resumeStarted bool
 }
 
 type podEventState struct {
 	lastFetched time.Time
-	seen        *expirable.LRU[string, time.Time]
+	seen        *simplelru.LRU[string, time.Time]
 }
 
 type podWatcher interface {
@@ -386,6 +549,10 @@ func (s *executor) prepareConnections(options common.ExecutorPrepareOptions) err
 	}
 
 	s.prepareOptions(options.Build)
+
+	if err := s.validateServiceHealthCheckPorts(); err != nil {
+		return &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
+	}
 
 	if err := s.prepareServiceOverwrites(s.options.Services); err != nil {
 		return &common.BuildError{
@@ -438,6 +605,9 @@ func (s *executor) prepareInfrastructure(ctx context.Context) error {
 			FailureReason: common.ConfigurationError,
 		}
 	}
+	for _, w := range s.helperImageInfo.Warnings {
+		s.BuildLogger.Warningln(w)
+	}
 
 	// setup default executor options based on OS type
 	s.setupDefaultExecutorOptions(s.helperImageInfo.OSType)
@@ -457,11 +627,7 @@ func (s *executor) prepareInfrastructure(ctx context.Context) error {
 		return err
 	}
 
-	if imageNameFromConfig := s.ExpandValue(s.Config.Kubernetes.HelperImage); imageNameFromConfig != "" {
-		s.BuildLogger.Debugln(fmt.Sprintf("Using helper image: %s (overridden, default would be %s:%s)", imageNameFromConfig, s.helperImageInfo.Name, s.helperImageInfo.Tag))
-	} else {
-		s.BuildLogger.Debugln(fmt.Sprintf("Using helper image: %s:%s", s.helperImageInfo.Name, s.helperImageInfo.Tag))
-	}
+	s.logHelperImage()
 
 	if err = s.AbstractExecutor.PrepareBuildAndShell(); err != nil {
 		return &common.BuildError{
@@ -477,6 +643,7 @@ func (s *executor) prepareInfrastructure(ctx context.Context) error {
 		}
 	}
 
+	maxSyncDuration := s.Config.Kubernetes.RequestRetryBackoffMax.Get()
 	s.podWatcher = s.newPodWatcher(podWatcherConfig{
 		ctx:             ctx,
 		logger:          &s.BuildLogger,
@@ -484,11 +651,19 @@ func (s *executor) prepareInfrastructure(ctx context.Context) error {
 		featureChecker:  s.featureChecker,
 		namespace:       s.configurationOverwrites.namespace,
 		labels:          s.buildLabels(),
-		maxSyncDuration: s.Config.Kubernetes.RequestRetryBackoffMax.Get(),
+		maxSyncDuration: maxSyncDuration,
 		retryProvider:   s,
 	})
 	if err := s.podWatcher.Start(); err != nil {
-		return fmt.Errorf("starting pod watcher: %w", err)
+		// The watcher only speeds up the detection of terminal pod errors, and keeps syncing in the
+		// background. A slow API server must not fail the job.
+		if !errors.Is(err, watchers.ErrCacheNotSynced) {
+			return fmt.Errorf("starting pod watcher: %w", err)
+		}
+		s.BuildLogger.Warningln(fmt.Sprintf(
+			"Pod watcher did not finish its initial sync within %s (retry_backoff_max): %v. The job continues and the watcher keeps syncing in the background. Terminal pod errors are detected after it syncs.",
+			maxSyncDuration, err,
+		))
 	}
 
 	if s.Build.UseNativeSteps() {
@@ -496,6 +671,17 @@ func (s *executor) prepareInfrastructure(ctx context.Context) error {
 	}
 
 	return s.waitForServices(ctx)
+}
+
+func (s *executor) logHelperImage() {
+	switch {
+	case s.Config.Kubernetes.HelperImage == "":
+		s.BuildLogger.Println(fmt.Sprintf("Using helper image: %s", s.helperImageInfo))
+	case s.helperImageInfo.Tag == "":
+		s.BuildLogger.Println(fmt.Sprintf("Using helper image: %s (overridden; default could not be determined)", s.getHelperImage()))
+	default:
+		s.BuildLogger.Println(fmt.Sprintf("Using helper image: %s (overridden, default would be %s)", s.getHelperImage(), s.helperImageInfo))
+	}
 }
 
 func (s *executor) Prepare(options common.ExecutorPrepareOptions) error {
@@ -623,6 +809,10 @@ func (s *executor) prepareHelperImage() (helperimage.Info, error) {
 		}
 	}
 
+	if warning := helperimage.FlavorWarning(config); warning != "" {
+		s.BuildLogger.Warningln(warning)
+	}
+
 	return helperimage.Get(common.AppVersion.Version, config)
 }
 
@@ -638,7 +828,8 @@ func (s *executor) retrieveHelperImageConfig() helperimage.Config {
 		// steps bootstrap copies into the scripts emptyDir so get_sources
 		// does not depend on the user's build image. Mirrors the docker
 		// executor (executors/docker/docker.go).
-		Concrete: s.Build.IsFeatureFlagOn(featureflags.UseConcrete),
+		Concrete:              s.Build.IsFeatureFlagOn(featureflags.UseConcrete),
+		HelperImageOverridden: s.ExpandValue(s.Config.Kubernetes.HelperImage) != "",
 	}
 
 	if !s.Config.Kubernetes.HelperImageAutosetArchAndOS {
@@ -655,6 +846,8 @@ func (s *executor) retrieveHelperImageConfig() helperimage.Config {
 }
 
 func (s *executor) Run(cmd common.ExecutorCommand) error {
+	s.resumeStarted = true
+
 	return s.withPullRetry(cmd.Context, func() error {
 		if s.Build.IsFeatureFlagOn(featureflags.UseLegacyKubernetesExecutionStrategy) {
 			s.BuildLogger.Debugln("Starting Kubernetes command...")
@@ -680,6 +873,9 @@ func (s *executor) withPullRetry(ctx context.Context, dispatch func() error) err
 		var imagePullErr *pull.ImagePullError
 		if errors.As(err, &imagePullErr) {
 			if s.pullManager.UpdatePolicyForContainer(attempt, imagePullErr) {
+				// Stop watching the failed pod before deleting it, so its deletion
+				// event is not reported against the next attempt's pod.
+				s.podWatcher.UpdatePodName("")
 				cleanupCtx, cancel := context.WithTimeout(
 					context.Background(), s.Config.Kubernetes.GetCleanupResourcesTimeout())
 				s.cleanupResources(cleanupCtx)
@@ -827,7 +1023,7 @@ func (s *executor) initPodEventState() {
 		return
 	}
 
-	cache := expirable.NewLRU[string, time.Time](podEventLRUCapacity, nil, podEventStateTTL)
+	cache, _ := simplelru.NewLRU[string, time.Time](podEventLRUCapacity, nil)
 
 	s.podEventState = &podEventState{seen: cache}
 }
@@ -907,6 +1103,11 @@ func (s *executor) runWithExecLegacy(cmd common.ExecutorCommand) error {
 	select {
 	case err := <-s.runInContainerWithExec(ctx, containerName, containerCommand, cmd.Script, stdout, stderr):
 		s.BuildLogger.Debugln(fmt.Sprintf("Container %q exited with error: %v", containerName, err))
+		// Already classified (for example an OOM kill): don't turn it into a script failure.
+		var buildErr *common.BuildError
+		if errors.As(err, &buildErr) {
+			return err
+		}
 		var exitError exec.CodeExitError
 		if err != nil && errors.As(err, &exitError) {
 			return &common.BuildError{Inner: err, ExitCode: common.NormalizeExitCode(exitError.ExitStatus()), FailureReason: common.ScriptFailure}
@@ -1069,10 +1270,12 @@ func (s *executor) stageCancellationScript(stage string) string {
 
 		// a filtration is made to only keep those related to the ongoing stage script name
 		// The subprocess of each PIDs is also retrieve if any.
+		// Children are matched on the PPID in /proc/<pid>/stat, because /proc/<pid>/task/<pid>/children
+		// needs CONFIG_PROC_CHILDREN. The PPID follows the last ")", as the command name can contain one.
 		return "kill -TERM $(for item in $(" + searchPIDs + " | grep -e '" +
 			s.scriptName(stage) +
-			" $' | awk '{print $1}'); do test -f /proc/${item}/task/${item}/children" +
-			" && cat /proc/${item}/task/${item}/children && echo; done) 2> /dev/null"
+			" $' | awk '{print $1}'); do cat /proc/[0-9]*/stat" +
+			" | awk -v ppid=\"${item}\" '{ pid = $1; sub(/.*[)] /, \"\"); if ($2 == ppid) print pid }'; done) 2> /dev/null"
 	}
 }
 
@@ -1170,7 +1373,16 @@ func (s *executor) buildInitContainers() ([]api.Container, error) {
 }
 
 func (s *executor) waitForPod(ctx context.Context, writer io.WriteCloser) error {
-	status, err := waitForPodRunning(ctx, s.kubeClient, s.pod, writer, s.Config.Kubernetes, buildContainerName)
+	onScheduled := func(nodeName string) {
+		if data, ok := podExecutorData(s.Build.ExecutorData); ok {
+			data.NodeName = nodeName
+		}
+		if c, ok := s.Build.ExecutorData.(interface{ PodScheduled() }); ok {
+			c.PodScheduled()
+		}
+	}
+
+	status, err := waitForPodRunning(ctx, s.kubeClient, s.pod, writer, s.Config.Kubernetes, onScheduled, buildContainerName)
 	if err != nil {
 		return fmt.Errorf("waiting for pod running: %w", err)
 	}
@@ -1271,14 +1483,18 @@ func (s *executor) initContainerResources() api.ResourceRequirements {
 }
 
 func (s *executor) podResourcesReference() *api.ResourceRequirements {
-	resources := api.ResourceRequirements{}
-
-	if s.configurationOverwrites != nil {
-		resources.Limits = s.configurationOverwrites.podLimits
-		resources.Requests = s.configurationOverwrites.podRequests
+	if s.configurationOverwrites == nil {
+		return nil
 	}
 
-	return &resources
+	if len(s.configurationOverwrites.podLimits) == 0 && len(s.configurationOverwrites.podRequests) == 0 {
+		return nil
+	}
+
+	return &api.ResourceRequirements{
+		Limits:   s.configurationOverwrites.podLimits,
+		Requests: s.configurationOverwrites.podRequests,
+	}
 }
 
 func (s *executor) buildPermissionsInitContainer(os string) (api.Container, error) {
@@ -1360,7 +1576,7 @@ func (s *executor) buildPermissionsInitContainer(os string) (api.Container, erro
 }
 
 func (s *executor) buildUiGidCollector(os string) (api.Container, error) {
-	const containerName = "init-build-uid-gid-collector"
+	const containerName = uidGIDCollectorContainerName
 
 	kubernetesOptions := s.options.Image.ExecutorOptions.Kubernetes.Expand(s.Build.GetAllVariables())
 	securityContext := s.getSecurityContextWithUIDGID(
@@ -1430,7 +1646,7 @@ func (s *executor) processLogs(ctx context.Context) {
 			if !ok {
 				return
 			}
-			s.forwardLogLine(logger, line)
+			s.forwardLogLine(ctx, logger, line)
 		case err, ok := <-errCh:
 			if !ok {
 				continue
@@ -1442,12 +1658,19 @@ func (s *executor) processLogs(ctx context.Context) {
 
 			exitCode := common.NormalizeExitCode(getExitCode(err))
 			// Script can be kept to nil as not being used after the exitStatus is received
-			s.remoteProcessTerminated <- shells.StageCommandStatus{CommandExitCode: &exitCode}
+			s.sendStageStatus(ctx, shells.StageCommandStatus{CommandExitCode: &exitCode})
 		}
 	}
 }
 
-func (s *executor) forwardLogLine(w io.Writer, line string) {
+func (s *executor) sendStageStatus(ctx context.Context, status shells.StageCommandStatus) {
+	select {
+	case s.remoteProcessTerminated <- status:
+	case <-ctx.Done():
+	}
+}
+
+func (s *executor) forwardLogLine(ctx context.Context, w io.Writer, line string) {
 	var status shells.StageCommandStatus
 	if !status.TryUnmarshal(line) {
 		if _, err := w.Write([]byte(line)); err != nil {
@@ -1463,7 +1686,7 @@ func (s *executor) forwardLogLine(w io.Writer, line string) {
 	s.remoteStageStatusMutex.Unlock()
 
 	if status.IsExited() {
-		s.remoteProcessTerminated <- status
+		s.sendStageStatus(ctx, status)
 	}
 }
 
@@ -1475,7 +1698,7 @@ func (s *executor) forwardLogLine(w io.Writer, line string) {
 func getExitCode(err error) int {
 	var exitErr exec.CodeExitError
 	if errors.As(err, &exitErr) {
-		return exitErr.Code
+		return exitErr.ExitStatus()
 	}
 	return unknownLogProcessorExitCode
 }
@@ -1522,6 +1745,11 @@ func (s *executor) saveScriptOnEmptyDir(ctx context.Context, scriptName, contain
 		stderr,
 	):
 		s.BuildLogger.Debugln(fmt.Sprintf("Container %q exited with error: %v", containerName, err))
+		// Already classified (for example an OOM kill): return as is.
+		var buildErr *common.BuildError
+		if errors.As(err, &buildErr) {
+			return err
+		}
 		var exitError exec.CodeExitError
 		if err != nil && errors.As(err, &exitError) {
 			return &common.BuildError{Inner: err, ExitCode: common.NormalizeExitCode(exitError.ExitStatus())}
@@ -1564,6 +1792,11 @@ func (s *executor) Cleanup() {
 		s.eventsStream.Stop()
 	}
 
+	// Finish() is skipped when Prepare fails, so stop the informers here too.
+	if s.podWatcher != nil {
+		s.podWatcher.Stop()
+	}
+
 	if s.suspended {
 		s.BuildLogger.Infoln("Job environment suspended; retaining PVC",
 			s.suspendRootfsPVCName)
@@ -1574,10 +1807,12 @@ func (s *executor) Cleanup() {
 	defer cancel()
 
 	s.cleanupResources(ctx)
-	s.deleteSuspendRootfsPVC(ctx)
 
-	if s.usesSuspendResume() {
-		s.deleteOverlayConfigMap(ctx)
+	// The cleanup loop finds a leftover ConfigMap through its PVC, so keep
+	// the PVC when the ConfigMap delete fails. The loop removes both after
+	// the TTL.
+	if !s.usesSuspendResume() || s.deleteOverlayConfigMap(ctx) {
+		s.deleteSuspendRootfsPVC(ctx)
 	}
 
 	closeKubeClient(s.kubeClient)
@@ -1620,7 +1855,7 @@ func (s *executor) cleanupResources(ctx context.Context) {
 		}
 	}
 
-	if !s.suspended {
+	if !s.retainsSuspendedEnvironment() {
 		err := s.teardownBuildNamespace(ctx)
 		if err != nil {
 			s.BuildLogger.Errorln(fmt.Sprintf("Error tearing down namespace: %s", err.Error()))
@@ -1670,7 +1905,7 @@ func (s *executor) buildContainer(opts containerBuildOpts) (api.Container, error
 		return api.Container{}, err
 	}
 
-	command, args := s.getCommandAndArgs(opts.imageDefinition, opts.command...)
+	command, args := s.getCommandAndArgs(opts.imageDefinition, opts.isServiceContainer, opts.command...)
 
 	container := api.Container{
 		Name:            opts.name,
@@ -1732,8 +1967,19 @@ func (s *executor) shouldUseStartupProbe() bool {
 	return honorEntrypoint && legacyExecMode
 }
 
-func (s *executor) getCommandAndArgs(imageDefinition spec.Image, command ...string) (retCommand []string, retArgs []string) {
+func (s *executor) getCommandAndArgs(
+	imageDefinition spec.Image,
+	isServiceContainer bool,
+	command ...string,
+) (retCommand []string, retArgs []string) {
 	if s.Build.IsFeatureFlagOn(featureflags.KubernetesHonorEntrypoint) {
+		// Service containers still honour an explicit entrypoint/command from
+		// the job spec: the flag means "don't inject our own entrypoint", not
+		// "ignore what the user configured". Build and helper containers keep
+		// deferring entirely to the image, as before.
+		if isServiceContainer {
+			return serviceCommandAndArgs(imageDefinition)
+		}
 		return []string{}, command
 	}
 
@@ -1742,6 +1988,25 @@ func (s *executor) getCommandAndArgs(imageDefinition spec.Image, command ...stri
 	}
 
 	var args []string
+	if len(imageDefinition.Command) > 0 {
+		args = imageDefinition.Command
+	}
+
+	return command, args
+}
+
+// serviceCommandAndArgs maps a service's job-spec overrides onto the Kubernetes
+// container fields: entrypoint becomes Command, command becomes Args. Fields the
+// user did not set are left unset so the image's own ENTRYPOINT/CMD still apply.
+func serviceCommandAndArgs(imageDefinition spec.Image) ([]string, []string) {
+	if len(imageDefinition.Entrypoint) == 0 && len(imageDefinition.Command) == 0 {
+		return []string{}, nil
+	}
+
+	var command, args []string
+	if len(imageDefinition.Entrypoint) > 0 {
+		command = imageDefinition.Entrypoint
+	}
 	if len(imageDefinition.Command) > 0 {
 		args = imageDefinition.Command
 	}
@@ -1934,6 +2199,10 @@ func (s *executor) getVolumes() []api.Volume {
 		})
 	}
 
+	if len(s.inspectedServices()) > 0 {
+		volumes = append(volumes, s.registryAuthVolumes()...)
+	}
+
 	if s.Build.IsFeatureFlagOn(featureflags.UseLegacyKubernetesExecutionStrategy) {
 		return volumes
 	}
@@ -1952,6 +2221,61 @@ func (s *executor) getVolumes() []api.Volume {
 	}
 
 	return volumes
+}
+
+func (s *executor) inspectedServices() []string {
+	if s.options == nil || !s.Build.IsFeatureFlagOn(featureflags.KubernetesHealthCheckInspectImages) {
+		return nil
+	}
+	_, inspectServices := s.healthCheckTargets()
+	return inspectServices
+}
+
+// Service account pull secrets are not included: their names are not known here.
+func (s *executor) registryAuthSources() []api.SecretVolumeSource {
+	var sources []api.SecretVolumeSource
+	if s.Config.Kubernetes.ImagePullSecretsReadableByJobs {
+		if !s.Config.Kubernetes.UseServiceAccountImagePullSecrets {
+			for _, name := range s.Config.Kubernetes.ImagePullSecrets {
+				sources = append(sources, api.SecretVolumeSource{SecretName: name, Optional: new(true)})
+			}
+		}
+		if s.credentials != nil {
+			sources = append(sources, api.SecretVolumeSource{SecretName: s.credentials.Name})
+		}
+		return sources
+	}
+
+	if s.credentials != nil {
+		sources = append(sources, api.SecretVolumeSource{
+			SecretName: s.credentials.Name,
+			Items:      []api.KeyToPath{{Key: jobDockerConfigKey, Path: api.DockerConfigKey}},
+		})
+	}
+	return sources
+}
+
+func (s *executor) registryAuthVolumes() []api.Volume {
+	var volumes []api.Volume
+	for i, source := range s.registryAuthSources() {
+		volumes = append(volumes, api.Volume{
+			Name:         registryAuthVolumePrefix + strconv.Itoa(i),
+			VolumeSource: api.VolumeSource{Secret: &source},
+		})
+	}
+	return volumes
+}
+
+func (s *executor) registryAuthVolumeMounts() []api.VolumeMount {
+	var mounts []api.VolumeMount
+	for i := range s.registryAuthSources() {
+		mounts = append(mounts, api.VolumeMount{
+			Name:      registryAuthVolumePrefix + strconv.Itoa(i),
+			MountPath: registryAuthMountPath + "/" + strconv.Itoa(i),
+			ReadOnly:  true,
+		})
+	}
+	return mounts
 }
 
 func (s *executor) getVolumesForConfig() []api.Volume {
@@ -2208,11 +2532,19 @@ func (s *executor) setupCredentials(ctx context.Context) error {
 	}
 
 	dockerCfgs := make(map[string]types.AuthConfig)
+	jobDockerCfgs := make(map[string]types.AuthConfig)
 	for _, config := range authConfigs {
 		dockerCfgs[config.AuthConfig.ServerAddress] = config.AuthConfig
+		if config.VisibleToJob() {
+			jobDockerCfgs[config.AuthConfig.ServerAddress] = config.AuthConfig
+		}
 	}
 
 	dockerCfgContent, err := json.Marshal(dockerCfgs)
+	if err != nil {
+		return err
+	}
+	jobDockerCfgContent, err := json.Marshal(jobDockerCfgs)
 	if err != nil {
 		return err
 	}
@@ -2223,6 +2555,9 @@ func (s *executor) setupCredentials(ctx context.Context) error {
 	secret.Type = api.SecretTypeDockercfg
 	secret.Data = map[string][]byte{}
 	secret.Data[api.DockerConfigKey] = dockerCfgContent
+	if s.Build.IsFeatureFlagOn(featureflags.KubernetesHealthCheckInspectImages) {
+		secret.Data[jobDockerConfigKey] = jobDockerCfgContent
+	}
 
 	s.credentials, err = retry.WithValueFn(s, func() (*api.Secret, error) {
 		return s.requestSecretCreation(ctx, &secret, s.configurationOverwrites.namespace)
@@ -2306,7 +2641,8 @@ func (s *executor) teardownBuildNamespace(ctx context.Context) error {
 	//nolint:gocritic
 	// kubeAPI: namespaces, delete, kubernetes.NamespacePerJob=true
 	err := s.kubeClient.CoreV1().Namespaces().Delete(ctx, s.configurationOverwrites.namespace, metav1.DeleteOptions{})
-	if err != nil {
+	// A refused resume never created this job's namespace.
+	if err != nil && !kubeerrors.IsNotFound(err) {
 		return fmt.Errorf("failed to delete namespace: %w", err)
 	}
 	return nil
@@ -2353,8 +2689,9 @@ func (s *executor) setupBuildPod(ctx context.Context, initContainers []api.Conta
 		return err
 	}
 
-	if data, ok := s.Build.ExecutorData.(*executorData); ok {
+	if data, ok := podExecutorData(s.Build.ExecutorData); ok {
 		data.PodName = s.pod.GetName()
+		data.NodeName = ""
 	}
 
 	ownerReferences := s.buildPodReferences()
@@ -2438,9 +2775,6 @@ func (s *executor) buildLabels() map[string]string {
 		"project." + runnerLabelNamespace + "/root-namespace":    sanitizeLabel(s.Build.Variables.Value("CI_PROJECT_ROOT_NAMESPACE")),
 		"project." + runnerLabelNamespace + "/root-namespace-id": strconv.FormatInt(s.Build.JobInfo.RootNamespaceID, 10),
 
-		// Used for setting up services for the build pod
-		"job." + runnerLabelNamespace + "/pod": sanitizeLabel(s.Build.ProjectUniqueName()),
-
 		"manager." + runnerLabelNamespace + "/name":     sanitizeLabel(s.Config.Name),
 		"manager." + runnerLabelNamespace + "/id-short": sanitizeLabel(s.Config.ShortDescription()),
 	}
@@ -2461,6 +2795,27 @@ func (s *executor) buildLabels() map[string]string {
 	}
 
 	return labels
+}
+
+// podSelectorLabelKey identifies a single build pod. PodDisruptionBudget and
+// Service selectors match on it, so its value must be unique per pod. It is
+// not part of buildLabels(), which also feeds the pod watcher's selector: the
+// pod name changes when withPullRetry recreates the pod, and the watcher must
+// keep seeing the new pod.
+const podSelectorLabelKey = "job." + runnerLabelNamespace + "/pod"
+
+// podMetadataLabels returns the labels for a pod named podName: the given
+// labels plus the per-pod selector label.
+func podMetadataLabels(labels map[string]string, podName string) map[string]string {
+	podLabels := make(map[string]string, len(labels)+1)
+	maps.Copy(podLabels, labels)
+	podLabels[podSelectorLabelKey] = sanitizeLabel(podName)
+	return podLabels
+}
+
+// podSelector returns the label selector matching only the build pod.
+func (s *executor) podSelector() map[string]string {
+	return map[string]string{podSelectorLabelKey: s.pod.Labels[podSelectorLabelKey]}
 }
 
 func (s *executor) createPodConfigPrepareOpts(initContainers []api.Container) (podConfigPrepareOpts, error) {
@@ -2490,14 +2845,15 @@ func (s *executor) createPodConfigPrepareOpts(initContainers []api.Container) (p
 // legacy and Concrete pod-assembly paths.
 func (s *executor) buildPodAnnotations() map[string]string {
 	annotations := map[string]string{
-		"job." + runnerLabelNamespace + "/id":         strconv.FormatInt(s.Build.ID, 10),
-		"job." + runnerLabelNamespace + "/url":        s.Build.JobURL(),
-		"job." + runnerLabelNamespace + "/sha":        s.Build.GitInfo.Sha,
-		"job." + runnerLabelNamespace + "/before_sha": s.Build.GitInfo.BeforeSha,
-		"job." + runnerLabelNamespace + "/ref":        s.Build.GitInfo.Ref,
-		"job." + runnerLabelNamespace + "/name":       s.Build.JobInfo.Name,
-		"job." + runnerLabelNamespace + "/timeout":    s.Build.GetBuildTimeout().String(),
-		"project." + runnerLabelNamespace + "/id":     strconv.FormatInt(s.Build.JobInfo.ProjectID, 10),
+		"job." + runnerLabelNamespace + "/id":            strconv.FormatInt(s.Build.ID, 10),
+		"job." + runnerLabelNamespace + "/url":           s.Build.JobURL(),
+		"job." + runnerLabelNamespace + "/sha":           s.Build.GitInfo.Sha,
+		"job." + runnerLabelNamespace + "/before_sha":    s.Build.GitInfo.BeforeSha,
+		"job." + runnerLabelNamespace + "/ref":           s.Build.GitInfo.Ref,
+		"job." + runnerLabelNamespace + "/name":          s.Build.JobInfo.Name,
+		"job." + runnerLabelNamespace + "/timeout":       s.Build.GetBuildTimeout().String(),
+		"project." + runnerLabelNamespace + "/id":        strconv.FormatInt(s.Build.JobInfo.ProjectID, 10),
+		"project." + runnerLabelNamespace + "/full-path": s.Build.JobInfo.ProjectFullPath,
 	}
 	for key, val := range s.configurationOverwrites.podAnnotations {
 		annotations[key] = s.Build.Variables.ExpandValue(val)
@@ -2590,11 +2946,12 @@ func (s *executor) preparePodConfig(opts podConfigPrepareOpts) (api.Pod, error) 
 		return api.Pod{}, err
 	}
 
+	podName := generateNameForK8sResources(s.Build.ProjectUniqueName())
 	pod := api.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        generateNameForK8sResources(s.Build.ProjectUniqueName()),
+			Name:        podName,
 			Namespace:   s.configurationOverwrites.namespace,
-			Labels:      opts.labels,
+			Labels:      podMetadataLabels(opts.labels, podName),
 			Annotations: opts.annotations,
 		},
 		Spec: api.PodSpec{
@@ -2602,6 +2959,7 @@ func (s *executor) preparePodConfig(opts podConfigPrepareOpts) (api.Pod, error) 
 			SchedulerName:                s.Config.Kubernetes.SchedulerName,
 			ServiceAccountName:           s.configurationOverwrites.serviceAccount,
 			AutomountServiceAccountToken: s.Config.Kubernetes.AutomountServiceAccountToken,
+			EnableServiceLinks:           s.Config.Kubernetes.EnableServiceLinks,
 			RestartPolicy:                api.RestartPolicyNever,
 			NodeSelector:                 s.configurationOverwrites.nodeSelector,
 			Tolerations:                  s.getPodTolerations(),
@@ -2764,10 +3122,13 @@ func (s *executor) createBuildAndHelperContainers() (api.Container, api.Containe
 	)
 
 	var additionalHelperMounts []api.VolumeMount
+	if len(s.inspectedServices()) > 0 {
+		additionalHelperMounts = append(additionalHelperMounts, s.registryAuthVolumeMounts()...)
+	}
 	if s.usesSuspendResume() {
-		additionalHelperMounts = []api.VolumeMount{
-			{Name: suspendPVCVolName, MountPath: s.RootDir(), SubPath: suspendBuildsSubPath},
-		}
+		additionalHelperMounts = append(additionalHelperMounts,
+			api.VolumeMount{Name: suspendPVCVolName, MountPath: s.RootDir(), SubPath: suspendBuildsSubPath},
+		)
 	}
 
 	helperContainer, err := s.buildContainer(containerBuildOpts{
@@ -3162,9 +3523,7 @@ func (s *executor) createPodDisruptionBudget(
 		Spec: policyv1.PodDisruptionBudgetSpec{
 			MinAvailable: &minAvailable,
 			Selector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{
-					"job." + runnerLabelNamespace + "/pod": sanitizeLabel(s.Build.ProjectUniqueName()),
-				},
+				MatchLabels: s.podSelector(),
 			},
 		},
 	}
@@ -3265,7 +3624,7 @@ func (s *executor) prepareServiceConfig(
 		},
 		Spec: api.ServiceSpec{
 			Ports:    ports,
-			Selector: map[string]string{"job." + runnerLabelNamespace + "/pod": sanitizeLabel(s.Build.ProjectUniqueName())},
+			Selector: s.podSelector(),
 			Type:     api.ServiceTypeClusterIP,
 		},
 	}
@@ -3335,7 +3694,7 @@ func (s *executor) watchPodStatus(ctx context.Context, extendedStatusFunc podSta
 			case <-t.C:
 				err := s.checkPodStatus(ctx, extendedStatusFunc)
 				if err != nil {
-					ch <- err
+					ch <- podContainerBuildError(err)
 					return
 				}
 			}
@@ -3410,10 +3769,9 @@ func (s *executor) runInContainer(
 	name string,
 	command []string,
 ) <-chan error {
+	// Not closed: when ctx ends first, runWithAttach would read a nil error from a closed channel.
 	errCh := make(chan error, 1)
 	go func() {
-		defer close(errCh)
-
 		attach := AttachOptions{
 			PodName:       s.pod.Name,
 			Namespace:     s.pod.Namespace,
@@ -3422,7 +3780,7 @@ func (s *executor) runInContainer(
 
 			Config:     s.kubeConfig,
 			KubeClient: s.kubeClient,
-			Executor:   &DefaultRemoteExecutor{},
+			Executor:   s.remoteExecutor,
 
 			Context: ctx,
 		}
@@ -3434,10 +3792,14 @@ func (s *executor) runInContainer(
 		})
 
 		if err := kubeRequest.Run(); err != nil {
-			errCh <- err
+			errCh <- s.classifyOOMKilledError(ctx, name, err)
+			return
 		}
 
-		exitStatus := <-s.remoteProcessTerminated
+		exitStatus, ok := s.waitForStageStatus(ctx, stage)
+		if !ok {
+			return
+		}
 		s.BuildLogger.Debugln("Remote process exited with the status:", exitStatus)
 
 		// CommandExitCode is guaranteed to be non nil when sent over the remoteProcessTerminated channel
@@ -3450,6 +3812,27 @@ func (s *executor) runInContainer(
 	}()
 
 	return errCh
+}
+
+// All stages share remoteProcessTerminated, and a stage that was cancelled can still print its status.
+func (s *executor) waitForStageStatus(ctx context.Context, stage common.BuildStage) (shells.StageCommandStatus, bool) {
+	for {
+		if ctx.Err() != nil {
+			return shells.StageCommandStatus{}, false
+		}
+
+		select {
+		case status := <-s.remoteProcessTerminated:
+			if statusStage := status.BuildStage(); statusStage != "" && statusStage != stage {
+				s.BuildLogger.Debugln(fmt.Sprintf("Dropping exit status of another stage while waiting for %v: %v", stage, status))
+				continue
+			}
+
+			return status, true
+		case <-ctx.Done():
+			return shells.StageCommandStatus{}, false
+		}
+	}
 }
 
 func (s *executor) runInContainerWithExec(
@@ -3468,18 +3851,21 @@ func (s *executor) runInContainerWithExec(
 			Namespace:     s.pod.Namespace,
 			ContainerName: name,
 			Command:       command,
-			In:            strings.NewReader(script),
 			Out:           stdout,
 			Err:           stderr,
 			Stdin:         true,
 			Config:        s.kubeConfig,
 			KubeClient:    s.kubeClient,
-			Executor:      &DefaultRemoteExecutor{},
+			Executor:      s.remoteExecutor,
 
 			Context: ctx,
 		}
 
-		errCh <- retry.WithFn(s, exec.Run).Run()
+		errCh <- s.classifyOOMKilledError(ctx, name, retry.WithFn(s, func() error {
+			// A failed attempt may have consumed the reader, so each attempt sends the whole script.
+			exec.In = strings.NewReader(script)
+			return exec.Run()
+		}).Run())
 	}()
 
 	return errCh
@@ -3519,7 +3905,15 @@ func (s *executor) checkScriptExecution(stage common.BuildStage, err error) erro
 }
 
 func (s *executor) prepareOverwrites(variables spec.Variables) error {
-	values, err := createOverwrites(s.Config.Kubernetes, variables, s.BuildLogger)
+	// Anchoring only refuses more values, so a job may turn this flag on with
+	// a variable. If its default ever becomes true, read it from the runner
+	// configuration only, or a job could turn anchoring off.
+	values, err := createOverwrites(
+		s.Config.Kubernetes,
+		variables,
+		s.Build.IsFeatureFlagOn(featureflags.KubernetesAnchorOverwriteAllowed),
+		s.BuildLogger,
+	)
 	if err != nil {
 		return err
 	}
@@ -3545,7 +3939,13 @@ func (s *executor) prepareServiceOverwrites(services map[string]*spec.Image) err
 
 func (s *executor) prepareOptions(build *common.Build) {
 	index := 0
-	usedAliases := make(map[string]struct{})
+	usedAliases := map[string]struct{}{
+		buildContainerName:              {},
+		helperContainerName:             {},
+		initPermissionContainerName:     {},
+		uidGIDCollectorContainerName:    {},
+		stepsBootstrapInitContainerName: {},
+	}
 	s.options = &kubernetesOptions{
 		Image:    build.Image,
 		Services: make(map[string]*spec.Image),
@@ -3784,32 +4184,123 @@ func IsKubernetesPodContainerError(err error) bool {
 
 // Use 'gitlab-runner check-health' to wait until any/all configured services are healthy.
 func (s *executor) waitForServices(ctx context.Context) error {
-	var portArgs strings.Builder
-	for _, name := range s.options.getSortedServiceNames() {
-		service := s.options.Services[name]
-		port := service.Variables.Get("HEALTHCHECK_TCP_PORT")
-		if port == "" {
-			continue
-		}
-		fmt.Fprintf(&portArgs, "--port '%s' ", port)
-	}
-	if portArgs.Len() == 0 {
+	explicitPorts, inspectServices := s.healthCheckTargets()
+	if len(explicitPorts) == 0 && len(inspectServices) == 0 {
 		return nil
 	}
 
-	healthCheckContainer := helperContainerName
-	command := helperBinaryName + " health-check " + portArgs.String()
-
-	var err error
-	if s.Build.IsFeatureFlagOn(featureflags.UseLegacyKubernetesExecutionStrategy) {
-		err = s.setupPodLegacy(ctx)
-	} else {
-		err = s.ensurePodsConfigured(ctx)
-	}
+	// Run's pull retry does not cover a pod created here.
+	err := s.withPullRetry(ctx, func() error {
+		return s.ensurePodsReady(ctx)
+	})
 	if err != nil {
 		return err
 	}
 
+	args := []string{helperBinaryName, "health-check"}
+	for _, name := range s.options.getSortedServiceNames() {
+		if port := explicitPorts[name]; port != "" {
+			args = append(args, "--port", port)
+		}
+	}
+	if len(inspectServices) > 0 {
+		// An image can expose a port the service does not listen on.
+		args = append(args,
+			"--service-timeout", (time.Duration(common.DefaultWaitForServicesTimeout) * time.Second).String(),
+			"--registry-auth-dir", registryAuthMountPath,
+		)
+		images := s.serviceImageReferences(ctx, inspectServices)
+		for _, name := range inspectServices {
+			args = append(args, "--image", name+"="+images[name])
+		}
+	}
+
+	return s.runHealthCheck(ctx, args)
+}
+
+// Named ports are left to the dialer.
+func (s *executor) validateServiceHealthCheckPorts() error {
+	for name, service := range s.options.Services {
+		port := service.Variables.Get("HEALTHCHECK_TCP_PORT")
+		if port == "" || strings.Trim(port, "0123456789") != "" {
+			continue
+		}
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return fmt.Errorf("invalid HEALTHCHECK_TCP_PORT value %q for service %s: %w", port, name, err)
+		}
+	}
+	return nil
+}
+
+// Configured reference plus the digest the kubelet pulled. The repository in
+// imageID is whichever one the runtime first pulled the content from, and its
+// digest may be unknown to the configured repository, so the tag is kept for
+// the helper to fall back to.
+func (s *executor) serviceImageReferences(ctx context.Context, services []string) map[string]string {
+	refs := map[string]string{}
+	for _, name := range services {
+		refs[name] = s.options.Services[name].Name
+	}
+
+	//nolint:gocritic
+	// kubeAPI: pods, get, FF_KUBERNETES_HEALTH_CHECK_INSPECT_IMAGES=true
+	pod, err := s.kubeClient.CoreV1().Pods(s.pod.Namespace).Get(ctx, s.pod.Name, metav1.GetOptions{})
+	if err != nil {
+		s.BuildLogger.Debugln(fmt.Sprintf("Getting pod for service image digests: %v", err))
+		return refs
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		configured, ok := refs[status.Name]
+		if !ok {
+			continue
+		}
+		if ref := imageAtPulledDigest(configured, status.ImageID); ref != "" {
+			refs[status.Name] = ref
+		}
+	}
+	return refs
+}
+
+func imageAtPulledDigest(configured, imageID string) string {
+	for _, prefix := range []string{"docker-pullable://", "docker://"} {
+		imageID = strings.TrimPrefix(imageID, prefix)
+	}
+	repo, digest, ok := strings.Cut(imageID, "@")
+	if !ok || repo == "" || !strings.HasPrefix(digest, "sha256:") {
+		return ""
+	}
+	named, err := reference.ParseNormalizedNamed(configured)
+	if err != nil {
+		return ""
+	}
+	if _, ok := named.(reference.Digested); ok {
+		return ""
+	}
+	return reference.TagNameOnly(named).String() + "@" + digest
+}
+
+func (s *executor) healthCheckTargets() (explicitPorts map[string]string, inspectServices []string) {
+	explicitPorts = map[string]string{}
+	for _, name := range s.options.getSortedServiceNames() {
+		port := s.options.Services[name].Variables.Get("HEALTHCHECK_TCP_PORT")
+		switch {
+		case port != "":
+			explicitPorts[name] = port
+		case s.Build.IsFeatureFlagOn(featureflags.KubernetesHealthCheckInspectImages):
+			inspectServices = append(inspectServices, name)
+		}
+	}
+	return explicitPorts, inspectServices
+}
+
+func (s *executor) ensurePodsReady(ctx context.Context) error {
+	if s.Build.IsFeatureFlagOn(featureflags.UseLegacyKubernetesExecutionStrategy) {
+		return s.setupPodLegacy(ctx)
+	}
+	return s.ensurePodsConfigured(ctx)
+}
+
+func (s *executor) runHealthCheck(ctx context.Context, args []string) error {
 	podStatusCh := s.watchPodStatus(ctx, &podContainerStatusChecker{})
 
 	stdout, stderr := s.getExecutorIoWriters()
@@ -3817,21 +4308,27 @@ func (s *executor) waitForServices(ctx context.Context) error {
 	defer stderr.Close()
 
 	select {
-	case err := <-s.runInContainerWithExec(ctx, healthCheckContainer, s.BuildShell.DockerCommand, command, stdout, stderr):
+	case err := <-s.runInContainerWithExec(ctx, helperContainerName, args, "", stdout, stderr):
 		s.BuildLogger.Debugln(fmt.Sprintf("Container helper exited with error: %v", err))
+		// Already classified (for example an OOM kill): return as is.
+		var buildErr *common.BuildError
+		if errors.As(err, &buildErr) {
+			return err
+		}
 		var exitError exec.CodeExitError
 		if err != nil && errors.As(err, &exitError) {
 			return &common.BuildError{Inner: err, ExitCode: common.NormalizeExitCode(exitError.ExitStatus())}
 		}
+		if err != nil {
+			s.BuildLogger.Warningln("Health check could not be run, continuing without waiting for services:", err)
+		}
+		return nil
 	case err := <-podStatusCh:
 		s.BuildLogger.Println("Health check aborted due to error: ", err.Error())
 		return err
-
 	case <-ctx.Done():
 		return fmt.Errorf("health check aborted")
 	}
-
-	return nil
 }
 
 func (s *executor) getExecutorIoWriters() (io.WriteCloser, io.WriteCloser) {
@@ -3854,6 +4351,7 @@ func newExecutor() *executor {
 			return kubernetes.NewForConfig(config)
 		},
 		getKubeConfig:        getKubeClientConfig,
+		remoteExecutor:       &DefaultRemoteExecutor{},
 		windowsKernelVersion: os_helpers.LocalKernelVersion,
 	}
 
@@ -3931,6 +4429,10 @@ func NewProvider() common.ExecutorProvider {
 			},
 			FeaturesUpdater:  featuresFn,
 			DefaultShellName: executorOptions.Shell.Shell,
+		},
+		getKubeConfig: getKubeClientConfig,
+		newKubeClient: func(config *restclient.Config) (kubernetes.Interface, error) {
+			return kubernetes.NewForConfig(config)
 		},
 	}
 

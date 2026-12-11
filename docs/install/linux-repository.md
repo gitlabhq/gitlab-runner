@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 description: Install GitLab Runner from a GitLab repository using your package manager.
 title: Install GitLab Runner using the official GitLab repositories
 ---
@@ -36,7 +36,7 @@ GitLab provides packages for the following supported versions of Linux distribut
 |--------------|--------------------|
 | Amazon Linux | 2025, 2023, 2 |
 | Red Hat Enterprise Linux | 10, 9, 8, 7 |
-| Fedora | 43, 42 |
+| Fedora | 44, 43 |
 | Oracle Linux | 10, 9, 8, 7 |
 | openSUSE | 16.0, 15.6 |
 | SUSE Linux Enterprise Server | 15.7, 15.6, 15.5, 15.4, 12.5 |
@@ -187,6 +187,10 @@ Make sure that you read the [FAQ](../faq/_index.md) section which describes
 some of the most common problems with GitLab Runner.
 
 ## Upgrade GitLab Runner
+
+> [!note]
+> Keep GitLab Runner on the same major and minor version as your GitLab instance, and install patch releases as they become available.
+> For more information, see [GitLab Runner versions](../_index.md#gitlab-runner-versions).
 
 To install the latest version of GitLab Runner:
 

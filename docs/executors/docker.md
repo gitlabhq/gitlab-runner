@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Docker executor
 ---
 
@@ -134,7 +134,7 @@ Use the following keywords:
 
 - `image`: The name of the Docker image that the runner uses to run jobs.
   - Enter an image from the local Docker Engine, or any image in
-    Docker Hub. For more information, see the [Docker documentation](https://docs.docker.com/get-started/introduction/).
+    Docker Hub. For more information, see the [Docker documentation](https://docs.docker.com/learn/paths/get-started-with-docker-containers/).
   - To define the image version, use a colon (`:`) to add a tag. If you don't specify a tag,
     Docker uses `latest` as the version.
 - `services`: The additional image that creates another container and links to the `image`. For more information about types of services, see [Services](https://docs.gitlab.com/ci/services/).
@@ -700,13 +700,37 @@ The `volumes` directive supports the following types of storage:
   - `<project-id>`: The ID of the GitLab project
   - `<concurrency-id>`: The index of the runner from the list of all runners that run a build for the same project concurrently (accessible through the
     `CI_CONCURRENT_PROJECT_ID` [pre-defined variable](https://docs.gitlab.com/ci/variables/predefined_variables/)).
+    With the [Docker Autoscaler executor](docker_autoscaler.md#persistent-storage-for-each-slot), the concurrency ID is the slot number on the instance.
+    The `CI_CONCURRENT_PROJECT_ID` variable can have a different value.
   - `<md5-of-path>`: The MD5 sum of the path within the container
   - `<runner-id-hash>`: The hash for the following data:
     - Runner's token
     - Runner's system ID
     - `<project-id>`
     - `<concurrency-id>`
-  - `<protection>`: The value is empty for builds on unprotected branches, and `-protected` for protected branch builds
+  - `<protection>`: `-protected` or empty:
+    - For GitLab Runner 18.3 to 18.7: `-protected` for jobs on protected branches.
+    - For GitLab Runner 18.8 to 19.6: `-protected` for jobs on protected branches, and for jobs with any cache key
+      that ends in `-protected`.
+    - For GitLab Runner 19.7 and later, working tree volumes: `-protected` for jobs on protected branches, regardless of
+      their cache keys. These volumes mount the project directory (`CI_PROJECT_DIR`) or one of its parents.
+      An example is the build volume used with `GIT_STRATEGY: fetch`.
+    - For GitLab Runner 19.7 and later, all other volumes: Follow the cache keys and the
+      [use separate caches for protected branches](https://docs.gitlab.com/ci/caching/#use-the-same-cache-for-all-branches)
+      setting. This includes volumes nested inside the project directory.
+      - Jobs on unprotected branches: Never `-protected`, regardless of their cache keys. This includes jobs started by
+        users with the Maintainer role, which get `-protected` cache keys. Those jobs still use the protected
+        distributed cache.
+      - Jobs on protected branches without `cache:` entries: `-protected`, regardless of the setting.
+        In projects with the setting turned off, give such a job a `cache:` entry if it must share these volumes with
+        other branches.
+      - Jobs on protected branches with `cache:` entries: `-protected` when any cache key ends in `-protected`.
+        GitLab adds that suffix when the setting is turned on. When the setting is turned off, or every entry uses
+        `cache:unprotect`, the job shares these volumes with jobs on unprotected branches. It can then read data
+        that those jobs wrote.
+      - GitLab 18.4.5, 18.5.3, and 18.6.1 give `-non_protected` cache keys to jobs that users with the
+        Developer role run on protected branches. Those jobs then share these volumes with unprotected
+        branches. Use GitLab 18.4.6, 18.5.4, 18.6.2, or later.
   - `<cache-dir>`: The configuration in `runners.docker.cache_dir`
 - For host-bound storage, use `<host-path>:<path>[:<mode>]`. GitLab Runner binds the `<path>`
   to `<host-path>` on the host system. The optional `<mode>` specifies whether this storage
@@ -729,6 +753,8 @@ If you make the `/builds` directory a host-bound storage, your builds are stored
 - `<short-token>` is a shortened version of the Runner's token (first 8 letters).
 - `<concurrent-id>` is the index of the runner from the list of all runners that run a build for the same project concurrently (accessible through the
   `CI_CONCURRENT_PROJECT_ID` [pre-defined variable](https://docs.gitlab.com/ci/variables/predefined_variables/)).
+  With the [Docker Autoscaler executor](docker_autoscaler.md#persistent-storage-for-each-slot), the concurrent ID is the slot number on the instance.
+  The `CI_CONCURRENT_PROJECT_ID` variable can have a different value.
 
 ## PID mode
 
@@ -1236,6 +1262,12 @@ Use the `never` pull policy:
 Docker executors. The `never` pull policy is usable only when using a pre-defined cloud instance
 images for chosen cloud provider.
 
+> [!note]
+> If a job sets [`image:docker:platform`](https://docs.gitlab.com/ci/yaml/#imagedocker) and the local image is for a different platform,
+> the job fails. The Docker daemon returns an error such as
+> `image with reference <image> was found but does not provide the specified platform`.
+> To fix this failure, pull an image for the requested platform on the Docker host.
+
 Set the `never` policy in the `config.toml`:
 
 ```toml
@@ -1354,6 +1386,31 @@ You can use various Windows base images, including `Server Core`, `Nano Server`,
 - `mcr.microsoft.com/windows/servercore:1809-amd64`
 - `mcr.microsoft.com/windows/servercore:ltsc2019`
 
+#### Windows builds not in the supported list
+
+When a Windows host build is not in the list above, the runner selects the helper image for
+the nearest known build below. Both must share the same major.minor version. The job log
+includes a message similar to:
+
+```plaintext
+Windows build 10.0.26400 is not a known build; using the servercore24H2 helper image
+(closest known build 10.0.26300). If the helper container fails to start,
+configure helper_image explicitly.
+```
+
+The message severity depends on the effective isolation mode. The effective isolation is the
+`isolation` setting in `[runners.docker]`, or the Docker daemon default when `isolation` is
+unset or `default`:
+
+- Under Hyper-V isolation, the message is informational.
+- Under process isolation, the runner logs the message as a warning and adds a hint to set
+  `isolation = "hyperv"` or configure `helper_image`.
+
+When the runner cannot map the host build to a known build, the job fails. This occurs when the
+build is older than `10.0.17763`, has a different major.minor version, or cannot be parsed.
+For the Docker and Kubernetes executors, configure `helper_image` to use a specific image and bypass the check.
+For more information, see [Docker executor: `unsupported Windows Version`](../install/windows.md#docker-executor-unsupported-windows-version).
+
 ### Supported Docker versions
 
 GitLab Runner uses Docker to detect what version of Windows Server is running.
@@ -1412,6 +1469,13 @@ Available variants:
 GitLab Runner automatically selects the helper image that matches the host's Windows version and CPU
 architecture, so you don't usually need to set `helper_image` manually. For example, on a Windows
 Server 2025 (24H2) ARM64 host, the runner selects the `arm64-vXYZ-servercore24H2` image.
+
+The multi-platform tags without an OS suffix (`gitlab/gitlab-runner-helper:vXYZ` and
+`gitlab/gitlab-runner-helper:vXYZ-pwsh`) include only one Windows version. In GitLab Runner 19.3
+and later, the `vXYZ` and `vXYZ-pwsh` tags include Windows Server 2025 (24H2) only.
+If you override `helper_image` with one of these tags on an older Windows host, image resolution
+fails. Instead, use the tag for your Windows version without an architecture prefix. For example,
+use `vXYZ-servercore21H2` instead of `vXYZ`, or `vXYZ-nanoserver21H2` instead of `vXYZ-pwsh`.
 
 > [!note]
 > ARM64 helper images are only available for Windows Server 2025 (24H2). Microsoft does not publish ARM64

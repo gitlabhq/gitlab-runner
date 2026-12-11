@@ -4,6 +4,7 @@ package volumes
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 
 	"github.com/containerd/errdefs"
@@ -47,7 +48,7 @@ func newDefaultManager(t *testing.T, config ManagerConfig) *manager {
 		logger:         loggerMock,
 		config:         config,
 		managedVolumes: make(map[string]bool),
-		labeler:        labels.NewLabeler(b),
+		labeler:        labels.NewLabeler(b, nil),
 	}
 
 	return m
@@ -260,10 +261,11 @@ func TestDefaultManager_CreateUserVolumes_CacheVolume_Disabled(t *testing.T) {
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
 			config := ManagerConfig{
-				BasePath:      testCase.basePath,
-				DisableCache:  true,
-				TemporaryName: testCase.temporaryName,
-				Protected:     testCase.protected,
+				BasePath:       testCase.basePath,
+				DisableCache:   true,
+				TemporaryName:  testCase.temporaryName,
+				Protected:      testCase.protected,
+				CacheProtected: testCase.protected,
 			}
 
 			m := newDefaultManager(t, config)
@@ -376,11 +378,12 @@ func TestDefaultManager_CreateUserVolumes_CacheVolume_HostBased(t *testing.T) {
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
 			config := ManagerConfig{
-				BasePath:     testCase.basePath,
-				DisableCache: false,
-				CacheDir:     "/cache",
-				UniqueName:   testCase.uniqueName,
-				Protected:    testCase.protected,
+				BasePath:       testCase.basePath,
+				DisableCache:   false,
+				CacheDir:       "/cache",
+				UniqueName:     testCase.uniqueName,
+				Protected:      testCase.protected,
+				CacheProtected: testCase.protected,
 			}
 
 			m := newDefaultManager(t, config)
@@ -475,10 +478,11 @@ func TestDefaultManager_CreateUserVolumes_CacheVolume_VolumeBased(t *testing.T) 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
 			config := ManagerConfig{
-				BasePath:     testCase.basePath,
-				UniqueName:   testCase.uniqueName,
-				DisableCache: false,
-				Protected:    testCase.protected,
+				BasePath:       testCase.basePath,
+				UniqueName:     testCase.uniqueName,
+				DisableCache:   false,
+				Protected:      testCase.protected,
+				CacheProtected: testCase.protected,
 			}
 
 			m := newDefaultManager(t, config)
@@ -683,9 +687,10 @@ func TestDefaultManager_CreateTemporary(t *testing.T) {
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
 			config := ManagerConfig{
-				BasePath:      "/builds/project",
-				TemporaryName: "temporary",
-				Protected:     testCase.protected,
+				BasePath:       "/builds/project",
+				TemporaryName:  "temporary",
+				Protected:      testCase.protected,
+				CacheProtected: testCase.protected,
 			}
 
 			m := newDefaultManager(t, config)
@@ -868,4 +873,106 @@ func TestAdopt_mixedMounts(t *testing.T) {
 		[]string{"named-a:/a", "/host-ro:/ro-mount:ro", "/host-rw:/rw-mount", "named-b:/b"},
 		m.Binds())
 	assert.Equal(t, []string{"named-b"}, m.temporaryVolumes)
+}
+
+func TestDefaultManager_ProtectionFollowsProjectDir(t *testing.T) {
+	testCases := map[string]struct {
+		basePath       string
+		protected      bool
+		cacheProtected bool
+		destination    string
+		wantProtected  bool
+	}{
+		"project dir follows ref protection": {
+			basePath: "/builds/group/project", protected: true, cacheProtected: false,
+			destination: "/builds/group/project", wantProtected: true,
+		},
+		"dir between build root and project dir follows ref protection": {
+			basePath: "/builds/group/project", protected: true, cacheProtected: false,
+			destination: "/builds/group", wantProtected: true,
+		},
+		"build root follows ref protection": {
+			basePath: "/builds/group/project", protected: true, cacheProtected: false,
+			destination: "/builds", wantProtected: true,
+		},
+		"cache volume follows cache protection": {
+			basePath: "/builds/group/project", protected: true, cacheProtected: false,
+			destination: "/cache", wantProtected: false,
+		},
+		"sibling with project dir prefix follows cache protection": {
+			basePath: "/builds/group/project", protected: true, cacheProtected: false,
+			destination: "/builds/group/project2", wantProtected: false,
+		},
+		"volume inside project dir follows cache protection": {
+			basePath: "/builds/group/project", protected: true, cacheProtected: false,
+			destination: "/builds/group/project/node_modules", wantProtected: false,
+		},
+		"unprotected ref project dir ignores cache protection": {
+			basePath: "/builds/group/project", protected: false, cacheProtected: true,
+			destination: "/builds/group/project", wantProtected: false,
+		},
+		"cache volume uses cache protection when ref flag is off": {
+			basePath: "/builds/group/project", protected: false, cacheProtected: true,
+			destination: "/cache", wantProtected: true,
+		},
+		"no project dir configured follows ref protection": {
+			basePath: "", protected: true, cacheProtected: false,
+			destination: "/cache", wantProtected: true,
+		},
+	}
+
+	for testName, testCase := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			config := ManagerConfig{
+				UniqueName:     "unique",
+				BasePath:       testCase.basePath,
+				Protected:      testCase.protected,
+				CacheProtected: testCase.cacheProtected,
+			}
+
+			hashedDir := hashPath(testCase.destination)
+			if testCase.wantProtected {
+				hashedDir += protectedSuffix
+			}
+
+			t.Run("docker volume", func(t *testing.T) {
+				m := newDefaultManager(t, config)
+				volumeParser := addUnixParser(t, m)
+				mClient := docker.NewMockClient(t)
+				m.client = mClient
+
+				volumeParser.On("ParseVolume", testCase.destination).
+					Return(&parser.Volume{Destination: testCase.destination}, nil).
+					Once()
+
+				name := "unique-cache-" + hashedDir
+				createOpts := testVolumeCreatOpts(name, map[string]string{
+					"destination": testCase.destination,
+					"protected":   strconv.FormatBool(testCase.wantProtected),
+					"reusable":    "true",
+				})
+				mClient.On("VolumeCreate", mock.Anything, *createOpts).
+					Return(volume.Volume{Name: name}, nil).
+					Once()
+
+				require.NoError(t, m.Create(t.Context(), testCase.destination))
+				assert.Equal(t, []string{name + ":" + testCase.destination}, m.Binds())
+			})
+
+			t.Run("cache_dir", func(t *testing.T) {
+				hostConfig := config
+				hostConfig.CacheDir = "/host-cache"
+
+				m := newDefaultManager(t, hostConfig)
+				volumeParser := addUnixParser(t, m)
+
+				volumeParser.On("ParseVolume", testCase.destination).
+					Return(&parser.Volume{Destination: testCase.destination}, nil).
+					Once()
+
+				require.NoError(t, m.Create(t.Context(), testCase.destination))
+				assert.Equal(t, []string{"/host-cache/unique/" + hashedDir + ":" + testCase.destination}, m.Binds())
+			})
+		})
+	}
 }

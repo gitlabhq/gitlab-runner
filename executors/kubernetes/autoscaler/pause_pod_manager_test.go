@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -16,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"gitlab.com/gitlab-org/gitlab-runner/common"
 )
 
 func TestNewPausePodManager(t *testing.T) {
@@ -23,9 +26,10 @@ func TestNewPausePodManager(t *testing.T) {
 	log := logrus.NewEntry(logrus.New())
 
 	tests := []struct {
-		name    string
-		config  PausePodManagerConfig
-		wantErr bool
+		name        string
+		config      PausePodManagerConfig
+		wantErr     bool
+		errContains string
 	}{
 		{
 			name: "valid config with policies",
@@ -60,6 +64,50 @@ func TestNewPausePodManager(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "valid labels and annotations",
+			config: PausePodManagerConfig{
+				Namespace:        "default",
+				RunnerShortToken: "test-runner",
+				SystemID:         "s_testsystem",
+				Labels:           map[string]string{"team": "platform-ci", "tags.datadoghq.com/env": "prd"},
+				Annotations:      map[string]string{"arm/include": "true"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid label key",
+			config: PausePodManagerConfig{
+				Namespace:        "default",
+				RunnerShortToken: "test-runner",
+				SystemID:         "s_testsystem",
+				Labels:           map[string]string{"team name": "platform-ci"},
+			},
+			wantErr:     true,
+			errContains: `pause_pod_labels: Invalid value: "team name"`,
+		},
+		{
+			name: "invalid label value",
+			config: PausePodManagerConfig{
+				Namespace:        "default",
+				RunnerShortToken: "test-runner",
+				SystemID:         "s_testsystem",
+				Labels:           map[string]string{"team": "platform/ci"},
+			},
+			wantErr:     true,
+			errContains: `pause_pod_labels: Invalid value: "platform/ci"`,
+		},
+		{
+			name: "invalid annotation key",
+			config: PausePodManagerConfig{
+				Namespace:        "default",
+				RunnerShortToken: "test-runner",
+				SystemID:         "s_testsystem",
+				Annotations:      map[string]string{"arm//include": "true"},
+			},
+			wantErr:     true,
+			errContains: `pause_pod_annotations: Invalid value: "arm//include"`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -68,6 +116,9 @@ func TestNewPausePodManager(t *testing.T) {
 			if tt.wantErr {
 				assert.Error(t, err)
 				assert.Nil(t, manager)
+				if tt.errContains != "" {
+					assert.ErrorContains(t, err, tt.errContains)
+				}
 			} else {
 				require.NoError(t, err)
 				assert.NotNil(t, manager)
@@ -147,7 +198,16 @@ func TestPausePodManager_BuildDeployment(t *testing.T) {
 			api.ResourceCPU:    resource.MustParse("100m"),
 			api.ResourceMemory: resource.MustParse("128Mi"),
 		},
-
+		Affinity: &api.Affinity{
+			NodeAffinity: &api.NodeAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: &api.NodeSelector{
+					NodeSelectorTerms: []api.NodeSelectorTerm{{
+						MatchExpressions: []api.NodeSelectorRequirement{{Key: "zone", Operator: api.NodeSelectorOpIn, Values: []string{"a"}}},
+					}},
+				},
+			},
+		},
+		SchedulerName: "custom-scheduler",
 		ImagePullSecrets: []api.LocalObjectReference{
 			{Name: "test-secret"},
 		},
@@ -180,6 +240,8 @@ func TestPausePodManager_BuildDeployment(t *testing.T) {
 	assert.Len(t, podSpec.Tolerations, 1)
 	assert.Equal(t, int64(0), *podSpec.TerminationGracePeriodSeconds)
 	assert.Equal(t, []api.LocalObjectReference{{Name: "test-secret"}}, podSpec.ImagePullSecrets)
+	assert.Equal(t, config.Affinity, podSpec.Affinity)
+	assert.Equal(t, "custom-scheduler", podSpec.SchedulerName)
 
 	// Check container
 	require.Len(t, podSpec.Containers, 1)
@@ -206,6 +268,121 @@ func TestPausePodManager_BuildDeployment_DefaultImage(t *testing.T) {
 
 	deployment := manager.buildDeployment(1)
 	assert.Equal(t, defaultPausePodImage, deployment.Spec.Template.Spec.Containers[0].Image)
+}
+
+func TestPausePodManager_BuildDeployment_LabelsAndAnnotations(t *testing.T) {
+	runnerLabels := map[string]string{
+		pausePodLabel: pausePodLabelValue,
+		runnerIDLabel: "runner-123",
+		systemIDLabel: "s_testsystem",
+	}
+
+	tests := map[string]struct {
+		labels              map[string]string
+		annotations         map[string]string
+		expectedLabels      map[string]string
+		expectedAnnotations map[string]string
+	}{
+		"no labels or annotations configured": {
+			expectedLabels:      runnerLabels,
+			expectedAnnotations: nil,
+		},
+		"labels and annotations are added to the pod template": {
+			labels:      map[string]string{"team": "platform-ci", "tags.datadoghq.com/env": "prd"},
+			annotations: map[string]string{"arm/include": "true"},
+			expectedLabels: map[string]string{
+				pausePodLabel:            pausePodLabelValue,
+				runnerIDLabel:            "runner-123",
+				systemIDLabel:            "s_testsystem",
+				"team":                   "platform-ci",
+				"tags.datadoghq.com/env": "prd",
+			},
+			expectedAnnotations: map[string]string{"arm/include": "true"},
+		},
+		"labels in the runner.gitlab.com namespace are ignored": {
+			labels: map[string]string{
+				pausePodLabel:                        "false",
+				runnerIDLabel:                        "other-runner",
+				"runner.gitlab.com/Pause-Pod":        "false",
+				"project.runner.gitlab.com/id":       "42",
+				"runner.gitlab.com":                  "x",
+				"team":                               "platform-ci",
+				"not-runner.gitlab.com/allowed":      "yes",
+				"runner.gitlab.com.example.org/name": "yes",
+			},
+			expectedLabels: map[string]string{
+				pausePodLabel:                        pausePodLabelValue,
+				runnerIDLabel:                        "runner-123",
+				systemIDLabel:                        "s_testsystem",
+				"team":                               "platform-ci",
+				"not-runner.gitlab.com/allowed":      "yes",
+				"runner.gitlab.com.example.org/name": "yes",
+			},
+			expectedAnnotations: nil,
+		},
+		"annotations in the runner.gitlab.com namespace are not filtered": {
+			// Runner-managed annotations live on the Deployment, not on the pod
+			// template, so there is nothing for a user annotation to collide with.
+			annotations:         map[string]string{"runner.gitlab.com/custom": "x"},
+			expectedLabels:      runnerLabels,
+			expectedAnnotations: map[string]string{"runner.gitlab.com/custom": "x"},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			config := PausePodManagerConfig{
+				Namespace:        "default",
+				RunnerShortToken: "runner-123",
+				SystemID:         "s_testsystem",
+				Labels:           tt.labels,
+				Annotations:      tt.annotations,
+			}
+
+			manager, err := NewPausePodManager(fake.NewClientset(), config, logrus.NewEntry(logrus.New()), nil)
+			require.NoError(t, err)
+
+			deployment := manager.buildDeployment(1)
+
+			assert.Equal(t, tt.expectedLabels, deployment.Spec.Template.Labels)
+			assert.Equal(t, tt.expectedAnnotations, deployment.Spec.Template.Annotations)
+
+			// User metadata must never leak into the Deployment's own labels or selector,
+			// otherwise a config change would break the immutable selector.
+			assert.Equal(t, runnerLabels, deployment.Labels)
+			assert.Equal(t, runnerLabels, deployment.Spec.Selector.MatchLabels)
+		})
+	}
+}
+
+// The constructor rejects uppercase label prefixes as invalid syntax before the reserved
+// namespace filter runs, so the filter's case-insensitive match is exercised directly.
+func TestPausePodManager_PodTemplateLabels_ReservedNamespaceIsCaseInsensitive(t *testing.T) {
+	logger, hook := logrustest.NewNullLogger()
+
+	manager := &PausePodManager{
+		config: PausePodManagerConfig{
+			Labels: map[string]string{
+				"RUNNER.GITLAB.COM/pause-pod": "false",
+				"Manager.Runner.GitLab.com/x": "y",
+				"team":                        "platform-ci",
+			},
+		},
+		log: logger,
+	}
+
+	runnerLabels := map[string]string{pausePodLabel: pausePodLabelValue}
+
+	labels := manager.podTemplateLabels(runnerLabels)
+
+	assert.Equal(t, map[string]string{pausePodLabel: pausePodLabelValue, "team": "platform-ci"}, labels)
+	assert.Equal(t, map[string]string{pausePodLabel: pausePodLabelValue}, runnerLabels, "input map must not be modified")
+
+	require.Len(t, hook.Entries, 2)
+	for _, entry := range hook.Entries {
+		assert.Equal(t, logrus.WarnLevel, entry.Level)
+		assert.Contains(t, entry.Message, "not setting pause pod label")
+	}
 }
 
 func TestPausePodManager_CreateDeployment(t *testing.T) {
@@ -618,59 +795,73 @@ func TestPausePodManager_Stop(t *testing.T) {
 }
 
 func TestBuildResourceRequests(t *testing.T) {
-	tests := []struct {
-		name           string
-		cpuRequest     string
-		memoryRequest  string
-		expectedCPU    string
-		expectedMemory string
+	tests := map[string]struct {
+		k8s      common.KubernetesConfig
+		expected map[api.ResourceName]string
 	}{
-		{
-			name:           "both set",
-			cpuRequest:     "500m",
-			memoryRequest:  "256Mi",
-			expectedCPU:    "500m",
-			expectedMemory: "256Mi",
+		"build container only": {
+			k8s:      common.KubernetesConfig{CPURequest: "500m", MemoryRequest: "256Mi"},
+			expected: map[api.ResourceName]string{api.ResourceCPU: "500m", api.ResourceMemory: "256Mi"},
 		},
-		{
-			name:           "only cpu",
-			cpuRequest:     "1",
-			memoryRequest:  "",
-			expectedCPU:    "1",
-			expectedMemory: "",
+		"build and helper are added up": {
+			k8s: common.KubernetesConfig{
+				CPURequest: "1", MemoryRequest: "1Gi", EphemeralStorageRequest: "2Gi",
+				HelperCPURequest: "250m", HelperMemoryRequest: "128Mi", HelperEphemeralStorageRequest: "512Mi",
+			},
+			expected: map[api.ResourceName]string{
+				api.ResourceCPU: "1250m", api.ResourceMemory: "1152Mi", api.ResourceEphemeralStorage: "2560Mi",
+			},
 		},
-		{
-			name:           "only memory",
-			cpuRequest:     "",
-			memoryRequest:  "1Gi",
-			expectedCPU:    "",
-			expectedMemory: "1Gi",
+		"pod-level request replaces the container sum": {
+			k8s: common.KubernetesConfig{
+				PodCPURequest: "2", PodMemoryRequest: "4Gi",
+				CPURequest: "1", MemoryRequest: "1Gi", HelperMemoryRequest: "128Mi",
+				EphemeralStorageRequest: "1Gi",
+			},
+			expected: map[api.ResourceName]string{
+				api.ResourceCPU: "2", api.ResourceMemory: "4Gi", api.ResourceEphemeralStorage: "1Gi",
+			},
 		},
-		{
-			name:           "neither set",
-			cpuRequest:     "",
-			memoryRequest:  "",
-			expectedCPU:    "",
-			expectedMemory: "",
+		"helper only": {
+			k8s:      common.KubernetesConfig{HelperMemoryRequest: "64Mi"},
+			expected: map[api.ResourceName]string{api.ResourceMemory: "64Mi"},
+		},
+		"limit only becomes the request": {
+			k8s:      common.KubernetesConfig{CPULimit: "2", HelperCPULimit: "250m", MemoryLimit: "1Gi"},
+			expected: map[api.ResourceName]string{api.ResourceCPU: "2250m", api.ResourceMemory: "1Gi"},
+		},
+		"request wins over limit per container": {
+			k8s:      common.KubernetesConfig{CPURequest: "500m", CPULimit: "2", HelperCPULimit: "250m"},
+			expected: map[api.ResourceName]string{api.ResourceCPU: "750m"},
+		},
+		"pod-level limit becomes the pod-level request": {
+			k8s:      common.KubernetesConfig{PodMemoryLimit: "4Gi", MemoryRequest: "1Gi"},
+			expected: map[api.ResourceName]string{api.ResourceMemory: "4Gi"},
+		},
+		"explicit zero request is zero": {
+			k8s:      common.KubernetesConfig{CPURequest: "0", CPULimit: "2"},
+			expected: map[api.ResourceName]string{api.ResourceCPU: "0"},
+		},
+		"unparsable quantity is skipped": {
+			k8s:      common.KubernetesConfig{CPURequest: "lots", MemoryRequest: "1Gi"},
+			expected: map[api.ResourceName]string{api.ResourceMemory: "1Gi"},
+		},
+		"nothing set": {
+			k8s:      common.KubernetesConfig{},
+			expected: map[api.ResourceName]string{},
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resources := BuildResourceRequests(tt.cpuRequest, tt.memoryRequest)
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			resources := BuildResourceRequests(&tt.k8s)
 
-			if tt.expectedCPU != "" {
-				assert.Equal(t, resource.MustParse(tt.expectedCPU), resources[api.ResourceCPU])
-			} else {
-				_, exists := resources[api.ResourceCPU]
-				assert.False(t, exists)
-			}
-
-			if tt.expectedMemory != "" {
-				assert.Equal(t, resource.MustParse(tt.expectedMemory), resources[api.ResourceMemory])
-			} else {
-				_, exists := resources[api.ResourceMemory]
-				assert.False(t, exists)
+			assert.Len(t, resources, len(tt.expected))
+			for res, want := range tt.expected {
+				got, ok := resources[res]
+				require.True(t, ok, "%s missing", res)
+				wantQ := resource.MustParse(want)
+				assert.Zero(t, wantQ.Cmp(got), "%s: want %s, got %s", res, want, got.String())
 			}
 		})
 	}
@@ -1301,4 +1492,40 @@ func TestPausePodManager_Start_StopsViaStopMethod(t *testing.T) {
 	_, err = client.AppsV1().Deployments("default").Get(
 		t.Context(), "runner-pause-test-runner-stestsystem", metav1.GetOptions{})
 	assert.Error(t, err, "deployment should be deleted after Stop")
+}
+
+func TestPausePodManager_BeginShutdown_ScalesToZero(t *testing.T) {
+	client := fake.NewClientset()
+	config := PausePodManagerConfig{
+		Namespace:        "default",
+		RunnerShortToken: "test-runner",
+		SystemID:         "s_testsystem",
+		Policies: PolicyList{
+			{Periods: []string{"* * * * *"}, IdleCount: 3, IdleTime: time.Hour},
+		},
+	}
+
+	manager, err := NewPausePodManager(client, config, logrus.NewEntry(logrus.New()), nil)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	manager.reconcile(ctx)
+	deployment, err := client.AppsV1().Deployments("default").Get(ctx, manager.deploymentName(), metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(3), *deployment.Spec.Replicas)
+
+	manager.BeginShutdown()
+	select {
+	case <-manager.reconcileNow:
+	default:
+		t.Fatal("BeginShutdown did not request a reconcile")
+	}
+
+	manager.reconcile(ctx)
+	deployment, err = client.AppsV1().Deployments("default").Get(ctx, manager.deploymentName(), metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), *deployment.Spec.Replicas)
+
+	manager.BeginShutdown()
+	manager.BeginShutdown()
 }

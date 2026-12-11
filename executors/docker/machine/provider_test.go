@@ -14,19 +14,25 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/sirupsen/logrus"
+	logrus_test "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	docker_executor "gitlab.com/gitlab-org/gitlab-runner/executors/docker"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/circuitbreaker"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
+	"gitlab.com/gitlab-org/gitlab-runner/log/test"
 )
 
 var (
-	_ common.ExecutorProvider        = (*machineProvider)(nil)
-	_ common.ManagedExecutorProvider = (*machineProvider)(nil)
+	_ common.ExecutorProvider              = (*machineProvider)(nil)
+	_ common.ManagedExecutorProvider       = (*machineProvider)(nil)
+	_ common.ShutdownAwareExecutorProvider = (*machineProvider)(nil)
+	_ common.WarmupReporter                = (*machineProvider)(nil)
 )
 
 var machineDefaultConfig = &common.RunnerConfig{
@@ -103,13 +109,15 @@ type testMachine struct {
 	Stopped chan bool
 
 	forceRemoveCalls int
+	createCalls      int
 
 	mutex sync.Mutex
 }
 
-func (m *testMachine) Create(ctx context.Context, driver, name string, opts ...string) error {
+func (m *testMachine) Create(ctx context.Context, driver, name string, _ docker.MachineOutput, opts ...string) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	m.createCalls++
 
 	if strings.Contains(name, "second-fail") {
 		if !m.second {
@@ -183,7 +191,9 @@ func (m *testMachine) List() (machines []string, err error) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
-	return m.machines, nil
+	// A copy, as docker-machine returns a new list on every call. Callers append to the
+	// result, which would otherwise write into the backing array that Create appends to.
+	return slices.Clone(m.machines), nil
 }
 
 func (m *testMachine) CanConnect(ctx context.Context, name string, skipCache bool) bool {
@@ -218,16 +228,26 @@ func countIdleMachines(p *machineProvider) (count int) {
 	return
 }
 
+// machineAssertTimeout is how long assertIdleMachines/assertTotalMachines wait for the
+// provider's asynchronous machine creation/removal to settle. Mock Create signals before
+// the machine is registered as idle, so a very short window makes the tests flaky.
+const machineAssertTimeout = 5 * time.Second
+
 func assertIdleMachines(t *testing.T, p *machineProvider, expected int, msgAndArgs ...any) {
 	var idle int
-	for range 10 {
+	deadline := time.Now().Add(machineAssertTimeout)
+	for {
 		idle = countIdleMachines(p)
 
 		if expected == idle {
 			return
 		}
 
-		time.Sleep(50 * time.Microsecond)
+		if time.Now().After(deadline) {
+			break
+		}
+
+		time.Sleep(time.Millisecond)
 	}
 
 	result := fmt.Sprintf("should have %d idle, but has %d", expected, idle)
@@ -248,14 +268,19 @@ func countTotalMachines(p *machineProvider) (count int) {
 
 func assertTotalMachines(t *testing.T, p *machineProvider, expected int, msgAndArgs ...any) {
 	var total int
-	for range 10 {
+	deadline := time.Now().Add(machineAssertTimeout)
+	for {
 		total = countTotalMachines(p)
 
 		if expected == total {
 			return
 		}
 
-		time.Sleep(50 * time.Microsecond)
+		if time.Now().After(deadline) {
+			break
+		}
+
+		time.Sleep(time.Millisecond)
 	}
 
 	result := fmt.Sprintf("should have %d total, but has %d", expected, total)
@@ -331,7 +356,7 @@ func TestMachineCreationAndRemoval(t *testing.T) {
 	provisionRetryInterval = 0
 
 	p, _ := testMachineProvider()
-	d, errCh := p.create(machineDefaultConfig, machineStateUsed)
+	d, errCh := p.create(machineDefaultConfig, machineStateUsed, false, nil)
 	assert.NotNil(t, d)
 	assert.NoError(t, <-errCh)
 	assert.Equal(t, machineStateUsed, d.State)
@@ -342,15 +367,44 @@ func TestMachineCreationAndRemoval(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, machineStateRemoving, d.State)
 
-	d2, errCh := p.create(machineProvisionFail, machineStateUsed)
+	d2, errCh := p.create(machineProvisionFail, machineStateUsed, false, nil)
 	assert.NotNil(t, d2)
 	assert.Error(t, <-errCh, "Fails, because it fails to provision machine")
 	assert.Equal(t, machineStateRemoving, d2.State)
 
-	d3, errCh := p.create(machineCreateFail, machineStateUsed)
+	d3, errCh := p.create(machineCreateFail, machineStateUsed, false, nil)
 	assert.NotNil(t, d3)
 	assert.Error(t, <-errCh)
 	assert.Equal(t, machineStateRemoving, d3.State)
+}
+
+func TestMachineRemovalWithoutStop(t *testing.T) {
+	provisionRetryInterval = 0
+
+	tests := map[string]struct {
+		removeWithoutStop bool
+		expectStops       int
+	}{
+		"default stops before removing":      {removeWithoutStop: false, expectStops: 1},
+		"RemoveWithoutStop removes directly": {removeWithoutStop: true, expectStops: 0},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			config := createMachineConfig(t, 0, 0)
+			config.Machine.RemoveWithoutStop = tt.removeWithoutStop
+
+			p, m := testMachineProvider()
+			d, errCh := p.create(config, machineStateIdle, false, nil)
+			require.NoError(t, <-errCh)
+
+			require.NoError(t, p.remove(d.Name))
+			<-d.inFlight
+			<-m.Removed
+
+			assert.Len(t, m.Stopped, tt.expectStops)
+		})
+	}
 }
 
 func TestMachineCreationRegistersHeartbeat(t *testing.T) {
@@ -368,7 +422,7 @@ func TestMachineCreationRegistersHeartbeat(t *testing.T) {
 	}
 
 	p, _ := testMachineProvider()
-	d, errCh := p.create(config, machineStateIdle)
+	d, errCh := p.create(config, machineStateIdle, false, nil)
 	require.NoError(t, <-errCh)
 
 	h := p.heartbeaterFor(config)
@@ -404,7 +458,7 @@ func TestMachineRemovalForgetsHeartbeat(t *testing.T) {
 
 	t.Run("removed", func(t *testing.T) {
 		p, _ := testMachineProvider()
-		d, errCh := p.create(config, machineStateIdle)
+		d, errCh := p.create(config, machineStateIdle, false, nil)
 		require.NoError(t, <-errCh)
 		require.True(t, tracked(p, d.Name))
 
@@ -429,19 +483,19 @@ func TestMachineUse(t *testing.T) {
 
 	p, _ := testMachineProvider("machine1")
 
-	d1, err := p.useMachine(machineDefaultConfig)
+	d1, err := p.useMachine(t.Context(), machineDefaultConfig)
 	assert.NotNil(t, d1)
 	assert.NoError(t, err)
 	assert.Equal(t, machineStateAcquired, d1.State)
 	assert.Equal(t, "machine1", d1.Name, "finds a free machine1")
 
-	d2, err := p.useMachine(machineDefaultConfig)
+	d2, err := p.useMachine(t.Context(), machineDefaultConfig)
 	assert.NotNil(t, d2)
 	assert.NoError(t, err)
 	assert.Equal(t, machineStateAcquired, d2.State)
 	assert.NotEqual(t, "machine1", d2.Name, "creates a new machine")
 
-	_, err = p.useMachine(machineProvisionFail)
+	_, err = p.useMachine(t.Context(), machineProvisionFail)
 	assert.Error(t, err, "fails to create a new machine")
 }
 
@@ -469,11 +523,11 @@ func TestMachineReuse(t *testing.T) {
 
 	var createdMachineDetails *machineDetails
 
-	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything).
+	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(nil).
 		Once()
 
-	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything).
+	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
 			// Free the previously created machine after the useMachine call has already happened.
 			// The useMachine call tries to create a new machine at first because a free one doesn't exist
@@ -492,13 +546,13 @@ func TestMachineReuse(t *testing.T) {
 		Return(true).
 		Once()
 
-	createdMachineDetails, errCh := p.create(machineGrowthConfig, machineStateUsed)
+	createdMachineDetails, errCh := p.create(machineGrowthConfig, machineStateUsed, false, nil)
 	require.NotNil(t, createdMachineDetails)
 	require.NoError(t, <-errCh)
 
 	machineMock.On("List").Return([]string{createdMachineDetails.Name}, nil)
 
-	usedMachineDetails, err := p.useMachine(machineGrowthConfig)
+	usedMachineDetails, err := p.useMachine(t.Context(), machineGrowthConfig)
 	require.NoError(t, err)
 	require.Equal(t, createdMachineDetails, usedMachineDetails)
 }
@@ -526,7 +580,7 @@ func TestMachineReuseWithContention(t *testing.T) {
 	list := make([]string, 0)
 
 	listCall := machineMock.On("List").Return([]string{}, nil)
-	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything).
+	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
 			name := args.String(2)
 
@@ -553,7 +607,7 @@ func TestMachineReuseWithContention(t *testing.T) {
 			defer wg.Done()
 			<-startCh
 
-			usedMachineDetails, err := p.useMachine(machineGrowthConfig)
+			usedMachineDetails, err := p.useMachine(t.Context(), machineGrowthConfig)
 			require.NoError(t, err)
 			require.NotNil(t, usedMachineDetails)
 			p.Release(machineGrowthConfig, usedMachineDetails)
@@ -572,11 +626,11 @@ func TestMachineTestRetry(t *testing.T) {
 	provisionRetryInterval = 0
 
 	p, _ := testMachineProvider()
-	_, err := p.useMachine(machineSecondFail)
+	_, err := p.useMachine(t.Context(), machineSecondFail)
 	assert.Error(t, err, "fails to create a new machine")
 
 	p, _ = testMachineProvider()
-	d1, err := p.retryUseMachine(machineSecondFail)
+	d1, err := p.retryUseMachine(t.Context(), machineSecondFail)
 	assert.NoError(t, err, "after replying the same test scenario and using retry it succeeds")
 	assert.Equal(t, machineStateAcquired, d1.State)
 }
@@ -613,7 +667,7 @@ func TestMachineAcquireGrowthCapacity(t *testing.T) {
 			var concurrentCalls, maxConcurrentCalls int32
 			var maxConcurrentCallsLock sync.Mutex
 
-			machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything).
+			machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Run(func(mock.Arguments) {
 					defer atomic.AddInt32(&concurrentCalls, -1)
 					cc := atomic.AddInt32(&concurrentCalls, 1)
@@ -644,7 +698,7 @@ func TestMachineAcquireGrowthCapacity(t *testing.T) {
 								MaxGrowthRate: tt.maxGrowthCapacity,
 							},
 						},
-					}, machineStateIdle)
+					}, machineStateIdle, false, nil)
 
 					<-errCh
 				})
@@ -696,7 +750,7 @@ func TestMachineOnDemandModeWithLimit(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Nil(t, data)
 
-		_, nd, err := p.Use(config, data)
+		_, nd, err := p.Use(t.Context(), config, data)
 		assert.NoError(t, err)
 		assert.NotNil(t, nd)
 	}
@@ -793,7 +847,7 @@ func TestMachineMaxBuilds(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, d)
 
-	_, nd, err := p.Use(config, d)
+	_, nd, err := p.Use(t.Context(), config, d)
 	assert.NoError(t, err)
 	assert.Nil(t, nd, "we passed the data, we should not get the data now")
 
@@ -808,7 +862,7 @@ func TestMachineIdleLimits(t *testing.T) {
 	p, _ := testMachineProvider()
 
 	config := createMachineConfig(t, 2, 1)
-	d, errCh := p.create(config, machineStateIdle)
+	d, errCh := p.create(config, machineStateIdle, false, nil)
 	assert.NoError(t, <-errCh, "machine creation should not fail")
 
 	time.Sleep(time.Second)
@@ -838,21 +892,21 @@ func TestMachineUseOnDemand(t *testing.T) {
 
 	p, _ := testMachineProvider()
 
-	_, nd, err := p.Use(machineDefaultConfig, nil)
+	_, nd, err := p.Use(t.Context(), machineDefaultConfig, nil)
 	assert.NoError(t, err, "it create a new machine")
 	assert.NotNil(t, nd)
 	assertTotalMachines(t, p, 1, "it creates one machine")
 
-	_, nd2, err := p.Use(machineDefaultConfig, nil)
+	_, nd2, err := p.Use(t.Context(), machineDefaultConfig, nil)
 	assert.NoError(t, err, "it create a new machine")
 	assert.NotNil(t, nd2)
 	assertTotalMachines(t, p, 2, "it creates two machines")
 
-	_, _, err = p.Use(machineProvisionFail, nil)
+	_, _, err = p.Use(t.Context(), machineProvisionFail, nil)
 	assert.Error(t, err, "fail to create a new machine")
 	assertTotalMachines(t, p, 2, "it fails to create a third machine")
 
-	_, _, err = p.Use(machineNoConnect, nil)
+	_, _, err = p.Use(t.Context(), machineNoConnect, nil)
 	assert.Error(t, err, "fail to create a new machine on connect")
 	assertTotalMachines(t, p, 3, "it fails on no-connect, but we leave the machine created")
 }
@@ -860,7 +914,7 @@ func TestMachineUseOnDemand(t *testing.T) {
 func TestMachineReleaseIfInvalidDataArePassed(t *testing.T) {
 	p, _ := testMachineProvider()
 
-	_, nd, err := p.Use(machineDefaultConfig, nil)
+	_, nd, err := p.Use(t.Context(), machineDefaultConfig, nil)
 	assert.NoError(t, err, "it create a new machine")
 	assert.NotNil(t, nd)
 	assertTotalMachines(t, p, 1, "it creates one machine")
@@ -871,9 +925,102 @@ func TestMachineReleaseIfInvalidDataArePassed(t *testing.T) {
 func TestMachineCreationIfFailedToConnect(t *testing.T) {
 	p, _ := testMachineProvider()
 
-	_, nd, err := p.Use(machineNoConnect, nil)
+	_, nd, err := p.Use(t.Context(), machineNoConnect, nil)
 	assert.Error(t, err, "it create a new machine")
 	assert.Nil(t, nd)
+}
+
+func vanishedCount(p *machineProvider) float64 {
+	return testutil.ToFloat64(p.totalActions.WithLabelValues(actionLabels("vanished", targetLabels{})...))
+}
+
+func TestAcquirePrunesVanishedIdleMachine(t *testing.T) {
+	p, _ := testMachineProvider()
+	config := createMachineConfig(t, 0, 3600)
+	name := newMachineName(config)
+	p.machineDetails(name, false)
+
+	for range vanishedAfterMisses - 1 {
+		_, err := p.Acquire(config)
+		require.NoError(t, err)
+		assert.Equal(t, 1, idleCount(p.collectDetails()))
+	}
+
+	_, err := p.Acquire(config)
+	require.NoError(t, err)
+	assert.Equal(t, 0, idleCount(p.collectDetails()))
+	assert.NotContains(t, p.details, name)
+	assert.Equal(t, float64(1), vanishedCount(p))
+}
+
+func TestAcquireKeepsIdleMachineListedAgain(t *testing.T) {
+	p, m := testMachineProvider()
+	config := createMachineConfig(t, 0, 3600)
+	name := newMachineName(config)
+	d := p.machineDetails(name, false)
+	d.LastSeen = time.Now().Add(-time.Hour)
+
+	for range vanishedAfterMisses - 1 {
+		_, err := p.Acquire(config)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, vanishedAfterMisses-1, d.missedListings)
+
+	m.machines = []string{name}
+	data, err := p.Acquire(config)
+	require.NoError(t, err)
+	assert.Equal(t, d, data)
+	assert.Equal(t, 0, d.missedListings)
+	assert.WithinDuration(t, time.Now(), d.LastSeen, time.Minute)
+	p.Release(config, data)
+
+	m.machines = nil
+	for range vanishedAfterMisses - 1 {
+		_, err := p.Acquire(config)
+		require.NoError(t, err)
+	}
+	assert.Contains(t, p.details, name)
+	assert.Equal(t, float64(0), vanishedCount(p))
+}
+
+func TestAcquireOnlyPrunesIdleMachines(t *testing.T) {
+	for _, state := range []machineState{machineStateCreating, machineStateAcquired, machineStateUsed, machineStateRemoving} {
+		t.Run(state.String(), func(t *testing.T) {
+			p, _ := testMachineProvider()
+			config := createMachineConfig(t, 0, 3600)
+			name := newMachineName(config)
+			p.details[name] = &machineDetails{Name: name, State: state}
+
+			for range vanishedAfterMisses + 1 {
+				_, err := p.Acquire(config)
+				require.NoError(t, err)
+			}
+			require.Contains(t, p.details, name)
+			assert.Equal(t, 0, p.details[name].missedListings)
+		})
+	}
+}
+
+func TestAcquireDoesNotPruneOtherRunnersMachines(t *testing.T) {
+	p, _ := testMachineProvider()
+	config := createMachineConfig(t, 0, 3600)
+	other := createMachineConfig(t, 0, 3600)
+	other.Machine.MachineName = "other-%s"
+	p.machineDetails(newMachineName(other), false)
+
+	for range vanishedAfterMisses + 1 {
+		_, err := p.Acquire(config)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, idleCount(p.collectDetails()))
+	assert.Equal(t, float64(0), vanishedCount(p))
+
+	for range vanishedAfterMisses {
+		_, err := p.Acquire(other)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 0, idleCount(p.collectDetails()))
+	assert.Equal(t, float64(1), vanishedCount(p))
 }
 
 func TestIntermediateMachineList(t *testing.T) {
@@ -918,16 +1065,16 @@ func TestMachineOptionsWithName(t *testing.T) {
 	}
 
 	var capturedOpts []string
-	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
-			for i := 3; i < len(args); i++ {
+			for i := 4; i < len(args); i++ {
 				capturedOpts = append(capturedOpts, args.String(i))
 			}
 		}).
 		Return(nil).
 		Once()
 
-	d, errCh := p.create(config, machineStateIdle)
+	d, errCh := p.create(config, machineStateIdle, false, nil)
 	require.NotNil(t, d)
 	require.NoError(t, <-errCh)
 
@@ -999,16 +1146,16 @@ func TestMachineOptionsExpandEnv(t *testing.T) {
 			}
 
 			var captured []string
-			machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Run(func(args mock.Arguments) {
-					for i := 3; i < len(args); i++ {
+					for i := 4; i < len(args); i++ {
 						captured = append(captured, args.String(i))
 					}
 				}).
 				Return(nil).
 				Once()
 
-			d, errCh := p.create(config, machineStateIdle)
+			d, errCh := p.create(config, machineStateIdle, false, nil)
 			require.NoError(t, <-errCh)
 
 			assert.Equal(t, tt.want(d.Name), captured)
@@ -1035,16 +1182,16 @@ func TestMachineOptionsWithNameEmpty(t *testing.T) {
 	}
 
 	var capturedOpts []string
-	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	machineMock.On("Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
-			for i := 3; i < len(args); i++ {
+			for i := 4; i < len(args); i++ {
 				capturedOpts = append(capturedOpts, args.String(i))
 			}
 		}).
 		Return(nil).
 		Once()
 
-	d, errCh := p.create(config, machineStateIdle)
+	d, errCh := p.create(config, machineStateIdle, false, nil)
 	require.NotNil(t, d)
 	require.NoError(t, <-errCh)
 
@@ -1103,7 +1250,7 @@ func TestUpdateAutoscalingLimits(t *testing.T) {
 		MaxGrowthRate:   30,
 	}
 
-	provider.updateAutoscalingLimits(config, &machinesData{Used: 20})
+	provider.updateAutoscalingLimits(config, &machinesData{Used: 20}, nil)
 
 	expected := fmt.Sprintf(`
 # HELP gitlab_runner_autoscaling_idle_target The number of available machines the autoscaler aims to keep after applying IdleScaleFactor and IdleCountMin.
@@ -1130,4 +1277,874 @@ func TestUpdateAutoscalingLimits_StaleConfigDropped(t *testing.T) {
 		"gitlab_runner_autoscaling_max_growth_rate", "gitlab_runner_autoscaling_idle_target")
 	assert.NoError(t, err)
 	assert.NotContains(t, provider.autoscalingLimits, "gone")
+}
+
+func warmupMachineConfig(t *testing.T, token, namePrefix string) *common.RunnerConfig {
+	config := &common.RunnerConfig{
+		RunnerCredentials: common.RunnerCredentials{Token: token},
+		RunnerSettings: common.RunnerSettings{
+			Machine: &common.DockerMachine{
+				MachineName:        namePrefix + "-%s",
+				IdleCount:          4,
+				IdleCountMin:       1,
+				IdleScaleFactor:    0.9,
+				IdleTime:           600,
+				MaxGrowthRate:      1,
+				WarmupIdleFraction: 0.5,
+			},
+		},
+	}
+	require.NoError(t, config.Machine.CompilePeriods())
+	return config
+}
+
+func warmupStateFor(p *machineProvider, config *common.RunnerConfig) *warmupState {
+	p.warmupLock.Lock()
+	defer p.warmupLock.Unlock()
+	return p.warmups[config.ShortDescription()]
+}
+
+func TestMachineWarmupPerRunner(t *testing.T) {
+	p, m := testMachineProvider()
+	runnerA := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+	runnerB := warmupMachineConfig(t, "token-b-1234567890", "warm-b")
+	runners := []*common.RunnerConfig{runnerA, runnerB}
+
+	assert.Empty(t, p.warmups)
+	ready, pending := p.WarmupReady(runners)
+	assert.False(t, ready)
+	assert.Equal(t, "warm-up: not started (token-a-1), not started (token-b-1)", pending)
+
+	before := time.Now()
+	_, err := p.Acquire(runnerA)
+	assert.Error(t, err)
+
+	stateA := warmupStateFor(p, runnerA)
+	require.NotNil(t, stateA)
+	assert.False(t, stateA.startedAt.Before(before))
+	assert.True(t, stateA.burst)
+	assert.Nil(t, warmupStateFor(p, runnerB))
+
+	ready, pending = p.WarmupReady(runners)
+	assert.False(t, ready)
+	assert.Equal(t, "warm-up: booted 0/2 (token-a-1), not started (token-b-1)", pending)
+
+	<-m.Created
+	<-m.Created
+	assertIdleMachines(t, p, 2)
+
+	d, err := p.Acquire(runnerA)
+	require.NoError(t, err)
+	p.Release(runnerA, d)
+
+	ready, pending = p.WarmupReady([]*common.RunnerConfig{runnerA})
+	assert.True(t, ready, pending)
+	ready, pending = p.WarmupReady(runners)
+	assert.False(t, ready)
+	assert.Equal(t, "warm-up: not started (token-b-1)", pending)
+
+	_, err = p.Acquire(runnerB)
+	assert.Error(t, err)
+	require.NotNil(t, warmupStateFor(p, runnerB))
+	assert.True(t, warmupStateFor(p, runnerA).ready)
+
+	expected := fmt.Sprintf(`
+# HELP gitlab_runner_autoscaling_idle_target The number of available machines the autoscaler aims to keep after applying IdleScaleFactor and IdleCountMin.
+# TYPE gitlab_runner_autoscaling_idle_target gauge
+gitlab_runner_autoscaling_idle_target{executor="docker+machine",runner="%[1]s",runner_name="",system_id="unknown"} 2
+gitlab_runner_autoscaling_idle_target{executor="docker+machine",runner="%[2]s",runner_name="",system_id="unknown"} 2
+# HELP gitlab_runner_autoscaling_max_growth_rate The maximum number of machines that can be in the creation state at once (0 = unlimited).
+# TYPE gitlab_runner_autoscaling_max_growth_rate gauge
+gitlab_runner_autoscaling_max_growth_rate{executor="docker+machine",runner="%[1]s",runner_name="",system_id="unknown"} 2
+gitlab_runner_autoscaling_max_growth_rate{executor="docker+machine",runner="%[2]s",runner_name="",system_id="unknown"} 2
+# HELP gitlab_runner_autoscaling_warmup 1 while the runner is in warm-up, 0 otherwise.
+# TYPE gitlab_runner_autoscaling_warmup gauge
+gitlab_runner_autoscaling_warmup{executor="docker+machine",runner="%[1]s",runner_name="",system_id="unknown"} 1
+gitlab_runner_autoscaling_warmup{executor="docker+machine",runner="%[2]s",runner_name="",system_id="unknown"} 1
+`, runnerA.ShortDescription(), runnerB.ShortDescription())
+	err = testutil.CollectAndCompare(p, strings.NewReader(expected),
+		"gitlab_runner_autoscaling_max_growth_rate", "gitlab_runner_autoscaling_idle_target", "gitlab_runner_autoscaling_warmup")
+	assert.NoError(t, err)
+}
+
+func warmupLogEntries(hook *logrus_test.Hook, message string) []*logrus.Entry {
+	var out []*logrus.Entry
+	for _, e := range hook.AllEntries() {
+		if e.Message == message {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func warmupGaugesExpected(config *common.RunnerConfig, idleTarget, maxGrowthRate, warmup, timedOut, readySeconds int) string {
+	out := fmt.Sprintf(`
+# HELP gitlab_runner_autoscaling_idle_target The number of available machines the autoscaler aims to keep after applying IdleScaleFactor and IdleCountMin.
+# TYPE gitlab_runner_autoscaling_idle_target gauge
+gitlab_runner_autoscaling_idle_target{executor="docker+machine",runner="%[1]s",runner_name="",system_id="unknown"} %[2]d
+# HELP gitlab_runner_autoscaling_max_growth_rate The maximum number of machines that can be in the creation state at once (0 = unlimited).
+# TYPE gitlab_runner_autoscaling_max_growth_rate gauge
+gitlab_runner_autoscaling_max_growth_rate{executor="docker+machine",runner="%[1]s",runner_name="",system_id="unknown"} %[3]d
+# HELP gitlab_runner_autoscaling_warmup 1 while the runner is in warm-up, 0 otherwise.
+# TYPE gitlab_runner_autoscaling_warmup gauge
+gitlab_runner_autoscaling_warmup{executor="docker+machine",runner="%[1]s",runner_name="",system_id="unknown"} %[4]d
+# HELP gitlab_runner_autoscaling_warmup_timed_out 1 if warm-up ended before the pool reached the ready threshold, 0 otherwise.
+# TYPE gitlab_runner_autoscaling_warmup_timed_out gauge
+gitlab_runner_autoscaling_warmup_timed_out{executor="docker+machine",runner="%[1]s",runner_name="",system_id="unknown"} %[5]d
+`, config.ShortDescription(), idleTarget, maxGrowthRate, warmup, timedOut)
+	if readySeconds > 0 {
+		out += fmt.Sprintf(`
+# HELP gitlab_runner_autoscaling_warmup_ready_seconds Seconds from the start of warm-up until the pool reached the ready threshold. Absent until it does.
+# TYPE gitlab_runner_autoscaling_warmup_ready_seconds gauge
+gitlab_runner_autoscaling_warmup_ready_seconds{executor="docker+machine",runner="%[1]s",runner_name="",system_id="unknown"} %[2]d
+`, config.ShortDescription(), readySeconds)
+	}
+	return out
+}
+
+var warmupGaugeNames = []string{
+	"gitlab_runner_autoscaling_max_growth_rate", "gitlab_runner_autoscaling_idle_target",
+	"gitlab_runner_autoscaling_warmup", "gitlab_runner_autoscaling_warmup_timed_out",
+	"gitlab_runner_autoscaling_warmup_ready_seconds",
+}
+
+func TestMachineWarmupEndsAfterReady(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	p, m := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+	<-m.Created
+	<-m.Created
+	assertIdleMachines(t, p, 2)
+
+	d1, err := p.Acquire(config)
+	require.NoError(t, err)
+	defer p.Release(config, d1)
+
+	state := warmupStateFor(p, config)
+	assert.True(t, state.ready)
+
+	p.warmupLock.Lock()
+	state.deadline = time.Now()
+	state.readyAfter = 90 * time.Second
+	p.warmupLock.Unlock()
+
+	d2, err := p.Acquire(config)
+	require.NoError(t, err)
+	defer p.Release(config, d2)
+
+	assert.True(t, state.ended)
+	assert.False(t, state.timedOut)
+	ended := warmupLogEntries(hook, "Warm-up ended")
+	require.Len(t, ended, 1)
+	assert.Equal(t, logrus.InfoLevel, ended[0].Level)
+
+	assert.NoError(t, testutil.CollectAndCompare(p, strings.NewReader(warmupGaugesExpected(config, 1, 1, 0, 0, 90)), warmupGaugeNames...))
+}
+
+func TestMachineWarmupTimesOut(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	p, m := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+
+	state := warmupStateFor(p, config)
+	p.warmupLock.Lock()
+	state.deadline = time.Now()
+	p.warmupLock.Unlock()
+
+	d, _ := p.Acquire(config)
+	if d != nil {
+		defer p.Release(config, d)
+	}
+
+	assert.True(t, state.ended)
+	assert.True(t, state.timedOut)
+	ready, pending := p.WarmupReady([]*common.RunnerConfig{config})
+	assert.True(t, ready, pending)
+
+	ended := warmupLogEntries(hook, "Warm-up ended before the pool reached the ready threshold")
+	require.Len(t, ended, 1)
+	assert.Equal(t, logrus.WarnLevel, ended[0].Level)
+	assert.Equal(t, 0, ended[0].Data["booted"])
+	assert.Equal(t, 2, ended[0].Data["ready_machines"])
+
+	assert.NoError(t, testutil.CollectAndCompare(p, strings.NewReader(warmupGaugesExpected(config, 1, 1, 0, 1, 0)), warmupGaugeNames...))
+
+	<-m.Created
+	<-m.Created
+}
+
+func TestMachineWarmupProgressLog(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	p, m := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+
+	acquireAndRelease := func() {
+		d, _ := p.Acquire(config)
+		if d != nil {
+			p.Release(config, d)
+		}
+	}
+
+	acquireAndRelease()
+	acquireAndRelease()
+	assert.Empty(t, warmupLogEntries(hook, "Warm-up in progress"))
+
+	state := warmupStateFor(p, config)
+	p.warmupLock.Lock()
+	state.startedAt = time.Now().Add(-2 * time.Minute)
+	state.deadline = state.startedAt.Add(config.Machine.GetWarmupDuration())
+	state.lastProgressLog = state.startedAt
+	p.warmupLock.Unlock()
+
+	<-m.Created
+	<-m.Created
+	assertIdleMachines(t, p, 2)
+
+	acquireAndRelease()
+	acquireAndRelease()
+
+	progress := warmupLogEntries(hook, "Warm-up in progress")
+	require.Len(t, progress, 1)
+	assert.Equal(t, 2, progress[0].Data["booted"])
+	assert.Equal(t, 2, progress[0].Data["idle"])
+	assert.Equal(t, 2, progress[0].Data["ready_machines"])
+	assert.Equal(t, 2, progress[0].Data["idle_target"])
+	assert.Equal(t, true, progress[0].Data["ready"])
+	assert.Equal(t, true, progress[0].Data["burst"])
+	assert.Equal(t, 120.0, progress[0].Data["elapsed_s"])
+	assert.Equal(t, 480.0, progress[0].Data["remaining_s"])
+}
+
+func TestMachineWarmupReadyIsMonotonic(t *testing.T) {
+	p, m := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+	<-m.Created
+	<-m.Created
+	assertIdleMachines(t, p, 2)
+
+	d1, err := p.Acquire(config)
+	require.NoError(t, err)
+	assert.True(t, warmupStateFor(p, config).ready)
+
+	d2, err := p.Acquire(config)
+	require.NoError(t, err)
+	_, err = p.Acquire(config)
+	assert.Error(t, err)
+
+	ready, pending := p.WarmupReady([]*common.RunnerConfig{config})
+	assert.True(t, ready, pending)
+
+	p.Release(config, d1)
+	p.Release(config, d2)
+}
+
+func TestMachineWarmupReadyCountsMachinesInUse(t *testing.T) {
+	p, m := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+	<-m.Created
+	<-m.Created
+	assertIdleMachines(t, p, 2)
+
+	d1, err := p.Acquire(config)
+	require.NoError(t, err)
+	d2, err := p.Acquire(config)
+	require.NoError(t, err)
+	defer p.Release(config, d1)
+	defer p.Release(config, d2)
+
+	state := warmupStateFor(p, config)
+	p.warmupLock.Lock()
+	state.ready = false
+	p.warmupLock.Unlock()
+
+	_, err = p.Acquire(config)
+	assert.Error(t, err)
+	assert.Equal(t, 2, state.booted)
+	assert.True(t, state.ready)
+}
+
+func TestMachineWarmupCreationErrorDropsBurst(t *testing.T) {
+	p, _ := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "create-fail")
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+
+	state := warmupStateFor(p, config)
+	require.NotNil(t, state)
+	require.Eventually(t, func() bool {
+		p.warmupLock.Lock()
+		defer p.warmupLock.Unlock()
+		return !state.burst
+	}, 5*time.Second, 10*time.Millisecond)
+
+	assert.Equal(t, &warmupLimits{burst: false}, p.warmupLimitsFor(config, time.Now()))
+	assert.Equal(t, config.Machine.MaxGrowthRate, maxGrowthRate(config, p.warmupLimitsFor(config, time.Now())))
+}
+
+func TestMachineWarmupDisabledByDefault(t *testing.T) {
+	p, m := testMachineProvider()
+	config := createMachineConfig(t, 1, 5)
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+	<-m.Created
+
+	assert.Empty(t, p.warmups)
+	assert.Nil(t, p.warmupLimitsFor(config, time.Now()))
+	ready, pending := p.WarmupReady([]*common.RunnerConfig{config})
+	assert.True(t, ready)
+	assert.Empty(t, pending)
+}
+
+func TestMachineWarmupLimitBelowTarget(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	p, m := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+	config.Machine.WarmupIdleFraction = 1 // target 4, threshold 4
+	config.Limit = 2
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+
+	warnings := warmupLogEntries(hook, "Warm-up idle target is above the runner limit; the ready threshold is capped at the limit")
+	require.Len(t, warnings, 1)
+	assert.Equal(t, logrus.WarnLevel, warnings[0].Level)
+	assert.Equal(t, 2, warnings[0].Data["limit"])
+	assert.Equal(t, 4, warnings[0].Data["idle_target"])
+	assert.Equal(t, 2, warnings[0].Data["ready_machines"])
+
+	<-m.Created
+	<-m.Created
+	assertIdleMachines(t, p, 2)
+
+	d, err := p.Acquire(config)
+	require.NoError(t, err)
+	defer p.Release(config, d)
+
+	ready, pending := p.WarmupReady([]*common.RunnerConfig{config})
+	assert.True(t, ready, pending)
+}
+
+func TestMachineWarmupUnacquiredRunnerReadyAfterDuration(t *testing.T) {
+	p, _ := testMachineProvider()
+	config := warmupMachineConfig(t, "", "warm-a")
+	config.Machine.WarmupDuration = 20 * time.Millisecond
+
+	ready, pending := p.WarmupReady([]*common.RunnerConfig{config})
+	assert.False(t, ready)
+	assert.Equal(t, "warm-up: not started ()", pending)
+
+	time.Sleep(100 * time.Millisecond)
+
+	ready, pending = p.WarmupReady([]*common.RunnerConfig{config})
+	assert.True(t, ready, pending)
+}
+
+func TestMachineWarmupReadyEndsWarmupWithoutAcquire(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	p, m := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+
+	state := warmupStateFor(p, config)
+	p.warmupLock.Lock()
+	state.deadline = time.Now()
+	p.warmupLock.Unlock()
+
+	ready, pending := p.WarmupReady([]*common.RunnerConfig{config})
+	assert.True(t, ready, pending)
+	assert.True(t, state.ended)
+	assert.True(t, state.timedOut)
+	require.Len(t, warmupLogEntries(hook, "Warm-up ended before the pool reached the ready threshold"), 1)
+
+	<-m.Created
+	<-m.Created
+}
+
+func TestMachineWarmupCreationErrorIgnoredWhenGrowthUnlimited(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	p, _ := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "create-fail")
+	config.Machine.MaxGrowthRate = 0
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+
+	state := warmupStateFor(p, config)
+	require.NotNil(t, state)
+	time.Sleep(50 * time.Millisecond)
+	assert.True(t, state.burst)
+	assert.Empty(t, warmupLogEntries(hook, "Machine creation failed during warm-up, dropping the creation burst"))
+}
+
+func creationBreakerConfig(t *testing.T) *common.RunnerConfig {
+	config := &common.RunnerConfig{
+		RunnerCredentials: common.RunnerCredentials{Token: "token-a-1234567890"},
+		RunnerSettings: common.RunnerSettings{
+			Machine: &common.DockerMachine{
+				MachineName:   "create-fail-%s",
+				IdleCount:     4,
+				MaxGrowthRate: 1,
+				CreationBreaker: &common.DockerMachineCreationBreaker{
+					Enabled:      true,
+					Settle:       time.Millisecond,
+					MinCreations: 2,
+					OpenInitial:  time.Hour,
+				},
+			},
+		},
+	}
+	require.NoError(t, config.Machine.CompilePeriods())
+	return config
+}
+
+// trippedCreationBreaker drives Acquire until the runner's breaker is open.
+func trippedCreationBreaker(t *testing.T, p *machineProvider, config *common.RunnerConfig) *circuitbreaker.Breaker {
+	coordinator, err := p.runnerMachinesCoordinator(config)
+	require.NoError(t, err)
+	breaker := coordinator.creationBreaker(config)
+
+	require.Eventually(t, func() bool {
+		_, _ = p.Acquire(config)
+		return breaker.State() == circuitbreaker.Open
+	}, 5*time.Second, 10*time.Millisecond)
+	return breaker
+}
+
+func creatingMachines(p *machineProvider) int {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	n := 0
+	for _, d := range p.details {
+		d.Lock()
+		if d.State == machineStateCreating {
+			n++
+		}
+		d.Unlock()
+	}
+	return n
+}
+
+func TestMachineCreationBreakerPausesCreation(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	p, m := testMachineProvider()
+	config := creationBreakerConfig(t)
+	trippedCreationBreaker(t, p, config)
+
+	m.mutex.Lock()
+	callsAtTrip := m.createCalls
+	m.mutex.Unlock()
+	assert.GreaterOrEqual(t, callsAtTrip, 2)
+
+	for range 5 {
+		_, _ = p.Acquire(config)
+		time.Sleep(10 * time.Millisecond)
+	}
+	m.mutex.Lock()
+	assert.Equal(t, callsAtTrip, m.createCalls, "no creation while the breaker is open")
+	m.mutex.Unlock()
+
+	var tripped bool
+	for _, entry := range hook.AllEntries() {
+		if entry.Message == "Machine creation circuit breaker tripped, pausing machine creation" {
+			tripped = true
+		}
+	}
+	assert.True(t, tripped)
+}
+
+func TestMachineCreationBreakerWaitStopsOnShutdown(t *testing.T) {
+	p, m := testMachineProvider()
+	config := creationBreakerConfig(t)
+	trippedCreationBreaker(t, p, config)
+	require.Eventually(t, func() bool {
+		_, _ = p.Acquire(config)
+		return creatingMachines(p) > 0
+	}, 5*time.Second, 10*time.Millisecond, "creations wait on the open breaker")
+
+	m.mutex.Lock()
+	callsAtTrip := m.createCalls
+	m.mutex.Unlock()
+
+	p.BeginShutdown(nil)
+
+	assert.Eventually(t, func() bool { return creatingMachines(p) == 0 }, 5*time.Second, 10*time.Millisecond,
+		"waiting creations are dropped on shutdown")
+
+	for range 3 {
+		_, _ = p.Acquire(config)
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.Zero(t, creatingMachines(p), "no idle refill once shutdown has begun")
+	m.mutex.Lock()
+	assert.Equal(t, callsAtTrip, m.createCalls)
+	m.mutex.Unlock()
+}
+
+func TestMachineCreationBreakerDisabledOnReloadReleasesWaiters(t *testing.T) {
+	p, _ := testMachineProvider()
+	config := creationBreakerConfig(t)
+	breaker := trippedCreationBreaker(t, p, config)
+	require.Eventually(t, func() bool {
+		_, _ = p.Acquire(config)
+		return creatingMachines(p) > 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	reloaded := creationBreakerConfig(t)
+	reloaded.Machine.CreationBreaker.Enabled = false
+	coordinator, err := p.runnerMachinesCoordinator(reloaded)
+	require.NoError(t, err)
+	assert.Nil(t, coordinator.creationBreaker(reloaded))
+	assert.Equal(t, circuitbreaker.Closed, breaker.State(), "the old breaker is reset so its waiters proceed")
+}
+
+func TestMachineWarmupPrunesStaleRunners(t *testing.T) {
+	p, m := testMachineProvider()
+	gone := warmupMachineConfig(t, "token-gone-1234567890", "warm-gone")
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+
+	_, _ = p.Acquire(gone)
+	state := warmupStateFor(p, gone)
+	p.warmupLock.Lock()
+	state.ended = true
+	state.lastAcquire = time.Now().Add(-autoscalingLimitsTTL - time.Minute)
+	p.warmupLock.Unlock()
+
+	_, _ = p.Acquire(config)
+	assert.Nil(t, warmupStateFor(p, gone))
+	assert.NotNil(t, warmupStateFor(p, config))
+
+	for range 4 {
+		<-m.Created
+	}
+}
+
+func TestMachineWarmupGaugesOnlyWhenEnabled(t *testing.T) {
+	p, m := testMachineProvider()
+	config := createMachineConfig(t, 1, 5)
+	config.Token = "token-a-1234567890"
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+	<-m.Created
+
+	err = testutil.CollectAndCompare(p, strings.NewReader(""),
+		"gitlab_runner_autoscaling_warmup", "gitlab_runner_autoscaling_warmup_timed_out", "gitlab_runner_autoscaling_warmup_ready_seconds")
+	assert.NoError(t, err)
+}
+
+func TestMachineWarmupGaugesFollowReadyWithoutAcquire(t *testing.T) {
+	p, m := testMachineProvider()
+	config := warmupMachineConfig(t, "token-a-1234567890", "warm-a")
+
+	_, err := p.Acquire(config)
+	assert.Error(t, err)
+	<-m.Created
+	<-m.Created
+
+	state := warmupStateFor(p, config)
+	p.warmupLock.Lock()
+	state.ready = false
+	state.deadline = time.Now()
+	p.warmupLock.Unlock()
+
+	ready, _ := p.WarmupReady([]*common.RunnerConfig{config})
+	require.True(t, ready)
+
+	assert.NoError(t, testutil.CollectAndCompare(p, strings.NewReader(`
+# HELP gitlab_runner_autoscaling_warmup 1 while the runner is in warm-up, 0 otherwise.
+# TYPE gitlab_runner_autoscaling_warmup gauge
+gitlab_runner_autoscaling_warmup{executor="docker+machine",runner="token-a-1",runner_name="",system_id="unknown"} 0
+# HELP gitlab_runner_autoscaling_warmup_timed_out 1 if warm-up ended before the pool reached the ready threshold, 0 otherwise.
+# TYPE gitlab_runner_autoscaling_warmup_timed_out gauge
+gitlab_runner_autoscaling_warmup_timed_out{executor="docker+machine",runner="token-a-1",runner_name="",system_id="unknown"} 1
+`), "gitlab_runner_autoscaling_warmup", "gitlab_runner_autoscaling_warmup_timed_out"))
+}
+
+func TestMachineWarmupPrunedRunnerDoesNotRestartWarmup(t *testing.T) {
+	hook, cleanup := test.NewHook()
+	defer cleanup()
+
+	p, m := testMachineProvider()
+	busy := warmupMachineConfig(t, "token-busy-1234567890", "warm-busy")
+	other := warmupMachineConfig(t, "token-other-1234567890", "warm-other")
+
+	_, _ = p.Acquire(busy)
+	_, _ = p.Acquire(other)
+
+	state := warmupStateFor(p, busy)
+	p.warmupLock.Lock()
+	state.deadline = time.Now().Add(-time.Second)
+	p.warmupLock.Unlock()
+	_, _ = p.Acquire(busy)
+	require.True(t, state.ended)
+	p.warmupLock.Lock()
+	state.lastAcquire = time.Now().Add(-autoscalingLimitsTTL - time.Minute)
+	p.warmupLock.Unlock()
+	p.startedAt = time.Now().Add(-30 * time.Minute)
+
+	_, _ = p.Acquire(other)
+	_, _ = p.Acquire(busy)
+
+	assert.Nil(t, p.warmupLimitsFor(busy, time.Now()))
+	started := 0
+	for _, e := range warmupLogEntries(hook, "Warm-up started") {
+		if e.Data["runner"] == busy.ShortDescription() {
+			started++
+		}
+	}
+	assert.Equal(t, 1, started)
+
+	for range 4 {
+		<-m.Created
+	}
+}
+
+// blockingCreateMachine blocks machine creation until release is closed.
+type blockingCreateMachine struct {
+	*testMachine
+	release chan struct{}
+}
+
+func (m *blockingCreateMachine) Create(ctx context.Context, driver, name string, output docker.MachineOutput, opts ...string) error {
+	<-m.release
+	return m.testMachine.Create(ctx, driver, name, output, opts...)
+}
+
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40224
+func TestMachineProvider_ReservedMachineIsNotTakenByOtherJobs(t *testing.T) {
+	p, _ := testMachineProvider()
+
+	details, errCh := p.create(machineDefaultConfig, machineStateIdle, true, nil)
+	require.NotNil(t, details)
+	require.NoError(t, <-errCh)
+
+	assert.Nil(t, p.findFreeMachine(true, details.Name),
+		"a machine created for a job must not be handed to another job")
+	assert.Equal(t, machineStateIdle, details.State)
+
+	assert.Same(t, details, p.acquireReservedMachine(details))
+	assert.Equal(t, machineStateAcquired, details.State)
+	assert.False(t, details.pendingUse)
+}
+
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40224
+func TestMachineProvider_CreateAndAcquireMachine_StopsWaitingWhenJobContextEnds(t *testing.T) {
+	p, tm := testMachineProvider()
+	release := make(chan struct{})
+	p.machine = &blockingCreateMachine{testMachine: tm, release: release}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		details, err := p.createAndAcquireMachine(ctx, machineDefaultConfig)
+		assert.Nil(t, details)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("createAndAcquireMachine kept waiting after the job context ended")
+	}
+
+	// The machine still being created is no longer reserved: once ready, other jobs can use it.
+	close(release)
+	<-tm.Created
+
+	p.lock.RLock()
+	require.Len(t, p.details, 1)
+	var name string
+	for n := range p.details {
+		name = n
+	}
+	p.lock.RUnlock()
+
+	coordinator, err := p.runnerMachinesCoordinator(machineDefaultConfig)
+	require.NoError(t, err)
+	require.Eventually(t, coordinator.getAvailableMachine, 5*time.Second, 10*time.Millisecond)
+	assert.NotNil(t, p.findFreeMachine(true, name))
+}
+
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40224
+func TestMachineProvider_Acquire_ReservedMachineIsNotFreeCapacity(t *testing.T) {
+	config := createMachineConfigWithLimit(t, 1, 5, 1)
+	p, _ := testMachineProvider()
+
+	details, errCh := p.create(config, machineStateIdle, true, nil)
+	require.NotNil(t, details)
+	require.NoError(t, <-errCh)
+
+	data, err := p.Acquire(config)
+	assert.Nil(t, data)
+	var noFreeErr *common.NoFreeExecutorError
+	assert.ErrorAs(t, err, &noFreeErr, "the only machine is reserved for the job that created it")
+}
+
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40224
+func TestMachineProvider_UpdateMachines_CountsReservedMachineAsAcquired(t *testing.T) {
+	config := createMachineConfigWithLimit(t, 1, 5, 1)
+	p, tm := testMachineProvider("test-machine-existing")
+
+	reserved, errCh := p.create(config, machineStateIdle, true, nil)
+	require.NotNil(t, reserved)
+	require.NoError(t, <-errCh)
+
+	machines, err := tm.List()
+	require.NoError(t, err)
+	require.Equal(t, []string{"test-machine-existing", reserved.Name}, machines)
+
+	data, validMachines := p.updateMachines(machines, config, nil)
+	assert.Equal(t, 1, data.Idle)
+	assert.Equal(t, 1, data.Acquired)
+	assert.Contains(t, validMachines, reserved.Name, "a reserved machine is not removed as too many machines")
+	assert.Equal(t, machineStateIdle, reserved.State)
+	assert.True(t, reserved.pendingUse)
+}
+
+// stalledConnectMachine stalls CanConnect for one machine until release is closed, reporting the first call on
+// entered. A job looking for a free machine can so be held while the machine it created becomes ready.
+type stalledConnectMachine struct {
+	*blockingCreateMachine
+	name       string
+	canConnect bool
+	entered    chan struct{}
+	release    chan struct{}
+	once       sync.Once
+}
+
+func (m *stalledConnectMachine) CanConnect(ctx context.Context, name string, skipCache bool) bool {
+	if name != m.name {
+		return m.blockingCreateMachine.CanConnect(ctx, name, skipCache)
+	}
+
+	m.once.Do(func() { close(m.entered) })
+	<-m.release
+	return m.canConnect
+}
+
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40224
+func TestMachineProvider_CreateAndAcquireMachine_ReservedMachineReadyWhileJobLooksElsewhere(t *testing.T) {
+	const otherMachine = "other-machine"
+
+	tests := map[string]struct {
+		otherCanConnect bool
+		removeReserved  bool
+		assert          func(t *testing.T, p *machineProvider, c *runnerMachinesCoordinator, reserved, got *machineDetails, err error)
+	}{
+		"job uses another machine: reserved machine is freed and signalled again": {
+			otherCanConnect: true,
+			assert: func(t *testing.T, p *machineProvider, c *runnerMachinesCoordinator, reserved, got *machineDetails, err error) {
+				require.NoError(t, err)
+				assert.Equal(t, otherMachine, got.Name)
+
+				assert.False(t, reserved.pendingUse)
+				assert.True(t, c.getAvailableMachine(), "its creation signal was consumed while it was reserved")
+				assert.Same(t, reserved, p.findFreeMachine(true, reserved.Name))
+			},
+		},
+		"reserved machine removed: job fails right away": {
+			removeReserved: true,
+			assert: func(t *testing.T, _ *machineProvider, _ *runnerMachinesCoordinator, reserved, got *machineDetails, err error) {
+				assert.Nil(t, got)
+				assert.ErrorContains(t, err, fmt.Sprintf("machine %s created for this job is no longer available", reserved.Name))
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			p, tm := testMachineProvider(otherMachine)
+			createRelease := make(chan struct{})
+			m := &stalledConnectMachine{
+				blockingCreateMachine: &blockingCreateMachine{testMachine: tm, release: createRelease},
+				name:                  otherMachine,
+				canConnect:            tt.otherCanConnect,
+				entered:               make(chan struct{}),
+				release:               make(chan struct{}),
+			}
+			p.machine = m
+
+			coordinator, err := p.runnerMachinesCoordinator(machineDefaultConfig)
+			require.NoError(t, err)
+
+			type result struct {
+				details *machineDetails
+				err     error
+			}
+			done := make(chan result, 1)
+			go func() {
+				details, err := p.createAndAcquireMachine(t.Context(), machineDefaultConfig)
+				done <- result{details: details, err: err}
+			}()
+
+			// Hold the job in CanConnect of the other machine while its own machine is still being created.
+			coordinator.addAvailableMachine()
+			select {
+			case <-m.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("job did not look for a free machine")
+			}
+
+			// The job's machine becomes ready. Its signal is consumed by another waiter that skips it while reserved.
+			close(createRelease)
+			require.Eventually(t, coordinator.getAvailableMachine, 5*time.Second, 10*time.Millisecond)
+
+			p.lock.RLock()
+			var reserved *machineDetails
+			for name, details := range p.details {
+				if name != otherMachine {
+					reserved = details
+				}
+			}
+			p.lock.RUnlock()
+			require.NotNil(t, reserved)
+			assert.Nil(t, p.findFreeMachine(true, reserved.Name))
+
+			if tt.removeReserved {
+				// e.g. by the final shutdown drain
+				require.NoError(t, p.remove(reserved.Name, "removed while reserved"))
+			}
+
+			close(m.release)
+			select {
+			case res := <-done:
+				tt.assert(t, p, coordinator, reserved, res.details, res.err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("createAndAcquireMachine kept waiting")
+			}
+		})
+	}
 }

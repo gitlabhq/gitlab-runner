@@ -9,12 +9,15 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -336,10 +339,9 @@ func GetRemoteGitLabComTLSBuild() (spec.Job, error) {
 }
 
 func getRemoteCustomTLSBuild(chain string) (spec.Job, error) {
-	job, err := GetRemoteBuildResponse("echo Hello World")
-	if err != nil {
-		return spec.Job{}, err
-	}
+	// These fixtures exercise the TLS chain to gitlab.com, so they take no
+	// test git server redirect.
+	job := getBuildResponse(repoRemoteURL, []string{"echo Hello World"})
 
 	job.TLSData.CAChain = chain
 	job.Variables = append(
@@ -349,6 +351,124 @@ func getRemoteCustomTLSBuild(chain string) (spec.Job, error) {
 	)
 
 	return job, nil
+}
+
+// Remote fixtures clone from gitlab.com. When RUNNER_TEST_GIT_SERVER_URL
+// names a git-server (base-images, dockerfiles/tests) they also carry git
+// insteadOf rules that send the mirrored repositories there: the clone,
+// the submodules and LFS. The job otherwise still looks like a gitlab.com
+// job, so URL-derived values such as the job URL are unchanged.
+const TestGitServerEnv = "RUNNER_TEST_GIT_SERVER_URL"
+
+// testGitServerRepos are the repositories the git-server image mirrors.
+// Only these are redirected; tests that use other gitlab.com repositories,
+// such as the submodule fixtures and the private project they reference,
+// keep reaching gitlab.com with the runner's own credential handling.
+var testGitServerRepos = []string{
+	"gitlab-org/ci-cd/gitlab-runner-pipeline-tests/gitlab-test",
+	"gitlab-org/ci-cd/gitlab-runner-pipeline-tests/gitlab-grack",
+	"gitlab-org/ci-cd/gitlab-runner-pipeline-tests/simplegit",
+	"gitlab-org/ci-cd/tests/lfs",
+	"gitlab-org/ci-cd/tests/file-permissions",
+}
+
+var (
+	testGitServerOnce sync.Once
+	testGitServerBase string
+	errTestGitServer  error
+)
+
+// testGitServerBaseURL returns the configured server URL with a trailing
+// slash, or "" when none is configured. The host is pinned to an address
+// once: jobs may run in containers that cannot resolve the CI service alias.
+// A configured server that cannot be resolved is an error for every fixture,
+// not just the first, so the redirect never drops out silently.
+func testGitServerBaseURL() (string, error) {
+	testGitServerOnce.Do(func() {
+		raw := os.Getenv(TestGitServerEnv)
+		if raw == "" {
+			return
+		}
+
+		testGitServerBase, errTestGitServer = resolveTestGitServer(raw, net.LookupIP)
+	})
+	if errTestGitServer != nil {
+		return "", fmt.Errorf("%s: %w", TestGitServerEnv, errTestGitServer)
+	}
+
+	return testGitServerBase, nil
+}
+
+// resolveTestGitServer normalises the server URL to "scheme://addr[:port]/".
+// A name is replaced by its first IPv4 address: the job containers have IPv4
+// networking, so a name with only IPv6 addresses is an error rather than a
+// redirect to nowhere. Address literals are kept as written.
+func resolveTestGitServer(raw string, lookupIP func(string) ([]net.IP, error)) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Scheme == "" {
+		return "", fmt.Errorf("%q is not a URL", raw)
+	}
+
+	if host := u.Hostname(); net.ParseIP(host) == nil {
+		ips, err := lookupIP(host)
+		if err != nil {
+			return "", fmt.Errorf("resolving %q: %w", host, err)
+		}
+
+		addr := ""
+		for _, ip := range ips {
+			if ip4 := ip.To4(); ip4 != nil {
+				addr = ip4.String()
+				break
+			}
+		}
+		if addr == "" {
+			return "", fmt.Errorf("resolving %q: no IPv4 address", host)
+		}
+		if port := u.Port(); port != "" {
+			addr = net.JoinHostPort(addr, port)
+		}
+		u.Host = addr
+	}
+	u.Path, u.RawQuery, u.Fragment = strings.TrimSuffix(u.Path, "/")+"/", "", ""
+
+	return u.String(), nil
+}
+
+// gitServerVariablesFn supplies the redirect variables for a remote fixture.
+// The fixtures take it as a parameter so the tests can drive them without
+// the process-wide environment.
+type gitServerVariablesFn func() (spec.Variables, error)
+
+// testGitServerVariables returns the job variables that redirect git to the
+// configured test git server, or nil when none is configured.
+func testGitServerVariables() (spec.Variables, error) {
+	base, err := testGitServerBaseURL()
+	if err != nil || base == "" {
+		return nil, err
+	}
+
+	return testGitServerRules(base), nil
+}
+
+// testGitServerRules builds the redirect for a server base URL of the form
+// "scheme://addr[:port]/". GIT_CONFIG_* is read by every git invocation in
+// the job, which is what makes the redirect reach submodules and LFS as well
+// as the clone. One rule per mirrored repository, each longer than the
+// runner's own credential rule for https://gitlab.com/, so git prefers it
+// for exactly those URLs.
+func testGitServerRules(base string) spec.Variables {
+	vars := spec.Variables{
+		spec.Variable{Key: "GIT_CONFIG_COUNT", Value: strconv.Itoa(len(testGitServerRepos))},
+	}
+	for i, repo := range testGitServerRepos {
+		vars = append(vars,
+			spec.Variable{Key: fmt.Sprintf("GIT_CONFIG_KEY_%d", i), Value: "url." + base + repo + ".git.insteadOf"},
+			spec.Variable{Key: fmt.Sprintf("GIT_CONFIG_VALUE_%d", i), Value: "https://gitlab.com/" + repo + ".git"},
+		)
+	}
+
+	return vars
 }
 
 func getBuildResponse(repoURL string, commands []string) spec.Job {
@@ -388,23 +508,71 @@ func getStepsBuildResponse(repoURL, stepsYAML string) (spec.Job, error) {
 }
 
 func GetRemoteStepsBuildResponse(stepsYAML string) (spec.Job, error) {
-	return getStepsBuildResponse(repoRemoteURL, stepsYAML)
+	return remoteStepsBuildResponse(testGitServerVariables, stepsYAML)
 }
 
-func GetRemoteBuildResponse(commands ...string) (spec.Job, error) {
-	return getBuildResponse(repoRemoteURL, commands), nil
-}
-
-func GetLocalBuildResponse(commands ...string) (spec.Job, error) {
-	localRepoURL, err := getLocalRepoURL()
+func remoteStepsBuildResponse(gitServer gitServerVariablesFn, stepsYAML string) (spec.Job, error) {
+	job, err := getStepsBuildResponse(repoRemoteURL, stepsYAML)
 	if err != nil {
-		if os.IsNotExist(err) {
-			panic("Local repo not found, please run `make development_setup`")
-		}
 		return spec.Job{}, err
 	}
 
-	return getBuildResponse(localRepoURL, commands), nil
+	return withTestGitServer(gitServer, job)
+}
+
+func GetRemoteBuildResponse(commands ...string) (spec.Job, error) {
+	return remoteBuildResponse(testGitServerVariables, commands)
+}
+
+func remoteBuildResponse(gitServer gitServerVariablesFn, commands []string) (spec.Job, error) {
+	return withTestGitServer(gitServer, getBuildResponse(repoRemoteURL, commands))
+}
+
+// withTestGitServer adds the redirect to a job that clones from gitlab.com.
+func withTestGitServer(gitServer gitServerVariablesFn, job spec.Job) (spec.Job, error) {
+	vars, err := gitServer()
+	if err != nil {
+		return spec.Job{}, err
+	}
+	job.Variables = append(job.Variables, vars...)
+
+	return job, nil
+}
+
+// GetLocalBuildResponse returns the gitlab-test job for tests that should
+// not depend on gitlab.com: the git-server serves it when one is configured,
+// otherwise the clone `make development_setup` makes under tmp/gitlab-test.
+// With neither it is the remote job, so tests that never run the job, such
+// as unit tests, need no setup.
+func GetLocalBuildResponse(commands ...string) (spec.Job, error) {
+	return localBuildResponse(testGitServerVariables, getLocalRepoURL, commands)
+}
+
+func localBuildResponse(
+	gitServer gitServerVariablesFn,
+	localRepo func() (string, error),
+	commands []string,
+) (spec.Job, error) {
+	vars, err := gitServer()
+	if err != nil {
+		return spec.Job{}, err
+	}
+	if len(vars) > 0 {
+		job := getBuildResponse(repoRemoteURL, commands)
+		job.Variables = append(job.Variables, vars...)
+
+		return job, nil
+	}
+
+	localRepoURL, err := localRepo()
+	switch {
+	case err == nil:
+		return getBuildResponse(localRepoURL, commands), nil
+	case os.IsNotExist(err):
+		return getBuildResponse(repoRemoteURL, commands), nil
+	default:
+		return spec.Job{}, err
+	}
 }
 
 func getLocalRepoURL() (string, error) {
@@ -427,18 +595,6 @@ func getLocalRepoURL() (string, error) {
 	}
 
 	return localRepoURL, nil
-}
-
-func RunLocalRepoGitCommand(arguments ...string) error {
-	url, err := getLocalRepoURL()
-	if err != nil {
-		return err
-	}
-
-	cmd := exec.Command("git", arguments...)
-	cmd.Dir = path.Dir(url)
-
-	return cmd.Run()
 }
 
 func buildSnakeOilCert() (string, error) {

@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 description: Download, install, and configure GitLab Runner as a user-mode service on Apple Silicon and Intel x86-64 systems.
 title: Install GitLab Runner on macOS
 ---
@@ -102,6 +102,10 @@ For more information about configuration options, see
 [advanced configuration](../configuration/advanced-configuration.md).
 
 ## Upgrade GitLab Runner
+
+> [!note]
+> Keep GitLab Runner on the same major and minor version as your GitLab instance, and install patch releases as they become available.
+> For more information, see [GitLab Runner versions](../_index.md#gitlab-runner-versions).
 
 To upgrade GitLab Runner to a newer version:
 

@@ -1,3 +1,654 @@
+## v19.6.2 (2026-12-02)
+
+### Security fixes
+
+- Keep alternate cache archive paths inside the cache directory [!8081](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8081)
+- Limit the output of job input expressions to 8 MiB per job for 19.6 [!8006](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8006)
+
+### Bug fixes
+
+- Default fastzip archiver concurrency to 1 for streamed output for 19.6 [!8056](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8056)
+
+### Maintenance
+
+- Skip the docs:check Hugo build job on release tags [!8067](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8067)
+- Update base images to 0.0.68 for 19.6 [!8062](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8062)
+- Warn when a job uses the alpine3.21 helper image flavor [!8004](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8004)
+- Update base images to 0.0.65 for 19.6 [!7988](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7988)
+- Update step-runner to v0.46.0 with expression output limits for 19.6 [!7994](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7994)
+- Update golang.org/x/crypto to the openpgp carve-out commit for 19.6 [!7977](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7977)
+- Update base images to 0.0.67 for 19.6 [!8047](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8047)
+- Revert golang.org/x/crypto to 0.58.0 on 19.6 to keep DSA key support [!7947](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7947)
+
+## v19.6.1 (2026-11-24)
+
+### Security fixes
+
+- Apply allowed_users to Docker service containers [!7902](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7902)
+
+### Maintenance
+
+- Update Go, base images and Go modules for 19.6 with security fixes [!7908](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7908)
+- go: Update module github.com/saracen/fastzip to v0.2.1 [!7886](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7886)
+
+## v19.6.0 (2026-11-17)
+
+### New features
+
+- (Docker 4/5) Release expired docker-autoscaler environments [!7646](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7646)
+- (1/4) Add a TTL contract and sweep loop for suspended environments [!7640](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7640)
+- Allow labels and annotations on Kubernetes pause pods [!7431](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7431)
+- (K8s 2/4) Refuse to resume expired suspended Kubernetes environments [!7641](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7641)
+- Add Magalu Cloud to the community fleeting plugins [!7713](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7713) (Danilo Dorgam @danilodorgam)
+- (K8s 3/4) Sweep expired suspended Kubernetes environments [!7642](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7642)
+- Add CyberArk Conjur secrets resolver [!7432](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7432) (Joost Evertse @joustie)
+- Add feature flag to collapse Runner build sections [!7594](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7594) (Alexander Matthiesen @alexander-matthiesen)
+- Systemd: Add Reload support via SIGHUP [!7769](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7769) (Philipp Hahn @pmhahn)
+- (Docker 3/5) Refuse to resume expired or foreign docker-autoscaler environments [!7645](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7645)
+- (Docker 5/5) Sweep expired suspended docker-autoscaler environments [!7667](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7667)
+- Add GIT_LFS_PULL_FLAGS variable to pass flags to git lfs pull [!7417](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7417) (Felix Bühler @Stunkymonkey)
+- Log stage, ref and ref_protected on per-job manager log lines [!7742](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7742)
+- (K8s 4/4) Keep suspended Kubernetes environments within cleanup reach [!7643](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7643)
+- Add a feature flag to match Kubernetes overwrite allow lists against the whole value [!7706](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7706) (José M. Requena Plens @jmrp)
+- Feat(network): Support HTTP2 transport for runner API requests [!7625](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7625) (André Düwel @duewel1982)
+- Docker+machine: circuit breaker on machine creation [!7636](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7636)
+- Kubernetes: preemptive mode for pause pods [!7692](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7692)
+- Add user namespaces support for kubernetes executor [!6557](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6557) (Stéphane Talbot @stalb)
+- Log the job's tags on per-job manager log lines [!7741](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7741)
+- (Docker 2/5) Label suspended docker-autoscaler environments for TTL cleanup [!7644](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7644)
+- Kubernetes: discover service health check ports from the image [!7435](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7435)
+- (Instance 6/6) Expire suspended instance executor environments [!7668](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7668)
+- Show helper image in Kubernetes executor job log [!7778](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7778) (Manish Kumar @manishpatel00)
+- Log job_url wherever the job ID is logged [!7844](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7844)
+
+### Bug fixes
+
+- Add support for Windows 11 26H2 (build 26300) [!7495](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7495) (Paul Reeves @reevespe)
+- Preserve seccomp profile path for Podman runtime [!7529](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7529)
+- Unregister runner when register cannot save config.toml [!7838](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7838) (Giannis Kepas @gkepas)
+- Clone the pipeline SHA instead of the mutable merge ref with native clone [!7655](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7655)
+- Honor the configured shell for concrete bash scripts [!7541](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7541)
+- Fix Runner operator monitoring podSpec example [!7597](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7597) (Mohamed Elsayed @MooSayed11)
+- Fix Docker ENTRYPOINT interference in UID/GID detection [!7651](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7651) (Vikrant Singh Parihar @pariharvikranr2000)
+- Truncate the artifacts file when a parallel download falls back [!7676](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7676) (José M. Requena Plens @jmrp)
+- Update release page package links to match renamed deb/rpm artifacts [!7501](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7501) (Philipp Nahratow @pnahratow)
+- Report FF_CONCRETE connect failures as runner system failures [!7731](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7731) (Jack Whelpton @jack.whelpton)
+- Resend stage script on Kubernetes exec retry [!7747](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7747)
+- Restrict ID-based network disconnect to Windows executors [!7760](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7760)
+- Fix PowerShell environment variable length for commit messages [!7634](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7634) (Vikrant Singh Parihar @pariharvikranr2000)
+- Clear watched pod name before image-pull retry cleanup [!7391](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7391) (Hong Chun @hong823)
+- Resolve repository credentials for digest-pinned images [!7511](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7511) (Yannik @yanniksembritzki)
+- Accumulate repeated --docker-pull-policy and --kubernetes-pull-policy register flags [!7554](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7554) (José M. Requena Plens @jmrp)
+- Increase docker-machine stop timeout so EC2 instances fully stop [!7626](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7626) (Hugo Sousa Pinto @hugo.sousapinto)
+- Return context cancellation when step-runner readiness closes [!7764](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7764) (Vikrant Singh Parihar @pariharvikranr2000)
+- Escape all single-quote characters in PowerShell strings [!7709](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7709)
+- Skip exit-code check after else/negated lines [!7553](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7553) (Jeston Singh @sjestonsingh)
+- Retry autoscaler jobs on terminated instances [!7491](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7491)
+- Native clone: clone the SHA for branch and tag jobs too [!7672](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7672)
+- Resolve concrete shell names where legacy does [!7776](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7776)
+- Define each feature flag once in the job environment [!7630](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7630) (José M. Requena Plens @jmrp)
+- Fix corrupt parallel cache and artifact downloads when a server ignores Range [!7635](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7635) (José M. Requena Plens @jmrp)
+- Remove service health check container when the job is cancelled [!7481](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7481) (Thomas Jäger @User5518)
+- Bound the wait for open job requests on graceful shutdown (closes #39847) [!7444](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7444) (Frederic Morin @fredericmorin-flare)
+- Fix Kubernetes service entrypoint and command being ignored with FF_KUBERNETES_HONOR_ENTRYPOINT [!7775](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7775)
+- Fix release page link for the Linux ppc64le binary [!7789](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7789)
+- Fix FF_KUBERNETES_HONOR_ENTRYPOINT duplicating job logs on non-UTC nodes [!7745](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7745) (José M. Requena Plens @jmrp)
+- Fix Windows CPU model lookup printing unknown [!7823](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7823) (Ricardo Carneiro @rjcarneiro)
+- Check each GoCloud chunk response in the parallel cache download [!7679](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7679) (José M. Requena Plens @jmrp)
+- Define a feature flag set by a secret once in the job environment [!7807](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7807) (José M. Requena Plens @jmrp)
+- Refuse a partial answer to the sequential presigned cache download [!7678](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7678) (José M. Requena Plens @jmrp)
+- Restore the console when a legacy takeover fails [!7705](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7705) (Arman Bishnoi @armanbishnoi.official)
+- Recover from stale submodules before updating them [!7702](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7702) (Gaurav Sinha @gauravsinha12)
+- Fix Docker executor native steps connection ending on steps proxy stderr [!7628](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7628) (José M. Requena Plens @jmrp)
+
+### Maintenance
+
+- Retry the Pulp artifact race for any checksum type [!7804](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7804)
+- Go: Update module github.com/klauspost/compress to v1.20.3 [!7717](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7717)
+- Update RUNNER_IMAGES_VERSION to 0.0.59 [!7703](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7703)
+- Log trace PATCH transport errors [!7674](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7674) (Arman Bishnoi @armanbishnoi.official)
+- Match the default arm64 variant against images with none [!7520](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7520)
+- Stop the empty-token unregister test passing on a panic [!7746](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7746)
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/azcore to v1.23.3 [!7693](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7693)
+- Let rumdl enforce MD055 and MD056 for doc tables [!7812](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7812)
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets to v1.5.1 [!7800](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7800)
+- Go: Update module k8s.io/client-go to v0.37.2 [!7773](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7773)
+- Go: Update module github.com/moby/moby/api to v1.56.1 [!7722](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7722)
+- Move rumdl configuration file to its own directory [!7725](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7725)
+- Go: Update module github.com/docker/go-connections to v0.8.2 [!7708](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7708)
+- Add Argo Human Translation Template [!7699](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7699)
+- Product Docs AI Translation: GITTECHA-933 #1 [!7502](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7502)
+- Update RUNNER_IMAGES_VERSION to 0.0.62 [!7848](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7848)
+- Update dependency mockery to v3.8.1 [!7751](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7751)
+- Product Docs AI Translation: GITTECHA-934 #1 [!7503](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7503)
+- Go: Update module github.com/klauspost/pgzip to v1.3.0 [!7828](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7828)
+- Remove unused markdownlint-cli2 configuration [!7750](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7750)
+- Update dependency ruby to v4.0.9 [!7753](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7753)
+- Implement rumdl rules MD057, MD066, MD070, and MD075 in project docs [!7670](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7670)
+- Update grpc to v1.83.2 in runner_wrapper [!7637](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7637)
+- Update TW assignments handbook link in translated docs metadata [!7763](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7763)
+- Security: Update github.com/go-jose/go-jose/v4 from 4.1.4 to 4.1.6 [!7724](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7724)
+- Make three unit tests independent of host arch, timezone and temp path [!7665](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7665)
+- Go: Update module github.com/KimMachineGun/automemlimit to v1.0.1 [!7734](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7734)
+- Document runner manager and Kubernetes cluster topology [!7493](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7493) (Vikrant Singh Parihar @pariharvikranr2000)
+- Update Fargate EC2 AMI and instance type examples [!7798](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7798) (sornapudi suresh @sornapudisuresh)
+- Alert on silent stable and unstable pulp job failures [!7686](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7686)
+- Add missing context to runner error-path log lines [!7700](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7700)
+- Product Docs AI Translation: GITTECHA-935 #1 [!7504](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7504)
+- Product Docs AI Translation: GITTECHA-935 #1 [!7505](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7505)
+- Go: Update module github.com/bmatcuk/doublestar/v4 to v4.10.2 [!7484](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7484)
+- Update RUNNER_IMAGES_VERSION to 0.0.61 [!7829](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7829)
+- Go: Update module cloud.google.com/go/storage to v1.70.0 [!7796](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7796)
+- Go: Update module github.com/docker/docker-credential-helpers to v0.9.12 [!7726](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7726)
+- Document that the Operator overrides the template namespace [!7650](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7650)
+- Go: Update module github.com/bmatcuk/doublestar/v4 to v4.10.4 [!7825](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7825)
+- Go: Update module cloud.google.com/go/secretmanager to v1.23.1 [!7793](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7793)
+- Ci: Only include docs review app jobs in canonical pipelines [!7633](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7633)
+- Document blessed Windows os.version for cross-OS helper image tags [!7457](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7457)
+- Go: Update module github.com/openbao/openbao/api/v2 to v2.7.1 [!7737](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7737)
+- Test curly quote characters in generated PowerShell scripts [!7662](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7662) (José M. Requena Plens @jmrp)
+- Clarify valid values for S3 cache AuthenticationType [!7591](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7591) (Rabia Naz @iamRabia_N)
+- Document that retry_backoff_max bounds the informer initial sync [!7758](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7758)
+- Go: Update gitlab.com/gitlab-org/fleeting/fleeting-artifact digest to 4b6f293 [!7765](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7765)
+- Go: Update gitlab.com/gitlab-org/fleeting/taskscaler digest to 7db0102 [!7740](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7740)
+- Go: Update module cloud.google.com/go/compute/metadata to v0.9.1 [!7473](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7473)
+- Go: Update module go.yaml.in/yaml/v3 to v3.0.6 [!7749](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7749)
+- Update the danger-review component to 2.2.0 [!7748](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7748)
+- Treat docker+machine executor as actively maintained in AGENTS.md [!7648](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7648)
+- Update links to TW assignments page in metadata for docs [!7752](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7752)
+- Deprecate FF_USE_DIRECT_DOWNLOAD in favour of a direct_download setting [!7816](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7816)
+- Go: Update module go.opentelemetry.io/otel/exporters/otlp/otlptrace to v1.47.0 [!7845](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7845)
+- Update module github.com/vektra/mockery to v3.8.1 [!7755](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7755)
+- Document how Kubernetes overwrite allow lists match values [!7661](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7661) (José M. Requena Plens @jmrp)
+- Add libvirt fleeting plugin to community plugins [!7744](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7744) (Andrew G. Dunn @andrewdunndev)
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/azidentity to v1.15.0 [!7799](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7799)
+- Update x/net to v0.62.0 to fix CVEs [!7738](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7738)
+- Test the range probe fallback and a 204 cache answer [!7810](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7810) (José M. Requena Plens @jmrp)
+- Go: Update module cloud.google.com/go/compute/metadata to v0.10.0 [!7761](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7761)
+- Move FF_USE_FASTZIP removal from 19.7 to 19.9 [!7721](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7721)
+- Document the default RBAC role the Helm chart creates [!7629](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7629)
+- Go: Update module github.com/prometheus/common to v0.73.1 [!7834](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7834)
+- Remove stale markdownlint reference [!7759](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7759)
+- Bump base images to 0.0.58 [!7682](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7682)
+- Use the Silo image in the cache server setup steps [!7649](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7649)
+- Fix flaky TestMachinePreCreateMode by widening the idle/total machine polling window [!7762](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7762)
+- Go: Update module github.com/klauspost/pgzip to v1.2.7 [!7719](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7719)
+- Go: Update module github.com/docker/cli to v29.9.3+incompatible [!7826](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7826)
+- Document Kubernetes suspend and resume [!7817](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7817)
+- Go: Update module k8s.io/api to v0.37.2 [!7767](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7767)
+- Remove duplicate scriptwriter subtest [!7627](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7627)
+- Go: Update module github.com/docker/docker-credential-helpers to v0.9.10 [!7707](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7707)
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/storage/azblob to v1.8.3 [!7824](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7824)
+- Run more timer-bound unit tests inside synctest bubbles [!7659](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7659)
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/azcore to v1.24.0 [!7827](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7827)
+- Go: Update module cloud.google.com/go/iam to v1.15.1 [!7781](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7781)
+- Clarify flag promotion and tidy the cleanup template [!7723](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7723)
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/storage/azblob to v1.8.2 [!7704](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7704)
+- Go: Update module cloud.google.com/go/secretmanager to v1.24.0 [!7842](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7842)
+- Fix markdownlint config path in docs CI rule patterns [!7756](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7756)
+- Update runner-tools-base-images Docker tag to v0.0.60 [!7757](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7757)
+- Update Go to 1.26.10 and golangci-lint to 2.14.0 [!7675](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7675)
+- Note CVE-2026-111943 in v19.5.1 changelog [!7694](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7694)
+- Update user namespaces docs to use host_users [!7607](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7607) (Stéphane Talbot @stalb)
+- Test step-runner Connect when context is cancelled before select [!7780](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7780)
+- Ci: Update docs review app URL for Cloudflare Workers [!7684](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7684)
+- Go: Update module github.com/jpillora/backoff to v1.1.0 [!7806](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7806)
+- Go: Update module cloud.google.com/go/iam to v1.15.0 [!7777](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7777)
+- Update Go version bump process [!7808](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7808) (Aryan Rajput @aryan105825)
+- Go: Update module github.com/moby/moby/client to v0.6.2 [!7736](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7736)
+- Derive ci/version base from patch tags on stable branches [!7685](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7685)
+- Add godoc for Adopt methods on networks and volumes managers [!7598](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7598) (Zubeen @syedzubeen)
+- Go: Update module github.com/getsentry/sentry-go to v0.50.0 [!7801](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7801)
+- Correct feature flag removal guidance in cleanup template [!7720](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7720)
+- Log gRPC code and router URL on every Job Router error [!7701](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7701)
+- Product Docs AI Translation: GITTECHA-933 #1 [!7507](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7507)
+
+## v19.5.5 (2026-12-02)
+
+### Security fixes
+
+- Keep alternate cache archive paths inside the cache directory [!8080](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8080)
+- Limit the output of job input expressions to 8 MiB per job for 19.5 [!8007](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8007)
+
+### Bug fixes
+
+- Default fastzip archiver concurrency to 1 for streamed output for 19.5 [!8057](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8057)
+
+### Maintenance
+
+- Warn when a job uses the alpine3.21 helper image flavor [!8003](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8003)
+- Update golang.org/x/crypto to the openpgp carve-out commit for 19.5 [!7978](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7978)
+- Revert golang.org/x/crypto to 0.58.0 on 19.5 to keep DSA key support [!7948](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7948)
+- Skip the docs:check Hugo build job on release tags [!8068](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8068)
+- Update base images to 0.0.68 for 19.5 [!8061](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8061)
+- Update base images to 0.0.67 for 19.5 [!8046](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8046)
+- Update base images to 0.0.65 for 19.5 [!7989](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7989)
+- Update step-runner to v0.46.0 with expression output limits for 19.5 [!7995](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7995)
+
+## v19.5.4 (2026-11-24)
+
+### Security fixes
+
+- Apply allowed_users to Docker service containers [!7903](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7903)
+
+### Maintenance
+
+- go: Update module github.com/saracen/fastzip to v0.2.1 [!7887](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7887)
+- Update RUNNER_IMAGES_VERSION to 0.0.62 for 19.5 [!7849](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7849)
+- Update Go modules and base images for 19.5 with security fixes [!7830](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7830)
+- Update Go, base images and Go modules for 19.5 with security fixes [!7909](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7909)
+
+## v19.5.3 (2026-11-05)
+
+### Bug fixes
+
+- Backport restricting ID-based network disconnect to Windows to 19-5-stable [!7770](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7770)
+- Fix release page link for the Linux ppc64le binary [!7790](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7790)
+- Update release page package links to match renamed deb/rpm artifacts [!7786](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7786)
+
+### Maintenance
+
+- Update base images to fix brotli, xz-libs, docker-machine CVEs [!7783](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7783)
+
+## v19.5.2 (2026-10-28)
+
+### Bug fixes
+
+- Backport escaping of all PowerShell single-quote characters to 19-5-stable [!7710](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7710)
+
+### Maintenance
+
+- Update RUNNER_IMAGES_VERSION to 0.0.59 (19-5-stable) [!7714](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7714)
+
+## v19.5.1 (2026-10-22)
+
+### Maintenance
+
+- Update Go to 1.26.10 and golangci-lint to 2.14.0 to fix CVE-2026-111943 [!7681](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7681)
+- Bump base images to 0.0.58 [!7683](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7683)
+
+## v19.5.0 (2026-10-14)
+
+### New features
+
+- Log job CPU model in the prepare stage [!7508](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7508) (shrish pathak @shrish-pathak)
+- Docker: Change ownership of the full builds directory when not shared [!6651](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6651) (Jouke Witteveen @joukewitteveen)
+- Add api_url override for runner manager API requests [!7496](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7496)
+- docker+machine: Idle pool drain on graceful shutdown [!7488](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7488)
+- Request download_mode=direct for direct artifact downloads [!7300](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7300) (André Düwel @duewel1982)
+- Kubernetes executor: explain OOM-killed containers in attach and exec errors [!7428](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7428) (V K Adhithiya Kumar @dev-Adhithiya)
+- Add config option for Kubernetes enableServiceLinks [!7273](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7273) (Malte Morgenstern @malmor)
+- Count job router GetJob requests by gRPC status code [!7401](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7401)
+- Refresh Job Router discovery every 5 minutes [!7516](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7516)
+- docker+machine: verify the daemon certificate against the machine name [!7476](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7476)
+- Add job_router_url to set the Job Router address per runner [!7515](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7515)
+- Add use_git_packfile_uris runner setting [!7302](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7302)
+- docker+machine: Add RemoveWithoutStop to skip docker-machine stop before rm [!7533](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7533)
+- docker+machine: Warm up idle pool before reporting ready [!7489](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7489)
+
+### Bug fixes
+
+- Prevent prompts during Git credential cleanup [!7470](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7470) (Guillaume Chauvel @guillaume.chauvel)
+- Concrete: take the section_end timestamp when the section ends [!7446](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7446)
+- Document systemd mixed kill mode for graceful shutdown [!7252](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7252) (Rafael Lopez @rafagye)
+- Set GracefulExitDelay in run test runner [!7494](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7494)
+- Log network disconnect of build containers at debug level [!6957](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6957)
+- Handle rate limited Job Router requests like the direct path [!7434](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7434)
+- [FixPipeline] https://gitlab.com/gitlab-org/gitlab-runner/-/pipelines/2896026566 [!7492](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7492)
+- Recover proxy-exec helper argv when image entrypoint drops CMD [!7397](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7397)
+- Stop machine_states from hiding idle VMs 20 minutes into shutdown [!7487](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7487)
+- fix: bind localserver socket after step-runner service setup [!7099](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7099) (Giannis Kepas @gkepas)
+- fix: do not set empty pod level resources object [!7346](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7346) (Joseph Zhang @jzhn)
+- fix: Stop applying mac_address to service containers [!7433](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7433) (Christian Renz @crenz)
+- Pass requested platform to ContainerCreate, not inspected image (jobs with a platform mismatch now fail) [!7268](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7268) (Corentin Hervaud @curs3_w4ll)
+- Sign Content-Type in presigned S3 cache upload URLs [!7413](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7413) (shrish pathak @shrish-pathak)
+- Do not retry rate limited job requests in place [!7400](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7400)
+- fix: Recognize instance-prefixed runner and job tokens [!7490](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7490) (Nicholas Wittstruck @nwittstruck)
+- fix: Fail fast when the runtime cannot join the pod user namespace [!7545](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7545)
+- Fix after_script timeout clamping to job timeout [!7306](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7306) (Igor Eccard @iseccard)
+- fix(docker): preserve all service healthcheck IPs [!7509](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7509) (Sepehr Heydari @sepehrheydari72)
+- Adopt step-runner v0.45.0 in steps serve and report shutdown and orphans [!7418](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7418)
+- Count every API request attempt and log rate limited responses [!7399](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7399)
+- Push subject manifests before attestations in scripts/pusher [!7280](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7280)
+
+### Maintenance
+
+- go: Update module github.com/aws/aws-sdk-go-v2/credentials to v1.20.3 [!7361](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7361)
+- go: Update module github.com/prometheus/procfs to v0.22.0 [!7347](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7347)
+- go: Update module cloud.google.com/go/storage to v1.67.0 [!7342](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7342)
+- go: Update module github.com/prometheus/client_golang to v1.24.1 [!7524](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7524)
+- Back off exponentially instead of disabling an unhealthy worker for 1h [!7478](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7478)
+- Gate event LIST API call on hostuser of pod [!7450](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7450)
+- Raise stable pulp job timeout to 12h [!7363](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7363)
+- Product Docs AI Translation: GITTECHA-924 #1 [!7475](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7475)
+- go: Update module github.com/aws/aws-sdk-go-v2/service/s3 to v1.112.0 [!7405](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7405)
+- go: Update module go.opentelemetry.io/otel/trace to v1.46.0 [!7359](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7359)
+- Fix executor named in runners.machine.autoscaling docs [!7590](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7590) (Anish Kumar @anishisbusy)
+- Finish moving the test fixtures to the git-server on Linux [!7538](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7538)
+- go: Update module github.com/aws/aws-sdk-go-v2/service/s3 to v1.111.0 [!7369](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7369)
+- go: Update module github.com/docker/cli to v29.8.1+incompatible [!7453](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7453)
+- Update dependency ruby to v4.0.7 [!7449](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7449)
+- go: Update module github.com/aws/aws-sdk-go-v2/service/s3 to v1.110.0 [!7328](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7328)
+- go: Update module github.com/moby/moby/api to v1.56.0 [!7344](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7344)
+- Add code owners for the translation MR template [!7461](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7461)
+- go: Update module golang.org/x/crypto to v0.57.0 [!7403](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7403)
+- go: Update module google.golang.org/api to v0.297.0 [!7374](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7374)
+- Allow footnote definitions in ReferenceLinks Vale rule [!7380](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7380)
+- go: Update module cloud.google.com/go/storage to v1.67.1 [!7395](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7395)
+- Run timer-bound unit tests inside synctest bubbles [!7512](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7512)
+- go: Update gitlab.com/gitlab-org/fleeting/fleeting-artifact digest to 1b7c695 [!7429](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7429)
+- go: Update gitlab.com/gitlab-org/fleeting/fleeting/metrics/prometheus digest to 6ed75a3 [!7456](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7456)
+- go: Update module github.com/aws/aws-sdk-go-v2/service/s3 to v1.113.0 [!7416](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7416)
+- go: Update module github.com/Azure/azure-sdk-for-go/sdk/storage/azblob to v1.8.1 [!7414](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7414)
+- go: Update module github.com/docker/cli to v29.8.0+incompatible [!7343](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7343)
+- Fix changelog titles for credential helper allowlist entry [!7443](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7443)
+- Document that privileged mode overrides Docker capability settings [!7330](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7330) (Fredrik Björck @fredde.lindgren)
+- Use even newer documentation linting tools [!7390](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7390)
+- Add tw-docops CODEOWNERS for docs lint config [!7467](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7467)
+- go: Update module github.com/aws/aws-sdk-go-v2/service/sts to v1.51.0 [!7448](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7448)
+- go: Update module golang.org/x/text to v0.42.0 [!7404](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7404)
+- go: Update module github.com/moby/moby/client to v0.6.0 [!7345](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7345)
+- go: Update k8s.io modules to v0.37.1 [!7523](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7523)
+- Deprecate the Windows legacy process strategy flag [!7351](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7351)
+- go: Update module github.com/aws/aws-sdk-go-v2/credentials to v1.20.5 [!7447](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7447)
+- docs: Update Helm chart examples for the image.repository rename [!7442](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7442)
+- go: Update module mvdan.cc/sh/v3 to v3.14.1 [!7381](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7381)
+- Contain tarzstd and fastzip extraction within the root [!7500](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7500)
+- Fix the warm-up log field names: seconds, snake_case [!7514](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7514)
+- Tag bleeding edge images with the pre-release version [!7510](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7510)
+- Convert footnote markers to Markdown syntax [!7439](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7439)
+- Parse Docker Machine JSON output and add phase timings to machine creation metrics [!7317](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7317)
+- go: Update module gitlab.com/gitlab-org/step-runner to v0.45.0 [!7468](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7468)
+- Product Docs AI Translation: GITTECHA-934 #1 [!7506](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7506)
+- [FixPipeline] https://gitlab.com/gitlab-org/gitlab-runner/-/pipelines/2890070965 [!7486](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7486)
+- go: Update module github.com/aws/aws-sdk-go-v2/service/s3 to v1.113.1 [!7430](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7430)
+- go: Update module go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp to v1.46.0 [!7357](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7357)
+- go: Update module go.opentelemetry.io/otel/exporters/otlp/otlptrace to v1.46.0 [!7355](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7355)
+- go: Update module golang.org/x/sync to v0.23.0 [!7372](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7372)
+- Docs: note backports of Docker credential helper allowlist [!7409](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7409)
+- Update docker Docker tag to v29.8.1 [!7407](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7407)
+- go: Update module go.opentelemetry.io/otel to v1.46.0 [!7350](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7350)
+- Update dependency mage to v1.17.2 [!7460](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7460)
+- Update dependency mockery to v2.53.7 [!7459](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7459)
+- go: Update module github.com/googleapis/gax-go/v2 to v2.24.1 [!7348](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7348)
+- ci: Fetch docs review app tokens from group secrets [!7544](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7544)
+- go: Update module cloud.google.com/go/storage to v1.68.0 [!7465](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7465)
+- go: Update gitlab.com/gitlab-org/fleeting/taskscaler digest to 1f87885 [!7402](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7402)
+- Update docker Docker tag to v29.8.0 [!7385](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7385)
+- Clone test fixtures from a git-server service and bump base-images to 0.0.52 [!7518](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7518)
+- Fix flaky shell executor canceled job termination test [!7482](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7482)
+- Publish deb packages to Pulp once per repository and retry transient errors [!7464](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7464)
+- Update module github.com/vektra/mockery to v3.8.0 [!7408](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7408)
+- Update dependency node to v24.21.0 [!7384](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7384)
+- go: Update module github.com/KimMachineGun/automemlimit to v1 [!7388](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7388)
+- go: Update gitlab.com/gitlab-org/moa digest to bac76a5 [!7426](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7426)
+- go: Update module go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc to v1.46.0 [!7356](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7356)
+- go: Update module github.com/aws/aws-sdk-go-v2/service/secretsmanager to v1.47.0 [!7329](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7329)
+- Docs: correct typo in PROCESS.md [!7040](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7040) (Mridankan Mandal @RedZapdos123)
+- go: Update module golang.org/x/sys to v0.48.0 [!7373](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7373)
+- go: Update module golang.org/x/oauth2 to v0.37.0 [!7368](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7368)
+- go: Update module github.com/openbao/openbao/api/v2 to v2.7.0 [!7412](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7412)
+- go: Update module google.golang.org/api to v0.298.0 [!7445](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7445)
+- go: Update module golang.org/x/crypto to v0.56.0 [!7360](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7360)
+- fix: correct markdown link syntax in speed_up_job_execution.md [!7521](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7521)
+- go: Update gitlab.com/gitlab-org/fleeting/fleeting digest to 6ed75a3 [!7455](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7455)
+- go: Update module github.com/aws/aws-sdk-go-v2/credentials to v1.20.4 [!7415](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7415)
+- Fix mutual TLS typo in monitoring docs [!7593](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7593)
+- Update dependency mockery to v3 [!7462](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7462)
+- Document installing the Helm chart from an OCI registry [!7398](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7398)
+- go: Update module github.com/aws/aws-sdk-go-v2/service/s3 to v1.111.0 [!7362](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7362)
+
+## v19.4.6 (2026-12-02)
+
+### Security fixes
+
+- Keep alternate cache archive paths inside the cache directory [!8079](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8079)
+- Limit the output of job input expressions to 8 MiB per job for 19.4 [!8008](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8008)
+
+### Bug fixes
+
+- Default fastzip archiver concurrency to 1 for streamed output for 19.4 [!8058](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8058)
+
+### Maintenance
+
+- Update golang.org/x/crypto on 19.4 to keep DSA key support [!7949](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7949)
+- Skip the docs:check Hugo build job on release tags [!8069](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8069)
+- Update base images to 0.0.67 for 19.4 [!8045](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8045)
+- Update step-runner from v0.44.0 to v0.46.0 with expression output limits for 19.4 [!7996](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7996)
+- Update base images to 0.0.68 for 19.4 [!8060](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8060)
+- Update base images to 0.0.65 for 19.4 [!7990](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7990)
+- Warn when a job uses the alpine3.21 helper image flavor [!8002](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8002)
+
+## v19.4.5 (2026-11-24)
+
+### Security fixes
+
+- Apply allowed_users to Docker service containers [!7904](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7904)
+
+### Maintenance
+
+- go: Update module github.com/saracen/fastzip to v0.2.1 [!7888](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7888)
+- Update RUNNER_IMAGES_VERSION to 0.0.62 for 19.4 [!7850](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7850)
+- Update Go modules and base images for 19.4 with security fixes [!7831](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7831)
+- Backport: Publish deb packages to Pulp (19.4) [!7803](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7803) (Giannis Kepas @gkepas)
+- Update Go, base images and Go modules for 19.4 with security fixes [!7910](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7910)
+
+## v19.4.4 (2026-11-05)
+
+### Bug fixes
+
+- Update release page package links to match renamed deb/rpm artifacts [!7787](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7787)
+- Backport restricting ID-based network disconnect to Windows to 19-4-stable [!7771](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7771)
+- Fix release page link for the Linux ppc64le binary [!7791](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7791)
+
+### Maintenance
+
+- Update base images to fix brotli, xz-libs, docker-machine CVEs [!7784](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7784)
+
+## v19.4.3 (2026-10-28)
+
+### Bug fixes
+
+- Backport escaping of all PowerShell single-quote characters to 19-4-stable [!7711](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7711)
+
+### Maintenance
+
+- Update RUNNER_IMAGES_VERSION to 0.0.59 (19-4-stable) [!7715](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7715)
+
+## v19.4.2 (2026-10-23)
+
+### Maintenance
+
+- Backport Go 1.26.10 and base images 0.0.58 to 19-4-stable [!7688](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7688)
+
+## v19.4.1 (2026-09-24)
+
+### Maintenance
+
+- Merge branch 'fix/issue-39848-gate-pod-sandbox-events-list' into '19-4-stable' [!7458](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7458)
+
+## v19.4.0 (2026-09-11)
+
+### New features
+
+- Gate job-supplied Docker credential helpers behind an allowlist [!7320](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7320)
+- Export autoscaling limits as gauges from the machine provider [!7249](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7249)
+- Feat(kubernetes): add suspend/resume support via single-PVC overlayfs [!6781](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6781)
+- Add root-namespace-id pod label to Kubernetes executor [!7195](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7195) (Clement @clement87)
+- Add an auth probe to the boot-verify canary [!7279](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7279)
+- Add server URL and cache network probes to the boot-verify canary [!7214](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7214)
+- Add more visibility of runner's globally unique UUID [!7215](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7215)
+- Add configurable log field schema migration [!6995](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6995)
+- Add option to redact cache upload/download URLs from job logs [!6931](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6931) (Ashmit Sharma @4shm1td06)
+- Expand environment variables in machine options [!7185](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7185)
+- Add services_cap_add and services_cap_drop config options [!7209](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7209) (Fredrik Björck @fredde.lindgren)
+- Add verify_helper_version to the boot-verify canary [!7265](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7265)
+- Docker+machine: refresh a liveness label on tracked machines [!7264](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7264)
+- Add runner, system_id and result labels to GetJob duration metric [!7244](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7244)
+
+### Bug fixes
+
+- Bump base images to 0.0.50 for the FIPS TLS 1.3 fix [!7281](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7281)
+- Recognize AlreadyExists conflicts beyond generateName collisions [!7194](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7194)
+- Ensure ShortID starts with alphanumeric character for Kubernetes compatibility (closes #39456) [!7018](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7018) (Ashmit Sharma @4shm1td06)
+- Job router: only a forbidden runner is unhealthy [!7299](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7299)
+- Set the boot-verify job timeout in RunnerInfo [!7274](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7274)
+- Log docker-machine output through Cmd writers instead of pipes [!7221](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7221)
+- Revert "Merge branch 'renovate/github.com-kardianos-service-1.x' into 'main'" [!7227](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7227)
+- Fix silent get_sources failure caused by SIGPIPE in git version check [!7150](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7150) (speed @speed1002542303)
+- Run docker-machine in its own process group [!7304](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7304)
+- Skip long-polling request_concurrency warning when adaptive concurrency is enabled [!6911](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6911)
+- Fix spurious config validation errors for unset optional fields [!7192](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7192) (Alexander Chernov @al3kc)
+- Track a machine's heartbeat from creation, not from the next Acquire [!7301](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7301)
+- Fix logrotate usage writer mutating record labels [!7290](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7290)
+- Report exit status for missing predefined-stage scripts [!7098](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7098)
+
+### Maintenance
+
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/azcore to v1.23.0 [!7203](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7203)
+- Push deb packages to Pulp with one repository version per repo [!7286](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7286)
+- Product Docs AI Translation: GITTECHA-869 #2 [!7240](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7240)
+- Product Docs AI Translation: GITTECHA-868 #1 [!6978](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6978)
+- Update dependency golangci-lint to v2.13.0 [!7253](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7253)
+- Use newer documentation linting tools in project [!7233](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7233)
+- Tell downstream pipelines which image repositories to use [!7211](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7211)
+- Update module github.com/vektra/mockery to v3.7.4 [!7325](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7325)
+- Add Podman integration test for FF_NETWORK_PER_BUILD services [!7255](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7255)
+- Extend docker+machine creation histogram buckets [!7246](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7246)
+- Update module google.golang.org/protobuf/cmd/protoc-gen-go to v1.36.12 [!7202](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7202)
+- Go: Update module github.com/docker/docker-credential-helpers to v0.9.9 [!7331](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7331)
+- Go: Update module github.com/aws/aws-sdk-go-v2 to v1.47.0 [!7327](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7327)
+- Followup MR: Gate job-supplied Docker credential helpers behind an allowlist [!7336](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7336)
+- Go: Update module google.golang.org/grpc to v1.83.2 [!7315](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7315)
+- Use alpine pwsh images in TestPwshGitCredHelper [!7307](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7307)
+- Correct "overriden" typo to "overridden" in test helpers [!7241](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7241) (Pishel @pishel65)
+- Go: Update module golang.org/x/crypto to v0.55.0 [!7205](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7205)
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/azidentity to v1.14.1 [!7311](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7311)
+- Go: Update module github.com/prometheus/client_model to v0.6.3 [!7312](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7312)
+- Update dependency golangci-lint to v2.13.2 [!7323](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7323)
+- Go: Update module cloud.google.com/go/storage to v1.65.0 [!7250](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7250)
+- Go: Update module google.golang.org/grpc to v1.83.1 [!7245](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7245)
+- Go: Update module github.com/stretchr/testify to v1.12.1 [!7231](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7231)
+- Go: Update module github.com/aws/aws-sdk-go-v2/service/s3 to v1.107.2 [!7224](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7224)
+- Update stale docs.gitlab.com links [!7292](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7292)
+- Go: Update module google.golang.org/api to v0.293.0 [!7207](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7207)
+- Go: Update module github.com/aws/aws-sdk-go-v2/service/sts to v1.50.0 [!7332](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7332)
+- Go: Update module github.com/aws/aws-sdk-go-v2 to v1.43.7 [!7260](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7260)
+- Wire opt-in Podman integration tests into CI [!7179](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7179)
+- Go: Update gitlab.com/gitlab-org/fleeting/taskscaler digest to 2026698 [!7236](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7236)
+- Give PermissionDenied its own case in handleRouterError switch [!7303](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7303)
+- Update KAS references [!7272](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7272)
+- Add DigitalOcean fleeting plugin to community plugins [!7191](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7191) (Aleksandr Gridin @alexqrid)
+- Revert "Push deb packages to Pulp with one repository version per repo" [!7319](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7319)
+- Go: Update module k8s.io/apimachinery to v0.36.4 [!7257](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7257)
+- Update runner base images to 0.0.49 [!7259](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7259)
+- Correct "preceeding" typo to "preceding" in comment [!7242](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7242) (Pishel @pishel65)
+- Go: Update module github.com/getsentry/sentry-go to v0.49.0 [!7338](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7338)
+- Add rootful Podman integration test cells [!7178](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7178)
+- Go: Update module github.com/stretchr/testify to v1.12.0 [!7204](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7204)
+- Go: Update module github.com/aws/aws-sdk-go-v2/service/s3 to v1.107.1 [!7199](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7199)
+- Update dependency yq to v4.53.6 [!7243](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7243)
+- Default enable FF_USE_FASTZIP [!7136](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7136)
+- Go: Update module github.com/googleapis/gax-go/v2 to v2.24.0 [!7339](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7339)
+- Go: Update module github.com/aws/aws-sdk-go-v2/service/secretsmanager to v1.44.5 [!7200](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7200)
+- Go: Update module github.com/prometheus/common to v0.71.0 [!7341](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7341)
+- Terminate jobs gracefully when the runner holds no console on Windows [!7275](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7275)
+- Deprecate FF_RESOLVE_FULL_TLS_CHAIN, to be removed in 20.0 [!7278](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7278)
+- Accept pod watcher errors in prepare-stage pod termination test [!7267](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7267)
+- Product Docs AI Translation: GITTECHA-868 #1 [!6979](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6979)
+- Product Docs AI Translation: GITTECHA-869 #1 [!6972](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6972)
+- Correct "catched" typo to "caught" in code comments [!7222](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7222) (Pishel @pishel65)
+- Classify secret-resolution failures for AWS, GCP, Azure, and GSM [!7218](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7218)
+- Go: Update module github.com/aws/aws-sdk-go-v2/credentials to v1.19.36 [!7223](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7223)
+- Go: Update module github.com/sirupsen/logrus to v1.10.0 [!7216](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7216)
+- Patch regex. allow-all requires double star [!7129](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7129) (Thomas Rooijakkers @ThomasTNO)
+- Stop pushing the Go cache from MR and merge train pipelines [!7298](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7298)
+- Add job_name field to job log lines [!7048](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7048)
+- Go: Update gitlab.com/gitlab-org/fleeting/fleeting/metrics/prometheus digest to 630980b [!7239](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7239)
+- Go: Update module google.golang.org/protobuf to v1.36.12 [!7201](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7201)
+- Go: Update gitlab.com/gitlab-org/fleeting/fleeting-artifact digest to c00f7f9 [!6383](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6383)
+- Go: Update module github.com/aws/aws-sdk-go-v2/credentials to v1.20.2 [!7262](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7262)
+- Go: Update module github.com/sirupsen/logrus to v1.10.2 [!7316](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7316)
+- Download zstd for Windows integration tests directly instead of via choco [!7294](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7294)
+- Go: Update gitlab.com/gitlab-org/fleeting/taskscaler/metrics/prometheus digest to 1f87885 [!7237](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7237)
+- Go: Update module github.com/sirupsen/logrus to v1.10.1 [!7247](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7247)
+- Go: Update module github.com/aws/aws-sdk-go-v2/service/secretsmanager to v1.44.6 [!7225](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7225)
+- Go: Update module cloud.google.com/go/storage to v1.66.0 [!7326](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7326)
+- Fix docker TLS test skip to check the CA cert, not its directory [!7314](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7314)
+- Retry Windows and kubernetes integration jobs on script failure [!7295](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7295)
+- Log one line per runner as its boot-verify canary finishes [!7285](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7285)
+- Go: Update gitlab.com/gitlab-org/fleeting/fleeting digest to 630980b [!7238](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7238)
+- Update module github.com/vektra/mockery to v3.7.3 [!7212](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7212)
+- Go: Update module github.com/Azure/azure-sdk-for-go/sdk/azcore to v1.23.1 [!7310](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7310)
+- Go: Update gitlab.com/gitlab-org/moa digest to 42caf37 [!7308](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7308)
+- [FixPipeline] https://gitlab.com/gitlab-org/gitlab-runner/-/pipelines/2766442924 [!7197](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7197)
+- Product Docs AI Translation: GITTECHA-869 #1 [!6971](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6971)
+- [19.4] Raise stable pulp job timeout to 12h [!7371](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7371)
+
+## v19.3.7 (2026-12-02)
+
+### Security fixes
+
+- Limit the output of job input expressions to 8 MiB per job for 19.3 [!8009](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8009)
+
+### Maintenance
+
+- Skip the docs:check Hugo build job on release tags [!8070](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8070)
+- Warn when a job uses the alpine3.21 helper image flavor [!8001](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8001)
+- Update base images to 0.0.65 for 19.3 [!7991](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7991)
+- Update Go, base images and Go modules for 19.3 with security fixes [!7911](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7911)
+- Update RUNNER_IMAGES_VERSION to 0.0.62 for 19.3 [!7851](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7851)
+- Update Go modules and base images for 19.3 with security fixes [!7832](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7832)
+- Update base images to 0.0.67 for 19.3 [!8044](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8044)
+- Update step-runner from v0.44.0 to v0.46.0 with expression output limits for 19.3 [!7997](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7997)
+- Update golang.org/x/crypto to the openpgp carve-out commit for 19.3 [!7979](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7979)
+- Backport: Publish deb packages to Pulp (19.3) [!7802](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7802) (Giannis Kepas @gkepas)
+
+## v19.3.6 (2026-11-05)
+
+### Bug fixes
+
+- Fix release page link for the Linux ppc64le binary [!7792](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7792)
+- Update release page package links to match renamed deb/rpm artifacts [!7788](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7788)
+- Backport restricting ID-based network disconnect to Windows to 19-3-stable [!7772](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7772)
+
+### Maintenance
+
+- Update base images to fix brotli, xz-libs, docker-machine CVEs [!7785](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7785)
+
+## v19.3.5 (2026-10-28)
+
+### Bug fixes
+
+- Backport escaping of all PowerShell single-quote characters to 19-3-stable [!7712](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7712)
+
+### Maintenance
+
+- Update RUNNER_IMAGES_VERSION to 0.0.59 (19-3-stable) [!7716](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7716)
+
+## v19.3.4 (2026-10-23)
+
+### Maintenance
+
+- Backport Go 1.26.10 and base images 0.0.58 to 19-3-stable [!7689](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7689)
+
+## v19.3.3 (2026-09-14)
+
+### Maintenance
+
+- [19.3] Raise stable pulp job timeout to 12h [!7366](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7366)
+- Use alpine pwsh images in TestPwshGitCredHelper [!7394](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7394)
+
+## v19.3.2 (2026-09-10)
+
+### New features
+
+- [19.3] Gate job-supplied Docker credential helpers behind an allowlist [!7333](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7333)
+
+### Bug fixes
+
+- Bump base images to 0.0.50 for the FIPS TLS 1.3 fix (19-3-stable) [!7282](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7282)
+
 ## v19.3.1 (2026-08-24)
 
 ### Bug fixes
@@ -208,6 +859,47 @@
 - Go: Update module github.com/moby/moby/client to v0.5.1 [!7105](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7105)
 - Go: Update module github.com/in-toto/attestation to v1.2.0 [!7049](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7049)
 
+## v19.2.7 (2026-12-02)
+
+### Security fixes
+
+- Limit the output of job input expressions to 8 MiB per job for 19.2 [!8010](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8010)
+
+### Maintenance
+
+- Skip the docs:check Hugo build job on release tags [!8071](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8071)
+- Update base images to 0.0.68 for 19.2 [!8059](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8059)
+- Update step-runner from v0.39.0 to v0.46.0 with expression output limits for 19.2 [!7998](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7998)
+- Update Go, base images and Go modules for 19.2 with security fixes [!7912](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7912)
+- Update RUNNER_IMAGES_VERSION to 0.0.62 for 19.2 [!7852](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7852)
+- Update Go, base images and Go modules for 19.2 with security fixes [!7839](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7839)
+- Update base images to 0.0.67 for 19.2 [!8043](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8043)
+- Warn when a job uses the alpine3.21 helper image flavor [!8000](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8000)
+- Update base images to 0.0.65 for 19.2 [!7992](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7992)
+- Update golang.org/x/crypto to the openpgp carve-out commit for 19.2 [!7975](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7975)
+
+## v19.2.6 (2026-09-15)
+
+### Maintenance
+
+- Use alpine pwsh images in TestPwshGitCredHelper [!7393](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7393)
+
+## v19.2.5 (2026-09-14)
+
+### Maintenance
+
+- [19.2] Raise stable pulp job timeout to 12h [!7365](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7365)
+
+## v19.2.4 (2026-09-10)
+
+### New features
+
+- [19.2] Gate job-supplied Docker credential helpers behind an allowlist [!7335](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7335)
+
+### Bug fixes
+
+- Bump base images to 0.0.50 for the FIPS TLS 1.3 fix (19-2-stable) [!7283](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7283)
+
 ## v19.2.3 (2026-08-24)
 
 ### Bug fixes
@@ -219,6 +911,12 @@
 ### Maintenance
 
 - Verify resources: authenticate Docker Hub image checks [!7162](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7162)
+
+## v19.2.1 (2026-07-28)
+
+### Bug fixes
+
+- [19.2] Key S3 client cache by config value, not pointer [!6981](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6981)
 
 ## v19.2.0 (2026-07-10)
 
@@ -304,6 +1002,28 @@
 - Builtin functions implement BuiltinFunction interface [!6874](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6874)
 - Product Docs AI Translation: GITTECHA-836 #1 [!6867](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6867)
 - Classify image-pull access-denied errors as ConfigurationError [!6850](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6850)
+
+## v19.1.5 (2026-09-15)
+
+### Maintenance
+
+- Use alpine pwsh images in TestPwshGitCredHelper [!7392](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7392)
+
+## v19.1.4 (2026-09-14)
+
+### Maintenance
+
+- [19.1] Raise stable pulp job timeout to 12h [!7364](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7364)
+
+## v19.1.3 (2026-09-10)
+
+### New features
+
+- [19.1] Gate job-supplied Docker credential helpers behind an allowlist [!7334](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7334)
+
+### Bug fixes
+
+- Bump base images to 0.0.50 for the FIPS TLS 1.3 fix (19-1-stable) [!7284](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7284)
 
 ## v19.1.2 (2026-07-28)
 
@@ -1146,6 +1866,18 @@
 - Minor improvements to runner fleet scaling best practices doc [!5737](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5737)
 - Add a note about the experiment status of GRIT [!5729](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5729)
 
+## v18.2.2 (2025-08-19)
+
+### Bug fixes
+
+- Update fleeting plugin dependency [!5784](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5784)
+
+## v18.2.1 (2025-07-28)
+
+### Bug fixes
+
+- Fix cache key sanitation issues, esp. re. "cache key files" [!5741](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5741)
+
 ## v18.2.0 (2025-07-12)
 
 ### New features
@@ -1208,6 +1940,28 @@
 - Update step-runner version to 0.13.0 [!5705](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5705)
 - Fix docs pipelines for forks [!5664](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5664)
 - Small typo fixes [!5652](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5652)
+
+## v18.1.3 (2025-07-28)
+
+### Bug fixes
+
+- Fix cache key sanitation issues, esp. re. "cache key files" [!5741](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5741)
+
+## v18.1.2 (2025-07-18)
+
+### Bug fixes
+
+- Tighten cache key sanitation [!5719](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5719)
+
+## v18.1.1 (2025-06-26)
+
+### Bug fixes
+
+- Put the fips binary in the fips runner image [!5669](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5669)
+
+### Maintenance
+
+- Bump golang to 1.24.4 [!5668](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5668)
 
 ## v18.1.0 (2025-06-19)
 
@@ -1284,6 +2038,18 @@
 - Update the cntlm link to the new fork [!5556](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5556) (Dan Fredell @DFredell)
 - Update docker-machine version in docs [!5617](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5617)
 
+## v18.0.5 (2025-07-28)
+
+### Bug fixes
+
+- Fix cache key sanitation issues, esp. re. "cache key files" [!5741](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5741)
+
+## v18.0.4 (2025-07-18)
+
+### Bug fixes
+
+- Tighten cache key sanitation [!5719](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5719)
+
 ## v18.0.3 (2025-06-11)
 
 ### Bug fixes
@@ -1325,7 +2091,7 @@
 
 ### Bug fixes
 
-- Switch the default for FF_Git_URLS_WITHOUT_TOKENS back to false [!5572](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5572)
+- Switch the default for FF_GIT_URLS_WITHOUT_TOKENS back to false [!5572](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5572)
 
 ## v18.0.0 (2025-05-15)
 
@@ -1349,7 +2115,7 @@
 
 ### Maintenance
 
-- FF_Git_URLS_WITHOUT_TOKENS defaults to true [!5525](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5525)
+- FF_GIT_URLS_WITHOUT_TOKENS defaults to true [!5525](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5525)
 - Wait for MR image before starting runner incept [!5528](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5528)
 - Remove outdated mentions [!5510](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5510)
 - Update markdownlint for JP Docs & Push Translations [!5547](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5547)

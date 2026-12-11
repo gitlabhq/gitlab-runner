@@ -207,8 +207,9 @@ func (s *executor) setupStepsPod(ctx context.Context, initContainers []api.Conta
 		return err
 	}
 
-	if data, ok := s.Build.ExecutorData.(*executorData); ok {
+	if data, ok := podExecutorData(s.Build.ExecutorData); ok {
 		data.PodName = s.pod.GetName()
+		data.NodeName = ""
 	}
 
 	ownerReferences := s.buildPodReferences()
@@ -249,11 +250,12 @@ func (s *executor) stepsPreparePodConfig(opts podConfigPrepareOpts) (api.Pod, er
 
 	containers := append([]api.Container{buildContainer}, opts.services...)
 
+	podName := generateNameForK8sResources(s.Build.ProjectUniqueName())
 	return api.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        generateNameForK8sResources(s.Build.ProjectUniqueName()),
+			Name:        podName,
 			Namespace:   s.configurationOverwrites.namespace,
-			Labels:      opts.labels,
+			Labels:      podMetadataLabels(opts.labels, podName),
 			Annotations: opts.annotations,
 		},
 		Spec: api.PodSpec{
@@ -261,6 +263,7 @@ func (s *executor) stepsPreparePodConfig(opts podConfigPrepareOpts) (api.Pod, er
 			SchedulerName:                 s.Config.Kubernetes.SchedulerName,
 			ServiceAccountName:            s.configurationOverwrites.serviceAccount,
 			AutomountServiceAccountToken:  s.Config.Kubernetes.AutomountServiceAccountToken,
+			EnableServiceLinks:            s.Config.Kubernetes.EnableServiceLinks,
 			RestartPolicy:                 api.RestartPolicyNever,
 			NodeSelector:                  s.configurationOverwrites.nodeSelector,
 			Tolerations:                   s.getPodTolerations(),
@@ -277,6 +280,7 @@ func (s *executor) stepsPreparePodConfig(opts podConfigPrepareOpts) (api.Pod, er
 			RuntimeClassName:              s.Config.Kubernetes.RuntimeClassName,
 			PriorityClassName:             s.Config.Kubernetes.PriorityClassName,
 			Resources:                     s.podResourcesReference(),
+			HostUsers:                     s.isHostUserEnabled(),
 		},
 	}, nil
 }
@@ -422,7 +426,7 @@ func (s *executor) stepsServiceContainer(
 		return api.Container{}, err
 	}
 
-	command, args := s.getCommandAndArgs(service)
+	command, args := s.getCommandAndArgs(service, true)
 
 	return api.Container{
 		Name:            name,
@@ -487,19 +491,30 @@ func (s *executor) stepsVolumes() []api.Volume {
 // deletion rather than conditional surgery.
 func (s *executor) stepsWaitForServices(ctx context.Context) error {
 	var portArgs strings.Builder
+	var withoutPort []string
 	for _, name := range s.options.getSortedServiceNames() {
 		service := s.options.Services[name]
 		port := service.Variables.Get("HEALTHCHECK_TCP_PORT")
 		if port == "" {
+			withoutPort = append(withoutPort, name)
 			continue
 		}
 		fmt.Fprintf(&portArgs, "--port '%s' ", port)
+	}
+	if len(withoutPort) > 0 && s.Build.IsFeatureFlagOn(featureflags.KubernetesHealthCheckInspectImages) {
+		s.BuildLogger.Warningln(fmt.Sprintf(
+			"%s is not supported for native steps jobs; services %v are not waited for without HEALTHCHECK_TCP_PORT",
+			featureflags.KubernetesHealthCheckInspectImages, withoutPort))
 	}
 	if portArgs.Len() == 0 {
 		return nil
 	}
 
-	if err := s.ensureStepsPod(ctx); err != nil {
+	// Connect's pull retry does not cover a pod created here.
+	err := s.withPullRetry(ctx, func() error {
+		return s.ensureStepsPod(ctx)
+	})
+	if err != nil {
 		return err
 	}
 

@@ -13,8 +13,8 @@ func TestStripTag(t *testing.T) {
 		indexTag     string
 	}{
 		{
-			componentTag: "alpine3.21-arm64-%",
-			indexTag:     "alpine3.21-%",
+			componentTag: "alpine-latest-arm64-%",
+			indexTag:     "alpine-latest-%",
 		},
 		{
 			componentTag: "arm-%",
@@ -68,32 +68,32 @@ func TestCollectIndexes(t *testing.T) {
 			// Verifies simple grouping, with special handling for bare "%" tag,
 			// which is separated out in order to include the proper windows
 			// images if available.
-			name: "alpine3.21 with multiple architectures",
+			name: "alpine-latest with multiple architectures",
 			manifest: Manifest{
 				Default: map[string][]string{
-					"alpine3.21-arm64":   {"alpine3.21-arm64-%", "arm64-%"},
-					"alpine3.21-arm":     {"alpine3.21-arm-%", "arm-%"},
-					"alpine3.21-x86_64":  {"alpine3.21-x86_64-%", "x86_64-%"},
-					"alpine3.21-ppc64le": {"alpine3.21-ppc64le-%", "ppc64le-%"},
+					"alpine-latest-arm64":   {"alpine-latest-arm64-%", "arm64-%"},
+					"alpine-latest-arm":     {"alpine-latest-arm-%", "arm-%"},
+					"alpine-latest-x86_64":  {"alpine-latest-x86_64-%", "x86_64-%"},
+					"alpine-latest-ppc64le": {"alpine-latest-ppc64le-%", "ppc64le-%"},
 				},
 			},
 			wantGroups: []ImageIndex{
 				{
 					Tags: []string{"%"},
 					Components: []string{
-						"alpine3.21-arm",
-						"alpine3.21-arm64",
-						"alpine3.21-ppc64le",
-						"alpine3.21-x86_64",
+						"alpine-latest-arm",
+						"alpine-latest-arm64",
+						"alpine-latest-ppc64le",
+						"alpine-latest-x86_64",
 					},
 				},
 				{
-					Tags: []string{"alpine3.21-%"},
+					Tags: []string{"alpine-latest-%"},
 					Components: []string{
-						"alpine3.21-arm",
-						"alpine3.21-arm64",
-						"alpine3.21-ppc64le",
-						"alpine3.21-x86_64",
+						"alpine-latest-arm",
+						"alpine-latest-arm64",
+						"alpine-latest-ppc64le",
+						"alpine-latest-x86_64",
 					},
 				},
 			},
@@ -101,17 +101,17 @@ func TestCollectIndexes(t *testing.T) {
 		{
 			// Fuller example, including multiple alpine and windows flavors, to
 			// test full grouping logic.
-			name: "alpine3.21 as default with windows",
+			name: "alpine-latest as default with windows",
 			manifest: Manifest{
 				Default: map[string][]string{
-					"alpine3.21-arm64":                   {"alpine3.21-arm64-%", "arm64-%"},
-					"alpine3.21-arm":                     {"alpine3.21-arm-%", "arm-%"},
-					"alpine3.21-x86_64":                  {"alpine3.21-x86_64-%", "x86_64-%"},
-					"alpine3.21-ppc64le":                 {"alpine3.21-ppc64le-%", "ppc64le-%"},
-					"alpine-latest-arm64":                {"alpine-latest-arm64-%"},
-					"alpine-latest-arm":                  {"alpine-latest-arm-%"},
-					"alpine-latest-x86_64":               {"alpine-latest-x86_64-%"},
-					"alpine-latest-ppc64le":              {"alpine-latest-ppc64le-%"},
+					"alpine-latest-arm64":                {"alpine-latest-arm64-%", "arm64-%"},
+					"alpine-latest-arm":                  {"alpine-latest-arm-%", "arm-%"},
+					"alpine-latest-x86_64":               {"alpine-latest-x86_64-%", "x86_64-%"},
+					"alpine-latest-ppc64le":              {"alpine-latest-ppc64le-%", "ppc64le-%"},
+					"alpine-edge-arm64":                  {"alpine-edge-arm64-%"},
+					"alpine-edge-arm":                    {"alpine-edge-arm-%"},
+					"alpine-edge-x86_64":                 {"alpine-edge-x86_64-%"},
+					"alpine-edge-ppc64le":                {"alpine-edge-ppc64le-%"},
 					"windows-servercore-ltsc2019-x86_64": {"x86_64-%-servercore1809"},
 					"windows-servercore-ltsc2022-x86_64": {"x86_64-%-servercore21H2"},
 					"windows-servercore-ltsc2025-arm64":  {"arm64-%-servercore24H2"},
@@ -122,14 +122,14 @@ func TestCollectIndexes(t *testing.T) {
 				},
 			},
 			wantGroups: []ImageIndex{
-				// Includes only alpine3.21 and the appropriate windows images
+				// Includes only alpine-latest and the appropriate windows images
 				{
 					Tags: []string{"%"},
 					Components: []string{
-						"alpine3.21-arm",
-						"alpine3.21-arm64",
-						"alpine3.21-ppc64le",
-						"alpine3.21-x86_64",
+						"alpine-latest-arm",
+						"alpine-latest-arm64",
+						"alpine-latest-ppc64le",
+						"alpine-latest-x86_64",
 						"windows-servercore-ltsc2025-arm64",
 						"windows-servercore-ltsc2025-x86_64",
 					},
@@ -178,6 +178,16 @@ func TestCollectIndexes(t *testing.T) {
 					},
 				},
 				{
+					Tags: []string{"alpine-edge-%"},
+					Components: []string{
+						"alpine-edge-arm",
+						"alpine-edge-arm64",
+						"alpine-edge-ppc64le",
+						"alpine-edge-x86_64",
+					},
+				},
+				// Only explicit alpine-latest, because the default arch-% has been stripped
+				{
 					Tags: []string{"alpine-latest-%"},
 					Components: []string{
 						"alpine-latest-arm",
@@ -186,35 +196,25 @@ func TestCollectIndexes(t *testing.T) {
 						"alpine-latest-x86_64",
 					},
 				},
-				// Only explicit alpine3.21, because the default arch-% has been stripped
-				{
-					Tags: []string{"alpine3.21-%"},
-					Components: []string{
-						"alpine3.21-arm",
-						"alpine3.21-arm64",
-						"alpine3.21-ppc64le",
-						"alpine3.21-x86_64",
-					},
-				},
 			},
 		},
 		{
 			// Verifies that multiple tags that _don't_ strip down to just "%" are
 			// included in a single ImageIndex
-			name: "alpine3.21 pwsh variant",
+			name: "alpine-latest pwsh variant",
 			manifest: Manifest{
 				Default: map[string][]string{
-					"alpine3.21-x86_64-pwsh": {"alpine3.21-x86_64-%-pwsh", "x86_64-%-pwsh"},
+					"alpine-latest-x86_64-pwsh": {"alpine-latest-x86_64-%-pwsh", "x86_64-%-pwsh"},
 				},
 			},
 			wantGroups: []ImageIndex{
 				{
 					Tags:       []string{"%-pwsh"},
-					Components: []string{"alpine3.21-x86_64-pwsh"},
+					Components: []string{"alpine-latest-x86_64-pwsh"},
 				},
 				{
-					Tags:       []string{"alpine3.21-%-pwsh"},
-					Components: []string{"alpine3.21-x86_64-pwsh"},
+					Tags:       []string{"alpine-latest-%-pwsh"},
+					Components: []string{"alpine-latest-x86_64-pwsh"},
 				},
 			},
 		},
@@ -223,7 +223,7 @@ func TestCollectIndexes(t *testing.T) {
 			name: "Cross-OS pwsh variant",
 			manifest: Manifest{
 				Default: map[string][]string{
-					"alpine3.21-x86_64-pwsh":             {"alpine3.21-x86_64-%-pwsh", "x86_64-%-pwsh"},
+					"alpine-latest-x86_64-pwsh":          {"alpine-latest-x86_64-%-pwsh", "x86_64-%-pwsh"},
 					"windows-nanoserver-ltsc2019-x86_64": {"x86_64-%-nanoserver1809"},
 					"windows-nanoserver-ltsc2022-x86_64": {"x86_64-%-nanoserver21H2"},
 					"windows-nanoserver-ltsc2025-x86_64": {"x86_64-%-nanoserver24H2"},
@@ -251,13 +251,13 @@ func TestCollectIndexes(t *testing.T) {
 				{
 					Tags: []string{"%-pwsh"},
 					Components: []string{
-						"alpine3.21-x86_64-pwsh",
+						"alpine-latest-x86_64-pwsh",
 						"windows-nanoserver-ltsc2025-x86_64",
 					},
 				},
 				{
-					Tags:       []string{"alpine3.21-%-pwsh"},
-					Components: []string{"alpine3.21-x86_64-pwsh"},
+					Tags:       []string{"alpine-latest-%-pwsh"},
+					Components: []string{"alpine-latest-x86_64-pwsh"},
 				},
 			},
 		},

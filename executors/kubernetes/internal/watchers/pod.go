@@ -21,6 +21,10 @@ import (
 // receive (looking at you, windows).
 const emitErrorTimeout = time.Millisecond
 
+// ErrCacheNotSynced is returned by [PodWatcher.Start] when the initial cache sync did not finish in time. The informers
+// keep running and retrying until [PodWatcher.Stop], so callers may treat it as non-fatal.
+var ErrCacheNotSynced = errors.New("not synced")
+
 type logger interface {
 	Debugln(args ...any)
 }
@@ -72,7 +76,7 @@ func (p *PodWatcher) Start() error {
 		if isSynced {
 			continue
 		}
-		err = errors.Join(err, fmt.Errorf("not synced: %s", informer))
+		err = errors.Join(err, fmt.Errorf("%w: %s", ErrCacheNotSynced, informer))
 	}
 
 	return err
@@ -81,6 +85,16 @@ func (p *PodWatcher) Start() error {
 // UpdatePodName sets the pod name we are interested in
 func (p *PodWatcher) UpdatePodName(podName string) {
 	p.podName.Store(podName)
+
+	p.dropBufferedError("dropping the error of the previous pod")
+}
+
+func (p *PodWatcher) dropBufferedError(msg string) {
+	select {
+	case err := <-p.errors:
+		p.logger.Debugln(fmt.Sprintf("%s: %s", msg, err))
+	default:
+	}
 }
 
 // Stop shuts down the pod watcher by shutting down its dependants: the informer factory and thus the
@@ -98,6 +112,8 @@ func (p *PodWatcher) Errors() <-chan error {
 func (p *PodWatcher) onPodChange(pod *v1.Pod) {
 	podErr := checkTerminalPodErrors(pod)
 	if podErr == nil {
+		// The kubelet retries a failed pull or container start, so an unread error can be outdated.
+		p.dropBufferedError("dropping an error the pod recovered from")
 		return
 	}
 

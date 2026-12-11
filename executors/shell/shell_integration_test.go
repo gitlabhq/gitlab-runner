@@ -5,6 +5,7 @@ package shell_test
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,8 +20,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/go-version"
@@ -591,6 +594,32 @@ func TestBuildWithRefLock(t *testing.T) {
 	})
 }
 
+func TestBuildWithLeftoverLocksOutsideRefs(t *testing.T) {
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		successfulBuild, err := common.GetSuccessfulBuild()
+		assert.NoError(t, err)
+		build := newBuild(t, successfulBuild, shell)
+
+		err = buildtest.RunBuild(t, build)
+		assert.NoError(t, err)
+
+		// A leftover logs/HEAD.lock doesn't fail the fetch, but it fails every auto gc.
+		lockFiles := []string{"logs/HEAD.lock", "logs/refs/remotes/origin/main.lock", "gc.log.lock", "packed-refs.lock"}
+		for _, f := range lockFiles {
+			p := filepath.Join(build.BuildDir, ".git", f)
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0755))
+			require.NoError(t, os.WriteFile(p, []byte{}, 0644))
+		}
+		build.Job.AllowGitFetch = true
+
+		err = buildtest.RunBuild(t, build)
+		assert.NoError(t, err)
+		for _, f := range lockFiles {
+			assert.NoFileExists(t, filepath.Join(build.BuildDir, ".git", f))
+		}
+	})
+}
+
 func assertLFSFileDownloaded(t *testing.T, build *common.Build) {
 	lfsFilePath := filepath.Join(build.FullProjectDir(), "files", "lfs", "file_1.lfs")
 	info, err := os.Stat(lfsFilePath)
@@ -809,6 +838,45 @@ func TestBuildWithGitStrategyFetchWithUserDisabledLFS(t *testing.T) {
 		assert.Regexp(t, "Checking out [a-f0-9]+ as", out)
 		assertLFSFileNotDownloaded(t, build)
 	})
+}
+
+func TestBuildWithGitLFSPullFlags(t *testing.T) {
+	tests := map[string]struct {
+		flags  string
+		assert func(t *testing.T, build *common.Build)
+	}{
+		"exclude skips the LFS object": {
+			flags:  "--exclude=files/lfs/**",
+			assert: assertLFSFileNotDownloaded,
+		},
+		"include downloads the LFS object": {
+			flags:  "--include=files/lfs/**",
+			assert: assertLFSFileDownloaded,
+		},
+		"none downloads the LFS object": {
+			flags:  "none",
+			assert: assertLFSFileDownloaded,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+				successfulBuild, err := common.GetRemoteSuccessfulLFSBuild()
+				assert.NoError(t, err)
+				build := newBuild(t, successfulBuild, shell)
+
+				build.Variables = append(
+					build.Variables,
+					spec.Variable{Key: "GIT_LFS_PULL_FLAGS", Value: tc.flags},
+				)
+
+				err = buildtest.RunBuild(t, build)
+				assert.NoError(t, err)
+				tc.assert(t, build)
+			})
+		})
+	}
 }
 
 func TestBuildWithGitStrategyFetchNoCheckoutWithoutLFS(t *testing.T) {
@@ -1336,6 +1404,165 @@ func TestBuildWithGitFetchSubmoduleStrategyRecursive(t *testing.T) {
 				assert.Contains(t, out, "Removing excluded_file")
 			})
 		}
+	})
+}
+
+// A previous job can leave a submodule at a commit whose index has a nested gitlink without a .gitmodules entry. The
+// next job with GIT_STRATEGY=fetch must still update the submodules.
+// See: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/38871
+func TestBuildWithGitFetchSubmoduleStrategyRecursiveStaleSubmodule(t *testing.T) {
+	runGit := func(t *testing.T, dir string, args ...string) string {
+		t.Helper()
+
+		cmd := exec.Command("git", append([]string{"-c", "protocol.file.allow=always"}, args...)...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+
+		return strings.TrimSpace(string(out))
+	}
+
+	newRepo := func(t *testing.T) string {
+		dir := tempDir(t)
+		runGit(t, dir, "init", "-q", "-b", "main")
+		runGit(t, dir, "config", "user.email", "test@example.com")
+		runGit(t, dir, "config", "user.name", "Test")
+
+		return dir
+	}
+
+	leaf := newRepo(t)
+	runGit(t, leaf, "commit", "-q", "--allow-empty", "-m", "leaf")
+
+	// mid@M1 has the nested leaf submodule. mid@M2 keeps the leaf gitlink, but has no .gitmodules entry for it.
+	mid := newRepo(t)
+	runGit(t, mid, "submodule", "add", fileURL(leaf), "leaf")
+	runGit(t, mid, "commit", "-q", "-m", "M1")
+	m1 := runGit(t, mid, "rev-parse", "HEAD")
+	runGit(t, mid, "config", "--file", ".gitmodules", "--remove-section", "submodule.leaf")
+	runGit(t, mid, "add", ".gitmodules")
+	runGit(t, mid, "commit", "-q", "-m", "M2")
+
+	top := newRepo(t)
+	runGit(t, top, "submodule", "add", fileURL(mid), "mid")
+	runGit(t, top, "commit", "-q", "-m", "mid at M2")
+	staleSHA := runGit(t, top, "rev-parse", "HEAD")
+	runGit(t, filepath.Join(top, "mid"), "checkout", "-q", m1)
+	runGit(t, top, "add", "mid")
+	runGit(t, top, "commit", "-q", "-m", "mid at M1")
+	fixedSHA := runGit(t, top, "rev-parse", "HEAD")
+
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		jobResponse, err := common.GetRemoteBuildResponse(`echo "Hello World"`)
+		require.NoError(t, err)
+		build := newBuild(t, jobResponse, shell)
+
+		build.GitInfo = spec.GitInfo{
+			RepoURL:  fileURL(top),
+			Ref:      "main",
+			RefType:  spec.RefTypeBranch,
+			Refspecs: []string{"+refs/heads/main:refs/remotes/origin/main"},
+		}
+
+		// Only local repositories are used, so the redirects to a test git server are not needed. git blocks local
+		// repositories as submodule sources unless protocol.file.allow is set.
+		build.Variables = slices.DeleteFunc(build.Variables, func(v spec.Variable) bool {
+			return strings.HasPrefix(v.Key, "GIT_CONFIG_")
+		})
+		build.Variables = append(
+			build.Variables,
+			spec.Variable{Key: "GIT_STRATEGY", Value: "fetch"},
+			spec.Variable{Key: "GIT_SUBMODULE_STRATEGY", Value: "recursive"},
+			spec.Variable{Key: "GIT_CONFIG_COUNT", Value: "1"},
+			spec.Variable{Key: "GIT_CONFIG_KEY_0", Value: "protocol.file.allow"},
+			spec.Variable{Key: "GIT_CONFIG_VALUE_0", Value: "always"},
+		)
+
+		// This commit is inconsistent itself, so the job fails in `git submodule update`. It leaves mid checked out at
+		// M2, with the leaf gitlink in its index.
+		build.GitInfo.Sha = staleSHA
+		out, err := buildtest.RunBuildReturningOutput(t, build)
+		require.Error(t, err, out)
+		assert.Contains(t, out, "No url found for submodule path 'mid/leaf'")
+
+		build.GitInfo.Sha = fixedSHA
+		out, err = buildtest.RunBuildReturningOutput(t, build)
+		require.NoError(t, err, out)
+		assert.Contains(t, out, "Cleaning submodules failed. Deinitializing them...")
+		assert.Equal(t, m1, runGit(t, filepath.Join(build.FullProjectDir(), "mid"), "rev-parse", "HEAD"))
+
+		_, err = os.Stat(filepath.Join(build.FullProjectDir(), "mid", "leaf", ".git"))
+		assert.NoError(t, err, "The submodule's submodule should have been initialized")
+	})
+}
+
+// With GIT_SUBMODULE_STRATEGY=normal, nested submodules are not checked out, so an invalid one must not fail the job.
+// See: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40257
+func TestBuildWithGitSubmoduleStrategyNormalInvalidNestedSubmodule(t *testing.T) {
+	runGit := func(t *testing.T, dir string, args ...string) string {
+		t.Helper()
+
+		cmd := exec.Command("git", append([]string{"-c", "protocol.file.allow=always"}, args...)...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+
+		return strings.TrimSpace(string(out))
+	}
+
+	newRepo := func(t *testing.T) string {
+		dir := tempDir(t)
+		runGit(t, dir, "init", "-q", "-b", "main")
+		runGit(t, dir, "config", "user.email", "test@example.com")
+		runGit(t, dir, "config", "user.name", "Test")
+
+		return dir
+	}
+
+	leaf := newRepo(t)
+	runGit(t, leaf, "commit", "-q", "--allow-empty", "-m", "leaf")
+	leafSHA := runGit(t, leaf, "rev-parse", "HEAD")
+
+	// mid has a gitlink without a .gitmodules entry, so `git submodule foreach --recursive` fails in it.
+	mid := newRepo(t)
+	runGit(t, mid, "update-index", "--add", "--cacheinfo", "160000,"+leafSHA+",leaf")
+	runGit(t, mid, "commit", "-q", "-m", "mid")
+
+	top := newRepo(t)
+	runGit(t, top, "submodule", "add", fileURL(mid), "mid")
+	runGit(t, top, "commit", "-q", "-m", "top")
+	topSHA := runGit(t, top, "rev-parse", "HEAD")
+
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		jobResponse, err := common.GetRemoteBuildResponse(`echo "Hello World"`)
+		require.NoError(t, err)
+		build := newBuild(t, jobResponse, shell)
+
+		build.GitInfo = spec.GitInfo{
+			RepoURL:  fileURL(top),
+			Ref:      "main",
+			Sha:      topSHA,
+			RefType:  spec.RefTypeBranch,
+			Refspecs: []string{"+refs/heads/main:refs/remotes/origin/main"},
+		}
+
+		// Only local repositories are used, so the redirects to a test git server are not needed. git blocks local
+		// repositories as submodule sources unless protocol.file.allow is set.
+		build.Variables = slices.DeleteFunc(build.Variables, func(v spec.Variable) bool {
+			return strings.HasPrefix(v.Key, "GIT_CONFIG_")
+		})
+		build.Variables = append(
+			build.Variables,
+			spec.Variable{Key: "GIT_SUBMODULE_STRATEGY", Value: "normal"},
+			spec.Variable{Key: "GIT_CONFIG_COUNT", Value: "1"},
+			spec.Variable{Key: "GIT_CONFIG_KEY_0", Value: "protocol.file.allow"},
+			spec.Variable{Key: "GIT_CONFIG_VALUE_0", Value: "always"},
+		)
+
+		out, err := buildtest.RunBuildReturningOutput(t, build)
+		require.NoError(t, err, out)
+		assert.Contains(t, out, "Configuring nested submodules failed. Configuring only the top-level submodules...")
+		assert.NotEmpty(t, runGit(t, filepath.Join(build.FullProjectDir(), "mid"), "config", "--get-all", "include.path"))
 	})
 }
 
@@ -2051,14 +2278,17 @@ func TestBuildInvokeBinaryHelper(t *testing.T) {
 
 func TestGitCloneOrFetch(t *testing.T) {
 	if !test.CommandVersionIsAtLeast(t, "2.49.0", "git", "version") {
-		t.Skip("git version is not 2.49.0")
+		t.Skip("git older than 2.49.0")
 	}
 
 	tests := map[string]struct {
-		revision    string
-		sha         string
-		depth       int
-		assertError bool
+		revision          string
+		sha               string
+		depth             int
+		cloneFlags        string
+		fetchFails        bool
+		nativeCloneFails  bool
+		nativeCloneOutput []string
 	}{
 		"main branch matching sha": {
 			revision: "main",
@@ -2074,15 +2304,30 @@ func TestGitCloneOrFetch(t *testing.T) {
 			depth:    1,
 		},
 		"main refs previous sha with depth 1": {
-			revision:    "refs/heads/main",
-			sha:         "035c3a26fadbc7bd2f4101c84812a8b6e722f562",
-			depth:       1,
-			assertError: true,
+			revision:   "refs/heads/main",
+			sha:        "035c3a26fadbc7bd2f4101c84812a8b6e722f562",
+			depth:      1,
+			fetchFails: true,
 		},
 		"main refs wrong sha": {
-			revision:    "refs/heads/main",
-			sha:         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			assertError: true,
+			revision:         "refs/heads/main",
+			sha:              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			fetchFails:       true,
+			nativeCloneFails: true,
+		},
+		"main refs with --branch in GIT_CLONE_EXTRA_FLAGS": {
+			revision:          "refs/heads/main",
+			sha:               "1ea27a9695f80d7816d9e8ce025d9b2df83d0dd7",
+			cloneFlags:        "--branch main",
+			nativeCloneFails:  true,
+			nativeCloneOutput: []string{"GIT_CLONE_EXTRA_FLAGS contains --branch"},
+		},
+		"main branch with --branch in GIT_CLONE_EXTRA_FLAGS": {
+			revision:          "main",
+			sha:               "1ea27a9695f80d7816d9e8ce025d9b2df83d0dd7",
+			cloneFlags:        "--branch main",
+			nativeCloneFails:  true,
+			nativeCloneOutput: []string{"GIT_CLONE_EXTRA_FLAGS contains --branch"},
 		},
 	}
 
@@ -2106,16 +2351,29 @@ func TestGitCloneOrFetch(t *testing.T) {
 					if tt.depth > 0 {
 						build.GitInfo.Depth = tt.depth
 					}
+					if tt.cloneFlags != "" {
+						build.Variables = append(build.Variables, spec.Variable{
+							Key:   "GIT_CLONE_EXTRA_FLAGS",
+							Value: tt.cloneFlags,
+						})
+					}
+
+					nativeClone := build.IsFeatureFlagOn(featureflags.UseGitNativeClone)
 
 					out, err := buildtest.RunBuildReturningOutput(t, build)
-					if tt.assertError {
+					if (nativeClone && tt.nativeCloneFails) || (!nativeClone && tt.fetchFails) {
 						assert.Error(t, err)
+						if nativeClone {
+							for _, expected := range tt.nativeCloneOutput {
+								assert.Contains(t, out, expected)
+							}
+						}
 						return
 					}
 
 					assert.NoError(t, err)
 
-					if build.IsFeatureFlagOn(featureflags.UseGitNativeClone) {
+					if nativeClone {
 						assert.Contains(t, out, "Cloning into")
 					} else {
 						assert.Contains(t, out, "Fetching changes")
@@ -2126,6 +2384,124 @@ func TestGitCloneOrFetch(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestGitCloneMovedRef(t *testing.T) {
+	if !test.CommandVersionIsAtLeast(t, "2.49.0", "git", "version") {
+		t.Skip("git older than 2.49.0")
+	}
+
+	runGit := func(t *testing.T, dir string, args ...string) string {
+		t.Helper()
+
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+
+		return strings.TrimSpace(string(out))
+	}
+
+	// main is force pushed past the pipeline SHA, and the merge request ref is
+	// rewritten to the new tip, as GitLab does when the target branch moves.
+	newOrigin := func(t *testing.T, objectFormat string) (origin, pipelineSHA, movedSHA string) {
+		origin = tempDir(t)
+		runGit(t, origin, "init", "-q", "-b", "main", "--object-format="+objectFormat)
+		runGit(t, origin, "config", "user.email", "test@example.com")
+		runGit(t, origin, "config", "user.name", "Test")
+		runGit(t, origin, "commit", "-q", "--allow-empty", "-m", "base")
+		runGit(t, origin, "commit", "-q", "--allow-empty", "-m", "pipeline")
+		pipelineSHA = runGit(t, origin, "rev-parse", "HEAD")
+		runGit(t, origin, "tag", "v1.0.0")
+		runGit(t, origin, "reset", "-q", "--hard", "HEAD~1")
+		runGit(t, origin, "commit", "-q", "--allow-empty", "-m", "moved")
+		movedSHA = runGit(t, origin, "rev-parse", "HEAD")
+		runGit(t, origin, "update-ref", "refs/merge-requests/1/merge", "HEAD")
+
+		return origin, pipelineSHA, movedSHA
+	}
+
+	tests := map[string]struct {
+		ref      string
+		refspecs []string
+	}{
+		"merge request ref": {
+			ref:      "refs/merge-requests/1/merge",
+			refspecs: []string{"+%s:refs/pipelines/1"},
+		},
+		"force pushed branch": {
+			ref:      "main",
+			refspecs: []string{"+%s:refs/pipelines/1", "+refs/heads/main:refs/remotes/origin/main"},
+		},
+		"tag": {
+			ref:      "v1.0.0",
+			refspecs: []string{"+%s:refs/pipelines/1", "+refs/tags/v1.0.0:refs/tags/v1.0.0"},
+		},
+	}
+
+	for name, tt := range tests {
+		for _, objectFormat := range []string{"sha1", "sha256"} {
+			t.Run(name+"/"+objectFormat, func(t *testing.T) {
+				t.Parallel()
+
+				origin, pipelineSHA, movedSHA := newOrigin(t, objectFormat)
+
+				refspecs := make([]string, 0, len(tt.refspecs))
+				for _, refspec := range tt.refspecs {
+					refspecs = append(refspecs, strings.ReplaceAll(refspec, "%s", pipelineSHA))
+				}
+
+				shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+					t.Parallel()
+					buildtest.WithEachFeatureFlag(t, func(t *testing.T, setup buildtest.BuildSetupFn) {
+						t.Parallel()
+
+						jobResponse, err := common.GetRemoteBuildResponse(`echo "Hello World"`)
+						require.NoError(t, err)
+						build := newBuild(t, jobResponse, shell)
+						setup(t, build)
+
+						build.GitInfo = spec.GitInfo{
+							RepoURL:          fileURL(origin),
+							Ref:              tt.ref,
+							Sha:              pipelineSHA,
+							Depth:            1,
+							Refspecs:         refspecs,
+							RepoObjectFormat: objectFormat,
+						}
+
+						out, err := buildtest.RunBuildReturningOutput(t, build)
+						require.NoError(t, err, out)
+						assert.Contains(t, out, fmt.Sprintf("Checking out %s as detached HEAD", pipelineSHA[:8]))
+						if build.IsFeatureFlagOn(featureflags.UseGitNativeClone) {
+							assert.Contains(t, out, "Cloning repository for "+pipelineSHA)
+						}
+
+						projectDir := build.FullProjectDir()
+						assert.Equal(t, pipelineSHA, runGit(t, projectDir, "rev-parse", "HEAD"))
+						if tt.ref == "main" {
+							assert.Equal(t, movedSHA, runGit(t, projectDir, "rev-parse", "refs/remotes/origin/main"))
+						}
+						if tt.ref == "v1.0.0" {
+							assert.Equal(t, pipelineSHA, runGit(t, projectDir, "rev-parse", "refs/tags/v1.0.0"))
+						}
+						assert.Equal(t, "+refs/heads/*:refs/remotes/origin/*", runGit(t, projectDir, "config", "remote.origin.fetch"))
+					}, featureflags.UseGitNativeClone)
+				})
+			})
+		}
+	}
+}
+
+// fileURL makes git use the file transport, so --depth and --revision take effect.
+// A bare local path is cloned by copying every object instead.
+func fileURL(path string) string {
+	path = filepath.ToSlash(path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+
+	return "file://" + path
 }
 
 func TestBuildPwshHandlesSyntaxErrors(t *testing.T) {
@@ -2179,10 +2555,19 @@ func TestBuildScriptSections(t *testing.T) {
 func TestCloneBranchExpansion(t *testing.T) {
 	const branch = "$(id)"
 
-	_ = common.RunLocalRepoGitCommand("checkout", "-b", branch)
-	defer func() {
-		_ = common.RunLocalRepoGitCommand("branch", "-D", branch)
-	}()
+	// The shared fixtures are read-only, so the branch lives in a repository
+	// of this test's own.
+	repoDir := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "--quiet"},
+		{"-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "--allow-empty", "--message", "initial"},
+		{"branch", branch},
+	} {
+		_, err := gitInDir(repoDir, args...)
+		require.NoError(t, err, "git %v", args)
+	}
+	sha, err := gitInDir(repoDir, "rev-parse", "HEAD")
+	require.NoError(t, err)
 
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
 		build := newBuild(t, spec.Job{}, shell)
@@ -2191,6 +2576,9 @@ func TestCloneBranchExpansion(t *testing.T) {
 		require.NoError(t, err)
 
 		build.Job = successfulBuild
+		build.GitInfo.RepoURL = filepath.ToSlash(filepath.Join(repoDir, ".git"))
+		build.GitInfo.Sha = strings.TrimSpace(string(sha))
+		build.GitInfo.BeforeSha = "0000000000000000000000000000000000000000"
 		build.GitInfo.Ref = branch
 		build.Runner.RunnerSettings.Shell = shell
 
@@ -2360,7 +2748,49 @@ const (
 	// a repo with a mixed bag of submodules: relative, private, public
 	repoURLWithSubmodules = "https://gitlab.com/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/submodules/mixed-submodules-test"
 	repoShaWithSubmodules = "0a1093ff08de939dbd1625689d86deef18126a74"
+	// the private submodule of repoURLWithSubmodules
+	privateSubmoduleURL = "https://gitlab.com/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/submodules/private-project.git"
 )
+
+// requestIDsOnce limits the replay to the first failing subtest of a test run.
+var requestIDsOnce sync.Once
+
+// logGitRequestIDs repeats a git ls-remote with HTTP tracing for each URL and logs only the status,
+// request ID and git error lines. The replay is a new request, so its request ID is not the ID of the
+// failed clone: it explains a rejection that repeats, such as a 403. The full curl trace is too large
+// for the job log on Windows.
+func logGitRequestIDs(t *testing.T, token string, repoURLs ...string) {
+	t.Helper()
+
+	for _, repoURL := range repoURLs {
+		u, err := url.Parse(repoURL)
+		if err != nil {
+			continue
+		}
+		u.User = url.UserPassword("gitlab-ci-token", token)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cmd := exec.CommandContext(ctx, "git", "-c", "credential.helper=", "-c", "credential.interactive=never", "ls-remote", u.String(), "HEAD")
+		cmd.Env = append(os.Environ(), "GIT_CURL_VERBOSE=1", "GIT_TERMINAL_PROMPT=0")
+		// git-remote-https keeps the output pipe open after git is killed.
+		cmd.WaitDelay = 5 * time.Second
+		out, runErr := cmd.CombinedOutput()
+		cancel()
+
+		found := false
+		for _, line := range strings.Split(string(out), "\n") {
+			lower := strings.ToLower(line)
+			if strings.Contains(lower, "x-request-id") || strings.Contains(lower, "recv header: http/") ||
+				strings.HasPrefix(lower, "remote:") || strings.HasPrefix(lower, "fatal:") {
+				found = true
+				t.Logf("%s: %s", u.Redacted(), strings.TrimSpace(line))
+			}
+		}
+		if !found {
+			t.Logf("%s: no status or request ID line in the git ls-remote trace, error: %v", u.Redacted(), runErr)
+		}
+	}
+}
 
 func TestCredSetup(t *testing.T) {
 	const (
@@ -2602,6 +3032,13 @@ func TestCredSetup(t *testing.T) {
 						jobResponse.GitInfo.RepoURL = repoURLWithSubmodules
 						jobResponse.GitInfo.Sha = repoShaWithSubmodules
 						token, _ := buildtest.InjectJobTokenFromEnv(t, &jobResponse)
+						t.Cleanup(func() {
+							if t.Failed() {
+								requestIDsOnce.Do(func() {
+									logGitRequestIDs(t, token, repoURLWithSubmodules, privateSubmoduleURL)
+								})
+							}
+						})
 
 						jobResponse.Hooks = append(jobResponse.Hooks, spec.Hook{
 							Name: spec.HookPreGetSourcesScript,
@@ -2624,8 +3061,8 @@ func TestCredSetup(t *testing.T) {
 
 						jobResponse.Variables = append(jobResponse.Variables,
 							// Always emitted so trace data is in the log when an integration test fails.
+							// GIT_CURL_VERBOSE is left out: its header dump filled the 4 MB job log limit on Windows.
 							spec.Variable{Key: "GIT_TRACE", Value: "1"},
-							spec.Variable{Key: "GIT_CURL_VERBOSE", Value: "1"},
 							spec.Variable{Key: "GIT_TRANSFER_TRACE", Value: "1"},
 							// CI_DEBUG_TRACE causes shell tracing which can corrupt git config output with -race
 							// spec.Variable{Key: "CI_DEBUG_TRACE", Value: "1"},

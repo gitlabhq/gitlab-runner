@@ -52,6 +52,17 @@ func (r *touchRecorder) waitForCall(t *testing.T) {
 	}
 }
 
+// waitForIdle waits until every started write has recorded its beat:
+// touch signals waitForCall before write updates lastBeat from the clock.
+func waitForIdle(t *testing.T, h *heartbeater) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		return len(h.inFlight) == 0
+	}, 5*time.Second, time.Millisecond, "timed out waiting for in-flight writes")
+}
+
 // testClock is mutex-guarded because the beat goroutine reads it via
 // nowFn after waitForCall returns.
 type testClock struct {
@@ -85,6 +96,7 @@ func TestHeartbeaterBeatsWhenDue(t *testing.T) {
 
 	h.beat("m1", time.Minute)
 	rec.waitForCall(t)
+	waitForIdle(t, h)
 	assert.Equal(t, 1, rec.callCount("m1"))
 
 	h.beat("m1", time.Minute)
@@ -206,6 +218,7 @@ func TestHeartbeaterTicksWhileAcquireIsPaused(t *testing.T) {
 	h.beat("m1", time.Minute)
 	rec.waitForCall(t)
 	require.Equal(t, 1, rec.callCount("m1"))
+	waitForIdle(t, h)
 
 	clock.advance(90 * time.Second)
 	rec.waitForCall(t)
@@ -222,6 +235,7 @@ func TestHeartbeaterDisablesOnUnsupportedDriver(t *testing.T) {
 	h.beat("m1", time.Minute)
 	rec.waitForCall(t)
 	require.Equal(t, 1, rec.callCount("m1"))
+	waitForIdle(t, h)
 
 	// No further beats for any machine once the driver is known not to
 	// support labels.
@@ -277,6 +291,7 @@ func TestHeartbeaterTickDoesNotReregisterForgotten(t *testing.T) {
 
 	h.beat("m1", time.Minute)
 	rec.waitForCall(t)
+	waitForIdle(t, h)
 	clock.advance(2 * time.Minute)
 
 	// the ticker snapshotted m1 before forget and refreshes it after

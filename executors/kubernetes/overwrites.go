@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"strconv"
 	"strings"
 
+	"github.com/sirupsen/logrus"
 	api "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -21,6 +23,8 @@ const (
 	ServiceAccountOverwriteVariableName = "KUBERNETES_SERVICE_ACCOUNT_OVERWRITE"
 	// BearerTokenOverwriteVariableValue is the key for the JobVariable containing user overwritten BearerToken
 	BearerTokenOverwriteVariableValue = "KUBERNETES_BEARER_TOKEN"
+	// HostUsersOverwriteVariableValue is the key for the JobVariable containing user overwritten HostUsers
+	HostUsersOverwriteVariableValue = "KUBERNETES_HOST_USERS"
 	// PodLabelsOverwriteVariablePrefix is the prefix for all the JobVariable keys containing
 	// user overwritten PodLabels
 	PodLabelsOverwriteVariablePrefix = "KUBERNETES_POD_LABELS_"
@@ -123,10 +127,30 @@ func (m *malformedOverwriteError) Is(err error) bool {
 	return ok
 }
 
+type malformedBoolOverwriteError struct {
+	fieldName string
+	value     string
+	err       error
+}
+
+func (m *malformedBoolOverwriteError) Error() string {
+	return fmt.Sprintf("%q is not a boolean: %q", m.fieldName, m.value)
+}
+
+func (m *malformedBoolOverwriteError) Is(err error) bool {
+	_, ok := err.(*malformedBoolOverwriteError)
+	return ok
+}
+
+func (m *malformedBoolOverwriteError) Unwrap() error {
+	return m.err
+}
+
 type overwrites struct {
 	namespace       string
 	serviceAccount  string
 	bearerToken     string
+	hostUsers       *bool
 	podLabels       map[string]string
 	podAnnotations  map[string]string
 	nodeSelector    map[string]string
@@ -148,6 +172,7 @@ type overwrites struct {
 func createOverwrites(
 	config *common.KubernetesConfig,
 	variables spec.Variables,
+	anchorOverwriteAllowed bool,
 	logger buildlogger.Logger,
 ) (*overwrites, error) {
 	var err error
@@ -160,6 +185,7 @@ func createOverwrites(
 		"Namespace",
 		config.Namespace,
 		config.NamespaceOverwriteAllowed,
+		anchorOverwriteAllowed,
 		namespaceOverwrite,
 		logger,
 	)
@@ -172,6 +198,7 @@ func createOverwrites(
 		"ServiceAccount",
 		config.ServiceAccount,
 		config.ServiceAccountOverwriteAllowed,
+		anchorOverwriteAllowed,
 		serviceAccountOverwrite,
 		logger,
 	)
@@ -191,10 +218,23 @@ func createOverwrites(
 		return nil, err
 	}
 
+	hostUsersOverwrite := variables.Get(HostUsersOverwriteVariableValue)
+	o.hostUsers, err = o.evaluateBoolOverwrite(
+		"HostUsers",
+		config.HostUsers,
+		config.HostUsersOverwriteAllowed,
+		hostUsersOverwrite,
+		logger,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	o.podLabels, err = o.evaluateMapOverwrite(
 		"PodLabels",
 		config.PodLabels,
 		config.PodLabelsOverwriteAllowed,
+		anchorOverwriteAllowed,
 		variables,
 		PodLabelsOverwriteVariablePrefix,
 		logger,
@@ -208,6 +248,7 @@ func createOverwrites(
 		"PodAnnotations",
 		config.PodAnnotations,
 		config.PodAnnotationsOverwriteAllowed,
+		anchorOverwriteAllowed,
 		variables,
 		PodAnnotationsOverwriteVariablePrefix,
 		logger,
@@ -221,6 +262,7 @@ func createOverwrites(
 		"NodeSelector",
 		config.NodeSelector,
 		config.NodeSelectorOverwriteAllowed,
+		anchorOverwriteAllowed,
 		variables,
 		NodeSelectorOverwriteVariablePrefix,
 		logger,
@@ -234,6 +276,7 @@ func createOverwrites(
 		"NodeTolerations",
 		config.NodeTolerations,
 		config.NodeTolerationsOverwriteAllowed,
+		anchorOverwriteAllowed,
 		variables,
 		NodeTolerationsOverwriteVariablePrefix,
 		logger,
@@ -318,6 +361,8 @@ func (o *overwrites) evaluateExplicitServiceResourceOverwrite(
 	serviceVariables spec.Variables,
 	logger buildlogger.Logger,
 ) (err error) {
+	logger = *logger.WithFields(logrus.Fields{"overwrite_service": serviceName})
+
 	cpuRequest := serviceVariables.Value(ServiceCPURequestOverwriteVariableValue)
 	memoryRequest := serviceVariables.Value(ServiceMemoryRequestOverwriteVariableValue)
 	ephemeralStorageRequest := serviceVariables.Value(ServiceEphemeralStorageRequestOverwriteVariableValue)
@@ -579,20 +624,50 @@ func (o *overwrites) evaluateMaxPodResourcesOverwrite(
 	return nil
 }
 
+func (o *overwrites) evaluateBoolOverwrite(
+	fieldName string,
+	value *bool,
+	canOverride bool,
+	overwriteValue string,
+	logger buildlogger.Logger,
+) (*bool, error) {
+	var parsedValue bool
+	var err error
+
+	if !canOverride {
+		logger.Debugln("Settings allowing overrides for", fieldName, "disables override.")
+		return value, nil
+	}
+
+	if overwriteValue == "" {
+		return value, nil
+	}
+
+	if parsedValue, err = strconv.ParseBool(overwriteValue); err != nil {
+		return value, &malformedBoolOverwriteError{fieldName: fieldName, value: overwriteValue, err: err}
+	}
+
+	return &parsedValue, nil
+}
+
 func (o *overwrites) evaluateBoolControlledOverwrite(
 	fieldName, value string,
 	canOverride bool,
 	overwriteValue string,
 	logger buildlogger.Logger,
 ) (string, error) {
+	// The ".+" stands for "any value" and is not a setting of the runner
+	// configuration, so it is never anchored.
 	if canOverride {
-		return o.evaluateOverwrite(fieldName, value, ".+", overwriteValue, logger)
+		return o.evaluateOverwrite(fieldName, value, ".+", false, overwriteValue, logger)
 	}
-	return o.evaluateOverwrite(fieldName, value, "", overwriteValue, logger)
+	return o.evaluateOverwrite(fieldName, value, "", false, overwriteValue, logger)
 }
 
 func (o *overwrites) evaluateOverwrite(
-	fieldName, value, regex, overwriteValue string,
+	fieldName, value, regex string,
+	anchor bool,
+	overwriteValue string,
 	logger buildlogger.Logger,
 ) (string, error) {
 	if regex == "" {
@@ -604,7 +679,7 @@ func (o *overwrites) evaluateOverwrite(
 		return value, nil
 	}
 
-	if err := overwriteRegexCheck(regex, overwriteValue); err != nil {
+	if err := overwriteRegexCheck(regex, overwriteValue, anchor); err != nil {
 		return value, err
 	}
 
@@ -613,21 +688,47 @@ func (o *overwrites) evaluateOverwrite(
 		logValue = "XXXXXXXX..."
 	}
 
-	logger.Println(fmt.Sprintf("%q overwritten with %q", fieldName, logValue))
+	logger.
+		WithFields(logrus.Fields{"overwrite_field": fieldName, "overwrite_value": logValue}).
+		Infoln(fmt.Sprintf("%q overwritten with %q", fieldName, logValue))
 
 	return overwriteValue, nil
 }
 
-func overwriteRegexCheck(regex, value string) error {
+// overwriteRegexCheck checks value against the regex of an *_overwrite_allowed
+// setting. With anchor, the regex must match the whole value, as if it were
+// written ^(?:regex)$. An alternation such as a|b stays between both anchors.
+//
+// The regex is compiled once, as written. A regex that does not compile is
+// refused in both modes, even when ^(?:regex)$ would compile. A regex that
+// compiles only as written, such as an unclosed \Q, is accepted. Errors name
+// the regex as written.
+func overwriteRegexCheck(regex, value string, anchor bool) error {
 	var err error
 	var r *regexp.Regexp
 	if r, err = regexp.Compile(regex); err != nil {
 		return err
 	}
-	if match := r.MatchString(value); !match {
+	var match bool
+	if anchor {
+		match = matchesWholeValue(r, value)
+	} else {
+		match = r.MatchString(value)
+	}
+	if !match {
 		return &malformedOverwriteError{value: value, pattern: regex}
 	}
 	return nil
+}
+
+// matchesWholeValue reports whether r matches all of value. A leftmost-longest
+// match starts as early as possible and, among those, ends as late as
+// possible, so it spans value exactly when some match of r does. Longest
+// changes r, which overwriteRegexCheck compiles for one check only.
+func matchesWholeValue(r *regexp.Regexp, value string) bool {
+	r.Longest()
+	loc := r.FindStringIndex(value)
+	return len(loc) == 2 && loc[0] == 0 && loc[1] == len(value)
 }
 
 // splitMapOverwrite splits provided string on the first "=" and returns (key, value, nil).
@@ -661,6 +762,7 @@ func (o *overwrites) evaluateMapOverwrite(
 	fieldName string,
 	values map[string]string,
 	regex string,
+	anchor bool,
 	variables spec.Variables,
 	variablesSelector string,
 	logger buildlogger.Logger,
@@ -679,7 +781,7 @@ func (o *overwrites) evaluateMapOverwrite(
 			continue
 		}
 
-		if err := overwriteRegexCheck(regex, variable.Value); err != nil {
+		if err := overwriteRegexCheck(regex, variable.Value, anchor); err != nil {
 			return nil, err
 		}
 
@@ -742,6 +844,11 @@ func (o *overwrites) evaluateMaxResourceOverwrite(
 ) (string, error) {
 	if maxResource == "" {
 		logger.Debugln("setting allowing overrides for", fieldName, "is empty, disabling override.")
+		if overwriteValue != "" {
+			logger.
+				WithFields(logrus.Fields{"overwrite_field": fieldName, "overwrite_value": overwriteValue}).
+				Warningln(fmt.Sprintf("%q overwrite ignored: the runner sets no maximum for it", fieldName))
+		}
 		return value, nil
 	}
 
@@ -769,7 +876,14 @@ func (o *overwrites) evaluateMaxResourceOverwrite(
 		}
 	}
 
-	logger.Println(fmt.Sprintf("%q overwritten with %q", fieldName, overwriteValue))
+	logger.
+		WithFields(logrus.Fields{
+			"overwrite_field":   fieldName,
+			"overwrite_value":   overwriteValue,
+			"overwrite_default": value,
+			"overwrite_max":     maxResource,
+		}).
+		Infoln(fmt.Sprintf("%q overwritten with %q", fieldName, overwriteValue))
 
 	return overwriteValue, nil
 }

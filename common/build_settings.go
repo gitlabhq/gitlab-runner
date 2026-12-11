@@ -54,11 +54,13 @@ type BuildSettings struct {
 	GitCloneExtraFlags      cmdFlags
 	GitFetchExtraFlags      cmdFlags
 	GitSubmoduleUpdateFlags cmdFlags
+	GitLFSPullFlags         cmdFlags
 	GitLFSSkipSmudge        bool
 	GitSubmoduleForceHTTPS  bool
 
 	GetSourcesAttempts         int
 	ArtifactDownloadAttempts   int
+	ArtifactDirectDownload     bool
 	RestoreCacheAttempts       int
 	ExecutorJobSectionAttempts int
 	SecretsRetrievalAttempts   int
@@ -107,6 +109,7 @@ func (b *Build) initSettings() {
 	}
 
 	errs = append(errs, populateFeatureFlags(b, variablesForResolution)...)
+	errs = append(errs, b.resolveArtifactDirectDownload(variablesForResolution)...)
 
 	b.buildSettings.Errors = slices.DeleteFunc(errs, func(err error) bool {
 		return err == nil
@@ -167,6 +170,7 @@ func validateVariables(variables spec.Variables, b *Build, defaultGitStategy Git
 		validate(variables, "GIT_CLONE_EXTRA_FLAGS", &b.buildSettings.GitCloneExtraFlags, cmdFlags{}),
 		validate(variables, "GIT_FETCH_EXTRA_FLAGS", &b.buildSettings.GitFetchExtraFlags, gitFetchFlagsDefault),
 		validate(variables, "GIT_SUBMODULE_UPDATE_FLAGS", &b.buildSettings.GitSubmoduleUpdateFlags, nil),
+		validate(variables, "GIT_LFS_PULL_FLAGS", &b.buildSettings.GitLFSPullFlags, nil),
 		validate(variables, "GIT_LFS_SKIP_SMUDGE", &b.buildSettings.GitLFSSkipSmudge, false),
 		validate(variables, "GIT_SUBMODULE_FORCE_HTTPS", &b.buildSettings.GitSubmoduleForceHTTPS, false),
 
@@ -182,6 +186,72 @@ func validateVariables(variables spec.Variables, b *Build, defaultGitStategy Git
 
 		validate(variables, "DOCKER_AUTH_CONFIG", &b.buildSettings.DockerAuthConfig, ""),
 	}
+}
+
+// resolveArtifactDirectDownload sets whether artifact downloads ask GitLab for a
+// direct download from object storage. As with feature flags, config.toml takes
+// precedence over job variables:
+//
+//  1. direct_download in [runners.artifact]
+//  2. FF_USE_DIRECT_DOWNLOAD in [runners.feature_flags]
+//  3. the ARTIFACT_DIRECT_DOWNLOAD variable
+//  4. FF_USE_DIRECT_DOWNLOAD as a variable, or its default
+//
+// It must run after populateFeatureFlags. While FF_USE_DIRECT_DOWNLOAD is
+// deprecated, every job where it resolves to false gets a warning.
+func (b *Build) resolveArtifactDirectDownload(variables spec.Variables) []error {
+	const (
+		flag   = featureflags.UseDirectDownload
+		jobVar = "ARTIFACT_DIRECT_DOWNLOAD"
+	)
+
+	var errs []error
+
+	flagValue := b.buildSettings.FeatureFlags[flag]
+
+	var setting *bool
+	var flagInConfig bool
+	if b.Runner != nil {
+		setting = b.Runner.Artifact.DirectDownload
+		_, flagInConfig = b.Runner.FeatureFlags[flag]
+	}
+
+	var jobVarValue *bool
+	if raw := variables.Value(jobVar); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: expected bool got %q, ignoring", jobVar, raw))
+		} else {
+			jobVarValue = &v
+		}
+	}
+
+	var overriddenBy string
+	switch {
+	case setting != nil:
+		b.buildSettings.ArtifactDirectDownload = *setting
+		overriddenBy = "direct_download is set in [runners.artifact]"
+	case flagInConfig:
+		b.buildSettings.ArtifactDirectDownload = flagValue
+	case jobVarValue != nil:
+		b.buildSettings.ArtifactDirectDownload = *jobVarValue
+		overriddenBy = jobVar + " is set"
+	default:
+		b.buildSettings.ArtifactDirectDownload = flagValue
+	}
+
+	// Export the resolved value as the flag, for helpers that only read FF_USE_DIRECT_DOWNLOAD.
+	b.buildSettings.FeatureFlags[flag] = b.buildSettings.ArtifactDirectDownload
+
+	if flagValue {
+		return errs
+	}
+
+	if overriddenBy != "" {
+		return append(errs, fmt.Errorf("%s: ignored because %s. The flag is deprecated and will be removed in 19.9", flag, overriddenBy))
+	}
+
+	return append(errs, fmt.Errorf("%s: deprecated and will be removed in 19.9. Use direct_download in [runners.artifact] or the %s variable instead", flag, jobVar))
 }
 
 func validate[T any](variables spec.Variables, name string, value *T, def T) error {
@@ -292,7 +362,7 @@ func populateFeatureFlags(b *Build, variables spec.Variables) []error {
 		raw := variables.Get(ff.Name)
 		val, err := strconv.ParseBool(raw)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%v: could not parse feature flag, expected bool, got %v", ff.Name, raw))
+			errs = append(errs, fmt.Errorf("%v: could not parse feature flag, expected bool, using default value: %v", ff.Name, ff.DefaultValue))
 		} else {
 			b.buildSettings.FeatureFlags[ff.Name] = val
 		}

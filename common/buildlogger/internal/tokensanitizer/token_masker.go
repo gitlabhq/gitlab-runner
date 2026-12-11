@@ -15,7 +15,7 @@
 // an unauthorized character is found. It then replaces it the matching characters.
 // If a full match isn't found, sends the matched bytes to the next writer unmodified.
 //
-// The masking write for the `glpat-` prefix is created by default
+// The masking writers for the `glpat-` and `gljsrt-` prefixes are created by default
 package tokensanitizer
 
 import (
@@ -28,9 +28,16 @@ var allTokenPrefixes = []string{
 	"glptt-", "glft-", "glimt-", "glagent-", "glsoat-", "glffct-", "_gitlab_session=", "gltok-",
 }
 
+// maxCustomTokenPrefixes bounds the prefixes a job adds to the defaults, since each one stacks a writer
+const maxCustomTokenPrefixes = 5
+
+// maxTokenPrefixes grows with the defaults, so a new default doesn't take a job's slot
+var maxTokenPrefixes = len(DefaultTokenPrefixes(true)) + maxCustomTokenPrefixes
+
 // https://docs.gitlab.com/security/tokens/#token-prefixes
 func DefaultTokenPrefixes(maskAllDefaultTokens bool) []string {
-	tokenPrefixes := []string{"glpat-"}
+	// A job never holds a job-scoped runner token, so we mask it even with the flag off
+	tokenPrefixes := []string{"glpat-", "gljsrt-"}
 	if maskAllDefaultTokens {
 		tokenPrefixes = append(tokenPrefixes, allTokenPrefixes...)
 	}
@@ -69,13 +76,12 @@ type TokenSanitizer struct {
 	next io.WriteCloser
 }
 
-// New returns a new TokenSanitizer.
-// We only allow 10 token prefixes at the moment. Everything else is being silently ignored
+// New returns a new TokenSanitizer. It ignores the prefixes past maxTokenPrefixes.
 func New(w io.WriteCloser, prefixes [][]byte) *TokenSanitizer {
 	m := &TokenSanitizer{}
 	m.next = w
 
-	count := min(len(prefixes), 15)
+	count := min(len(prefixes), maxTokenPrefixes)
 
 	for i := range count {
 		m.next = &tokenSanitizer{next: m.next, prefix: prefixes[i]}

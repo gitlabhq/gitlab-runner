@@ -17,6 +17,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/internal/readywriter"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/retry"
 	"gitlab.com/gitlab-org/gitlab-runner/steps"
 )
 
@@ -114,13 +115,7 @@ func (s *executor) Connect(ctx context.Context) (func() (io.ReadWriteCloser, err
 		buildlogger.StreamWorkLevel, buildlogger.Stdout)
 	rw, readyCh := readywriter.New(logCtx, stdout)
 
-	//nolint:gocritic // kubeAPI annotation, not commented-out code
-	// kubeAPI: pods/log, get, FF_CONCRETE=true
-	logs, err := s.kubeClient.CoreV1().Pods(s.pod.Namespace).
-		GetLogs(s.pod.Name, &api.PodLogOptions{
-			Container: buildContainerName,
-			Follow:    true,
-		}).Stream(logCtx)
+	logs, err := s.streamBuildContainerLogs(logCtx)
 	if err != nil {
 		logCancel()
 		stdout.Close()
@@ -131,6 +126,7 @@ func (s *executor) Connect(ctx context.Context) (func() (io.ReadWriteCloser, err
 	go func() {
 		defer logs.Close()
 		defer stdout.Close()
+		defer rw.Close()
 		_, copyErr := io.Copy(rw, logs)
 		logsDone <- copyErr
 	}()
@@ -178,12 +174,20 @@ func awaitStepRunnerReady(
 		// All further output flows over the bidirectional connection;
 		// the log stream is no longer needed.
 		logCancel()
+		// Classify a malformed ready line as a script failure, as the Docker
+		// executor does: wrapStepStageErr reports an unclassified Connect()
+		// failure as a runner system failure.
 		if !ok {
-			return "", errors.New("step-runner ready channel closed")
+			return "", &common.BuildError{
+				Inner:         errors.New("step-runner ready channel closed"),
+				FailureReason: common.ScriptFailure,
+			}
 		}
 		if socketPath == "" {
-			return "", errors.New(
-				"step-runner ready message missing socket path")
+			return "", &common.BuildError{
+				Inner:         errors.New("step-runner ready message missing socket path"),
+				FailureReason: common.ScriptFailure,
+			}
 		}
 		return socketPath, nil
 
@@ -209,6 +213,9 @@ func awaitStepRunnerReady(
 		}
 		var containerErr *podContainerError
 		if errors.As(err, &containerErr) {
+			if containerErr.reason == containerOOMKilledReason {
+				return "", podContainerBuildError(err)
+			}
 			if containerErr.exitCode != 0 {
 				return "", &common.BuildError{
 					Inner:    err,
@@ -346,4 +353,21 @@ func (s *executor) helperImageUpgradeMessage(ctx context.Context) string {
 		}
 	}
 	return ""
+}
+
+// streamBuildContainerLogs follows the build container's logs. The request
+// goes to the node's kubelet, so it is retried under the same request retry
+// limits as the attach path: a kubelet whose serving certificate isn't
+// signed yet answers "remote error: tls: internal error" for its first
+// seconds.
+func (s *executor) streamBuildContainerLogs(ctx context.Context) (io.ReadCloser, error) {
+	return retry.NewValue(s.NewRetry().WithContext(ctx), func() (io.ReadCloser, error) {
+		//nolint:gocritic // kubeAPI annotation, not commented-out code
+		// kubeAPI: pods/log, get, FF_CONCRETE=true
+		return s.kubeClient.CoreV1().Pods(s.pod.Namespace).
+			GetLogs(s.pod.Name, &api.PodLogOptions{
+				Container: buildContainerName,
+				Follow:    true,
+			}).Stream(ctx)
+	}).Run()
 }

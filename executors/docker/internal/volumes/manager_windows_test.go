@@ -62,10 +62,11 @@ func TestDefaultManager_CreateUserVolumes_CacheVolume_VolumeBased_Windows(t *tes
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
 			config := ManagerConfig{
-				BasePath:     testCase.basePath,
-				UniqueName:   testCase.uniqueName,
-				DisableCache: false,
-				Protected:    testCase.protected,
+				BasePath:       testCase.basePath,
+				UniqueName:     testCase.uniqueName,
+				DisableCache:   false,
+				Protected:      testCase.protected,
+				CacheProtected: testCase.protected,
 			}
 
 			m := newDefaultManager(t, config)
@@ -105,6 +106,35 @@ func TestDefaultManager_CreateUserVolumes_CacheVolume_VolumeBased_Windows(t *tes
 
 			assert.NoError(t, err)
 			assert.Equal(t, testCase.expectedBindings, m.Binds())
+		})
+	}
+}
+
+func TestDefaultManager_ProtectionFollowsProjectDir_Windows(t *testing.T) {
+	testCases := map[string]struct {
+		destination   string
+		wantProtected bool
+	}{
+		"project dir":                     {destination: `C:\builds\group\project`, wantProtected: true},
+		"project dir, different case":     {destination: `c:\Builds\Group\Project`, wantProtected: true},
+		"build root":                      {destination: `C:\builds`, wantProtected: true},
+		"drive root":                      {destination: `C:\`, wantProtected: true},
+		"sibling with project dir prefix": {destination: `C:\builds\group\project2`, wantProtected: false},
+		"volume inside project dir":       {destination: `C:\builds\group\project\node_modules`, wantProtected: false},
+		"cache volume":                    {destination: `C:\cache`, wantProtected: false},
+		"other drive":                     {destination: `D:\builds\group\project`, wantProtected: false},
+	}
+
+	for testName, testCase := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			m := newDefaultManager(t, ManagerConfig{
+				BasePath:       `C:\builds\group\project`,
+				Protected:      true,
+				CacheProtected: false,
+			})
+			addParser(t, m, path.NewWindowsPath())
+
+			assert.Equal(t, testCase.wantProtected, m.protectedFor(testCase.destination))
 		})
 	}
 }

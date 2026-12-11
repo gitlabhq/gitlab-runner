@@ -4,21 +4,17 @@ package pulp
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jpillora/backoff"
-	"github.com/samber/lo"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -265,7 +261,7 @@ func TestRetryCommandRun(t *testing.T) {
 				regexp.MustCompile(`Artifact with checksum of '.*' already exists\.`),
 			},
 			expectedError:   true,
-			errorContains:   "failed after 5 retries",
+			errorContains:   "failed after 5 attempts",
 			expectedAttempt: 5,
 		},
 		"multiple retryable error patterns": {
@@ -318,43 +314,257 @@ func TestRetryCommandRun(t *testing.T) {
 			errorContains:   "execution of command",
 			expectedAttempt: 1,
 		},
+		"pulp: retries when cloudflare returns a 5xx error page": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				if attempt == 1 {
+					return false, cloudflareErrorPage(502, "Bad gateway"), fmt.Errorf("exit status 1")
+				}
+				return true, "", nil
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   false,
+			expectedAttempt: 2,
+		},
+		"pulp: retries when the origin returns an unknown error through cloudflare": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				if attempt == 1 {
+					return false, cloudflareErrorPage(520, "Web server is returning an unknown error"), fmt.Errorf("exit status 1")
+				}
+				return true, "", nil
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   false,
+			expectedAttempt: 2,
+		},
+		"pulp: retries when the worker running the task goes missing": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				if attempt == 1 {
+					return false, "....Upload complete.\nStarted background task /pulp/api/v3/tasks/01a0ce20-ea71-7ad9-8791-cef28888e5fe/\n" +
+						".....Error: Task /pulp/api/v3/tasks/01a0ce20-ea71-7ad9-8791-cef28888e5fe/ failed: 'Worker has gone missing.'\n", fmt.Errorf("exit status 1")
+				}
+				return true, "", nil
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   false,
+			expectedAttempt: 2,
+		},
+		"pulp: retries when the connection to the API fails": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				if attempt == 1 {
+					return false, "Error: HTTPSConnectionPool(host='pulp.gitlab.com', port=443): Read timed out. (read timeout=120)", fmt.Errorf("exit status 1")
+				}
+				return true, "", nil
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   false,
+			expectedAttempt: 2,
+		},
+		"pulp: retries when the artifact already exists": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				if attempt == 1 {
+					return false, `Error: {"non_field_errors":["Artifact with sha256 checksum of '97095ba5' already exists."]}`, fmt.Errorf("exit status 1")
+				}
+				return true, "", nil
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   false,
+			expectedAttempt: 2,
+		},
+		"pulp: retries when the artifact already exists as a failed task with sha384": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				if attempt == 1 {
+					return false, `Error: Task /pulp/api/v3/tasks/01a1a6a5-c360-7f33-a354-17e3f21ed8f7/ failed: '{'non_field_errors': [ErrorDetail(string="Artifact with sha384 checksum of '2282cbfe4bb9b59ba7e7fd2343f44a63a5b3f8626750c80fe2cc551340eae111e4e399e928d10e2cd9a0675539a774cf' already exists.", code='unique')]}'`, fmt.Errorf("exit status 1")
+				}
+				return true, "", nil
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   false,
+			expectedAttempt: 2,
+		},
+		"pulp: retries when the artifact already exists as a failed task with sha512": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				if attempt == 1 {
+					return false, `Error: Task /pulp/api/v3/tasks/01a1a6a5-c360-7f33-a354-17e3f21ed8f7/ failed: '{'non_field_errors': [ErrorDetail(string="Artifact with sha512 checksum of 'ab' already exists.", code='unique')]}'`, fmt.Errorf("exit status 1")
+				}
+				return true, "", nil
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   false,
+			expectedAttempt: 2,
+		},
+		"pulp: does not retry a client error": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				return false, `Error: {"non_field_errors":["Destination upload repository was not provided."]}`, fmt.Errorf("exit status 1")
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   true,
+			errorContains:   "Destination upload repository was not provided",
+			expectedAttempt: 1,
+		},
 	}
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
-			attempt := 0
+			synctest.Test(t, func(t *testing.T) {
+				attempt := 0
 
-			// Create mock exec function that tracks attempts
-			execMock := func(env map[string]string, out io.Writer, stderr io.Writer, cmd string, args ...string) (bool, error) {
-				attempt++
-				success, stderrMsg, err := tt.execBehavior(attempt)
+				// Create mock exec function that tracks attempts
+				execMock := func(env map[string]string, out io.Writer, stderr io.Writer, cmd string, args ...string) (bool, error) {
+					attempt++
+					success, stderrMsg, err := tt.execBehavior(attempt)
 
-				if stderrMsg != "" {
-					_, _ = io.WriteString(stderr, stderrMsg)
+					if stderrMsg != "" {
+						_, _ = io.WriteString(stderr, stderrMsg)
+					}
+
+					return success, err
 				}
 
-				return success, err
+				// Create retryCommand with mocked exec
+				cmd := newRetryCommand("test-cmd", []string{"arg1", "arg2"}, tt.retryableErrs, io.Discard, execMock)
+				// make it a bit faster
+				cmd.backoff = backoff.Backoff{Min: 10 * time.Millisecond, Max: 50 * time.Millisecond}
+
+				// Run the command
+				err := cmd.run(t.Context())
+
+				// Verify results
+				if tt.expectedError {
+					require.Error(t, err)
+					if tt.errorContains != "" {
+						require.Contains(t, err.Error(), tt.errorContains)
+					}
+				} else {
+					require.NoError(t, err)
+				}
+
+				require.Equal(t, tt.expectedAttempt, attempt, "expected %d attempts, got %d", tt.expectedAttempt, attempt)
+			})
+		})
+	}
+}
+
+// cloudflareErrorPage mimics the HTML page Cloudflare serves for an error from the origin, as it
+// ends up on the pulp CLI's stderr.
+func cloudflareErrorPage(code int, title string) string {
+	return fmt.Sprintf(`....Error: <!DOCTYPE html>
+<html>
+<head>
+  <title>500 Error - GitLab</title>
+</head>
+<body>
+    <div class="cf-error-details cf-error-%[1]d">
+  <h1>%[2]s</h1>
+  <ul>
+    <li>Ray ID: a3f8715ac8ceed82</li>
+    <li>Error reference number: %[1]d</li>
+    <li>Cloudflare Location: Atlanta</li>
+  </ul>
+</div>
+</body>
+</html>
+`, code, title)
+}
+
+func TestRetryCommandRunAbandonedWhenContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	attempts := 0
+	execMock := func(env map[string]string, out io.Writer, stderr io.Writer, cmd string, args ...string) (bool, error) {
+		attempts++
+		// the push is aborted while this command is failing with a retryable error
+		cancel()
+		_, _ = io.WriteString(stderr, cloudflareErrorPage(502, "Bad gateway"))
+		return false, fmt.Errorf("exit status 1")
+	}
+
+	cmd := newRetryCommand("test-cmd", []string{"arg1"}, pulpRetryErrors, io.Discard, execMock)
+	cmd.backoff = backoff.Backoff{Min: 500 * time.Millisecond, Max: 500 * time.Millisecond}
+
+	err := cmd.run(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "abandoned after attempt 1")
+	require.Equal(t, 1, attempts, "no further attempt must be made once the push is aborted")
+}
+
+func TestDebPusherPush(t *testing.T) {
+	pkgFiles := []string{"out/deb/gitlab-runner_amd64.deb", "out/deb/gitlab-runner-helper-images.deb"}
+
+	tests := map[string]struct {
+		releases        []string
+		autopublish     bool
+		failOnUpload    int // 1-based index of the upload that fails for good, 0 for none
+		expectedError   string
+		expectedUploads int
+		expectedPublish []string // repositories a publication is created for, in order
+	}{
+		"uploads every package to every release, then publishes each repository once": {
+			releases:        []string{"debian/bookworm", "debian/trixie", "ubuntu/noble"},
+			expectedUploads: 3 * len(pkgFiles),
+			expectedPublish: []string{"runner-unstable-debian", "runner-unstable-ubuntu"},
+		},
+		"leaves publishing to a repository that autopublishes": {
+			releases:        []string{"debian/bookworm", "debian/trixie"},
+			autopublish:     true,
+			expectedUploads: 2 * len(pkgFiles),
+		},
+		"stops starting uploads once one has failed for good, and does not publish": {
+			releases:        []string{"debian/bookworm", "debian/trixie"},
+			failOnUpload:    2,
+			expectedError:   "Destination upload repository was not provided",
+			expectedUploads: 2,
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			var uploads atomic.Int32
+			var published []string
+
+			execMock := func(env map[string]string, out io.Writer, stderr io.Writer, cmd string, args ...string) (bool, error) {
+				require.Equal(t, "pulp", cmd)
+				repo := args[len(args)-1]
+				if i := slices.Index(args, "--repository"); i >= 0 {
+					repo = args[i+1]
+				}
+
+				switch strings.Join(args[:3], " ") {
+				case "deb content upload":
+					require.Contains(t, []string{"runner-unstable-debian", "runner-unstable-ubuntu"}, repo)
+					if int(uploads.Add(1)) == tt.failOnUpload {
+						_, _ = io.WriteString(stderr, `Error: {"non_field_errors":["Destination upload repository was not provided."]}`)
+						return false, fmt.Errorf("exit status 1")
+					}
+				case "deb repository show":
+					require.EqualValues(t, tt.expectedUploads, uploads.Load(), "publishing must wait for all uploads")
+					fmt.Fprintf(out, `{"name": %q, "autopublish": %t}`, repo, tt.autopublish)
+				case "deb publication create":
+					published = append(published, repo)
+				default:
+					require.Failf(t, "unexpected command", "pulp %s", strings.Join(args, " "))
+				}
+				return true, nil
 			}
 
-			// Create retryCommand with mocked exec
-			cmd := newRetryCommand("test-cmd", []string{"arg1", "arg2"}, tt.retryableErrs, io.Discard, execMock)
-			// make it a bit faster
-			cmd.backoff = backoff.Backoff{Min: 10 * time.Millisecond, Max: 50 * time.Millisecond}
+			pusher := &debPusher{
+				basePusher: basePusher{
+					branch:      "unstable",
+					concurrency: 1,
+					exec:        execMock,
+				},
+			}
 
-			// Run the command
-			err := cmd.run()
+			err := pusher.Push(tt.releases, pkgFiles)
 
-			// Verify results
-			if tt.expectedError {
-				require.Error(t, err)
-				if tt.errorContains != "" {
-					require.Contains(t, err.Error(), tt.errorContains)
-				}
+			if tt.expectedError != "" {
+				require.ErrorContains(t, err, tt.expectedError)
 			} else {
 				require.NoError(t, err)
 			}
-
-			require.Equal(t, tt.expectedAttempt, attempt, "expected %d attempts, got %d", tt.expectedAttempt, attempt)
+			require.EqualValues(t, tt.expectedUploads, uploads.Load())
+			require.Equal(t, tt.expectedPublish, published)
 		})
 	}
 }
@@ -365,6 +575,7 @@ func TestRpmPusherPush(t *testing.T) {
 		pkgFiles      []string
 		expectedError bool
 		errorContains string
+		expectedLinks int
 	}{
 		"successful push with helper images": {
 			releases: []string{"fedora/43"},
@@ -373,6 +584,8 @@ func TestRpmPusherPush(t *testing.T) {
 				"out/rpm/gitlab-runner-helper-images.rpm",
 			},
 			expectedError: false,
+			// the runner package is linked for its own arch, the helper images package for every arch
+			expectedLinks: 1 + 2,
 		},
 		"successful push without helper images": {
 			releases: []string{"fedora/43", "fedora/44"},
@@ -380,6 +593,7 @@ func TestRpmPusherPush(t *testing.T) {
 				"out/rpm/gitlab-runner_18.8.0_x86_64.rpm",
 			},
 			expectedError: false,
+			expectedLinks: 2,
 		},
 	}
 
@@ -387,12 +601,7 @@ func TestRpmPusherPush(t *testing.T) {
 		t.Run(tn, func(t *testing.T) {
 			// Track which package files are being processed
 			var lastPkgFile string
-
-			// Create mock for run function
-			runMock := func(cmd string, args ...string) error {
-				// Mock successful execution for pulp commands
-				return nil
-			}
+			var links atomic.Int32
 
 			// Create mock for exec function
 			execMock := func(env map[string]string, out io.Writer, stderr io.Writer, cmd string, args ...string) (bool, error) {
@@ -437,6 +646,12 @@ Description : GitLab Runner
 					return true, nil
 				}
 
+				// Detect pulp rpm repository content modify command, linking the package to a repo
+				if cmd == "pulp" && len(args) >= 5 && args[0] == rpm && args[1] == "repository" && args[3] == "modify" {
+					links.Add(1)
+					return true, nil
+				}
+
 				return true, nil
 			}
 
@@ -446,14 +661,13 @@ Description : GitLab Runner
 					dryrun:      false,
 					branch:      "main",
 					concurrency: 1,
-					run:         runMock,
 					exec:        execMock,
 				},
 				archs: []string{"x86_64", "aarch64"},
 			}
 
 			// Call Push method
-			err := pusher.Push(t.Context(), tt.releases, tt.pkgFiles)
+			err := pusher.Push(tt.releases, tt.pkgFiles)
 
 			// Verify results
 			if tt.expectedError {
@@ -464,162 +678,7 @@ Description : GitLab Runner
 			} else {
 				require.NoError(t, err)
 			}
+			require.EqualValues(t, tt.expectedLinks, links.Load())
 		})
 	}
-}
-
-type fakeContentCreator struct {
-	mu       sync.Mutex
-	calls    []fakeContentCall
-	existing map[string]string // "<package>|<release_component>" -> href of an already existing link
-}
-
-type fakeContentCall struct {
-	path string
-	body map[string]string
-}
-
-func (f *fakeContentCreator) createContent(_ context.Context, path string, body any) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	b := body.(map[string]string)
-	f.calls = append(f.calls, fakeContentCall{path: path, body: b})
-	switch path {
-	case debReleaseArchitecturesPath:
-		return "/arch/" + b["distribution"] + "/" + b["architecture"] + "/", nil
-	case debPackageReleaseCompsPath:
-		return "/prc/" + strings.TrimPrefix(b["release_component"], "/rc/") + strings.TrimPrefix(b["package"], "/pkg"), nil
-	}
-	return "", fmt.Errorf("unexpected path %s", path)
-}
-
-func (f *fakeContentCreator) findContent(_ context.Context, path string, query map[string]string) (string, error) {
-	if path != debPackageReleaseCompsPath {
-		return "", fmt.Errorf("unexpected lookup path %s", path)
-	}
-	return f.existing[query["package"]+"|"+query["release_component"]], nil
-}
-
-func TestDebPusherPush(t *testing.T) {
-	releases := []string{"ubuntu/jammy", "ubuntu/noble", "debian/bookworm"}
-	pkgFiles := []string{
-		"out/deb/gitlab-runner_amd64.deb",
-		"out/deb/gitlab-runner_arm64.deb",
-		"out/deb/gitlab-runner-helper-images.deb",
-	}
-	archOf := map[string]string{
-		"out/deb/gitlab-runner_amd64.deb":         "amd64",
-		"out/deb/gitlab-runner_arm64.deb":         "arm64",
-		"out/deb/gitlab-runner-helper-images.deb": "all",
-	}
-
-	var (
-		mu       sync.Mutex
-		uploads  []string
-		modified = map[string][]string{} // repo -> hrefs added
-	)
-
-	// The mocks run on pool goroutines, so they use assert: require would call FailNow off the test goroutine.
-	execMock := func(_ map[string]string, out io.Writer, _ io.Writer, cmd string, args ...string) (bool, error) {
-		if !assert.Equal(t, "pulp", cmd) {
-			return false, fmt.Errorf("unexpected command %s", cmd)
-		}
-		switch {
-		case len(args) >= 3 && args[0] == deb && args[1] == "content" && args[2] == "upload":
-			assert.NotContains(t, args, "--repository", "upload must not touch the repository")
-			file := args[slices.Index(args, "--file")+1]
-			mu.Lock()
-			uploads = append(uploads, file)
-			mu.Unlock()
-			fmt.Fprintf(out, `{"pulp_href": "/pkg/%s/", "architecture": "%s", "package": "x"}`, filepath.Base(file), archOf[file])
-		case len(args) >= 5 && args[0] == deb && args[1] == "content" && args[2] == "-t" && args[3] == "release_component" && args[4] == "create":
-			fmt.Fprintf(out, `{"pulp_href": "/rc/%s/", "component": "main"}`, args[slices.Index(args, "--distribution")+1])
-		default:
-			return false, fmt.Errorf("unexpected exec: %v", args)
-		}
-		return true, nil
-	}
-
-	runMock := func(cmd string, args ...string) error {
-		if !assert.Equal(t, "pulp", cmd) || !assert.Equal(t, []string{deb, "repository", "content", "modify"}, args[:4]) {
-			return fmt.Errorf("unexpected command %s %v", cmd, args)
-		}
-		repo := args[slices.Index(args, "--repository")+1]
-		content, err := os.ReadFile(strings.TrimPrefix(args[slices.Index(args, "--add-content")+1], "@"))
-		if err != nil {
-			return err
-		}
-		var units []contentUnit
-		if err := json.Unmarshal(content, &units); err != nil {
-			return err
-		}
-		mu.Lock()
-		modified[repo] = lo.Map(units, func(u contentUnit, _ int) string { return u.PulpHref })
-		mu.Unlock()
-		return nil
-	}
-
-	api := &fakeContentCreator{existing: map[string]string{
-		"/pkg/gitlab-runner_amd64.deb/|/rc/jammy/": "/prc/existing/",
-	}}
-	pusher := &debPusher{
-		basePusher: basePusher{branch: "unstable", concurrency: 3, run: runMock, exec: execMock},
-		api:        api,
-	}
-
-	require.NoError(t, pusher.Push(t.Context(), releases, pkgFiles))
-
-	require.ElementsMatch(t, pkgFiles, uploads, "each package is uploaded exactly once")
-
-	require.ElementsMatch(t, []string{
-		"/pkg/gitlab-runner_amd64.deb/", "/pkg/gitlab-runner_arm64.deb/", "/pkg/gitlab-runner-helper-images.deb/",
-		"/rc/jammy/", "/rc/noble/",
-		"/arch/jammy/all/", "/arch/jammy/amd64/", "/arch/jammy/arm64/",
-		"/arch/noble/all/", "/arch/noble/amd64/", "/arch/noble/arm64/",
-		"/prc/existing/", "/prc/jammy//gitlab-runner_arm64.deb/", "/prc/jammy//gitlab-runner-helper-images.deb/",
-		"/prc/noble//gitlab-runner_amd64.deb/", "/prc/noble//gitlab-runner_arm64.deb/", "/prc/noble//gitlab-runner-helper-images.deb/",
-	}, modified["runner-unstable-ubuntu"])
-
-	require.ElementsMatch(t, []string{
-		"/pkg/gitlab-runner_amd64.deb/", "/pkg/gitlab-runner_arm64.deb/", "/pkg/gitlab-runner-helper-images.deb/",
-		"/rc/bookworm/",
-		"/arch/bookworm/all/", "/arch/bookworm/amd64/", "/arch/bookworm/arm64/",
-		"/prc/bookworm//gitlab-runner_amd64.deb/", "/prc/bookworm//gitlab-runner_arm64.deb/", "/prc/bookworm//gitlab-runner-helper-images.deb/",
-	}, modified["runner-unstable-debian"])
-
-	require.Len(t, modified, 2, "one modify per repository")
-	require.Len(t, api.calls, 3*3+3*3-1, "one release_architecture per release/arch and one link per release/package, minus the existing link")
-}
-
-func TestDebPusherPushUploadFailure(t *testing.T) {
-	execMock := func(_ map[string]string, _ io.Writer, stderr io.Writer, _ string, _ ...string) (bool, error) {
-		fmt.Fprint(stderr, "boom")
-		return false, fmt.Errorf("exit status 1")
-	}
-	runCalled := false
-	runMock := func(string, ...string) error { runCalled = true; return nil }
-
-	pusher := &debPusher{
-		basePusher: basePusher{branch: "unstable", concurrency: 1, run: runMock, exec: execMock},
-		api:        &fakeContentCreator{},
-	}
-	err := pusher.Push(t.Context(), []string{"ubuntu/jammy"}, []string{"out/deb/gitlab-runner_amd64.deb"})
-	require.ErrorContains(t, err, "uploading out/deb/gitlab-runner_amd64.deb")
-	require.False(t, runCalled, "repository must not be modified when an upload fails")
-}
-
-func TestDebPusherPushDryRun(t *testing.T) {
-	pusher := &debPusher{
-		basePusher: basePusher{
-			dryrun:      true,
-			branch:      "unstable",
-			concurrency: 1,
-			run:         func(string, ...string) error { t.Error("run must not be called in dry run"); return nil },
-			exec: func(map[string]string, io.Writer, io.Writer, string, ...string) (bool, error) {
-				t.Error("exec must not be called in dry run")
-				return false, nil
-			},
-		},
-	}
-	require.NoError(t, pusher.Push(t.Context(), []string{"ubuntu/jammy", "debian/bookworm"}, []string{"out/deb/gitlab-runner_amd64.deb"}))
 }

@@ -15,15 +15,9 @@ const (
 	ShellSh         = "sh"
 )
 
-var bashFallbackPaths = []string{
-	"/usr/local/bin/bash",
-	"/usr/bin/bash",
-	"/bin/bash",
-	"/usr/local/bin/sh",
-	"/usr/bin/sh",
-	"/bin/sh",
-	"/busybox/sh",
-}
+// shellSearchDirs are the directories searched by absolute path when PATH has
+// no shell. They match the directories probed by shells.BashDetectShellScript.
+var shellSearchDirs = []string{"/usr/local/bin", "/usr/bin", "/bin", "/busybox"}
 
 // Builder constructs shell scripts from a list of command lines,
 // wrapping them with error handling, tracing, and optional
@@ -40,11 +34,15 @@ type Builder struct {
 	// closed via `< /dev/null` to suppress the script-body leak on
 	// cancellation (see issue 39005).
 	UseLegacyBashEval bool
+
+	// LookPath resolves a shell name to a path. It defaults to
+	// exec.LookPath.
+	LookPath func(string) (string, error)
 }
 
 // New creates a Builder for the given step name and shell.
 func New(stepName, shell string) *Builder {
-	return &Builder{stepName: stepName, shell: shell}
+	return &Builder{stepName: stepName, shell: shell, LookPath: exec.LookPath}
 }
 
 // Build renders the script lines into a complete shell script.
@@ -75,7 +73,7 @@ func (b *Builder) Build(lines []string) string {
 // the header. That is safe there because an assignment, unlike bash's "(exit N)",
 // is not a command that can fail and so cannot trip $ErrorActionPreference.
 func (b *Builder) buildBashScript(lines []string) string {
-	shPath, err := shellPath(b.shell)
+	shPath, err := resolveShell(b.shell, b.LookPath)
 	if err != nil {
 		shPath = "/bin/sh"
 	}
@@ -93,6 +91,8 @@ func (b *Builder) buildBashScript(lines []string) string {
 			continue
 		}
 
+		lineCheck := exitCodeCheckSuffix(line, checkErr)
+
 		firstLine, _, multiline := strings.Cut(line, "\n")
 		if multiline && b.ScriptSections {
 			sectionName := fmt.Sprintf("%s_%d", b.stepName, i)
@@ -105,7 +105,7 @@ func (b *Builder) buildBashScript(lines []string) string {
 				`printf "section_end:%%s:%s\r\033[0K" "$(date +%%s)"`,
 				sectionName,
 			) + "\n")
-			body.WriteString(line + checkErr + "\n")
+			body.WriteString(line + lineCheck + "\n")
 			continue
 		}
 
@@ -115,7 +115,7 @@ func (b *Builder) buildBashScript(lines []string) string {
 			body.WriteString("echo " + shellEscape("\033[32;1m$ "+line+"\033[0m") + "\n")
 		}
 
-		body.WriteString(line + checkErr + "\n")
+		body.WriteString(line + lineCheck + "\n")
 	}
 
 	var buf strings.Builder
@@ -142,8 +142,46 @@ func (b *Builder) buildBashScript(lines []string) string {
 	return buf.String()
 }
 
+// exitCodeCheckSuffix returns the post-command exit-code check for lines that may
+// carry it, and "" for lines that must not (see exitCodeCheckApplies). The check
+// reads $? as the result of the line it follows, so it is appended per line rather
+// than unconditionally. See https://gitlab.com/gitlab-org/gitlab-runner/-/work_items/39634.
+func exitCodeCheckSuffix(line, checkErr string) string {
+	if !exitCodeCheckApplies(line) {
+		return ""
+	}
+	return checkErr
+}
+
+// exitCodeCheckApplies reports whether the post-command exit-code check may be
+// appended after line. The check reads $? from the last line of a multi-line
+// item, so that line decides. It must not follow a bare "else" (where $? still
+// holds the failed if-condition's status), a negated command "! cmd" (where $?
+// is non-zero when cmd succeeds), "fi" or "done" (where $? is the status of the
+// last body command, which may be such a negation), nor "until ...; do" (where
+// $? is the failed condition's status). Failures that "set -o errexit" ignores,
+// such as "false && true", must still abort: that is the purpose of the check.
+// After "then" and "while ...; do", $? is 0, because the body runs only when
+// the condition succeeded.
+// See https://gitlab.com/gitlab-org/gitlab-runner/-/work_items/39634.
+func exitCodeCheckApplies(line string) bool {
+	fields := strings.Fields(line[strings.LastIndexByte(line, '\n')+1:])
+	if len(fields) == 0 {
+		return true
+	}
+	switch fields[0] {
+	case "!", "fi", "done":
+		return false
+	case "until":
+		return fields[len(fields)-1] != "do"
+	case "else":
+		return len(fields) > 1 && !strings.HasPrefix(fields[1], "#")
+	}
+	return true
+}
+
 func (b *Builder) buildPwshScript(lines []string) string {
-	shPath, err := shellPath(b.shell)
+	shPath, err := b.LookPath(b.shell)
 	if err != nil {
 		shPath = b.shell
 	}
@@ -211,29 +249,35 @@ func (b *Builder) buildPwshScript(lines []string) string {
 
 // --- shell resolution ---
 
-func resolveBash() (string, error) {
-	for _, name := range []string{ShellBash, ShellSh} {
-		if p, err := exec.LookPath(name); err == nil {
+// resolveShell returns the absolute path of the POSIX shell to run. "sh" only
+// matches sh. Any other value, including an unknown one, prefers bash and
+// falls back to sh. PATH is searched first, then shellSearchDirs.
+func resolveShell(name string, lookPath func(string) (string, error)) (string, error) {
+	names := []string{ShellBash, ShellSh}
+	if name == ShellSh {
+		names = []string{ShellSh}
+	}
+
+	for _, n := range names {
+		if p, err := lookPath(n); err == nil {
 			return p, nil
 		}
 	}
 
-	for _, p := range bashFallbackPaths {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p, nil
+	for _, n := range names {
+		for _, dir := range shellSearchDirs {
+			if p := dir + "/" + n; isExecutableFile(p) {
+				return p, nil
+			}
 		}
 	}
 
 	return "", fmt.Errorf("shell not found")
 }
 
-func shellPath(name string) (string, error) {
-	switch name {
-	case ShellPwsh, ShellPowershell:
-		return exec.LookPath(name)
-	default:
-		return resolveBash()
-	}
+func isExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }
 
 // --- string escaping ---

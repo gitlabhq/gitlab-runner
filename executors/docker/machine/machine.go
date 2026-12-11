@@ -17,6 +17,7 @@ import (
 var (
 	_ terminal.InteractiveTerminal = (*machineExecutor)(nil)
 	_ steps.Connector              = (*machineExecutor)(nil)
+	_ common.ContextSetter         = (*machineExecutor)(nil)
 )
 
 const (
@@ -72,7 +73,7 @@ func (e *machineExecutor) Prepare(options common.ExecutorPrepareOptions) (err er
 
 	// Use the machine
 	e.SetCurrentStage(DockerMachineExecutorStageUseMachine)
-	e.config, e.data, err = e.provider.Use(options.Config, options.Build.ExecutorData)
+	e.config, e.data, err = e.provider.Use(options.Context, options.Config, options.Build.ExecutorData)
 	if err != nil {
 		return err
 	}
@@ -184,6 +185,18 @@ func (e *machineExecutor) TerminalConnect() (terminal.Conn, error) {
 	}
 
 	return nil, errors.New("executor does not have terminal")
+}
+
+// SetContext forwards the build context to the wrapped executor so the
+// prepare timeout does not bound stages after preparation.
+func (e *machineExecutor) SetContext(ctx context.Context) {
+	if e.executor == nil {
+		return
+	}
+
+	if cs, ok := e.executor.(common.ContextSetter); ok {
+		cs.SetContext(ctx)
+	}
 }
 
 func NewProvider(dockerProvider common.ExecutorProvider) common.ExecutorProvider {

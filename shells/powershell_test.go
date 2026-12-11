@@ -3,9 +3,13 @@
 package shells
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -162,14 +166,12 @@ func TestPowershell_psSingleQuote(t *testing.T) {
 }
 
 func TestPowershell_CommandEscapesUnicodeQuotes(t *testing.T) {
-	payload := "x\u2019;New-Item(\"/tmp/pwned\");#"
-
 	writer := &PsWriter{Shell: SNPowershell, EOL: "\r\n"}
-	writer.Command("git", "fetch", payload)
+	writer.Command("git", "fetch", "a\u2019b")
 	out := writer.String()
 
-	assert.Contains(t, out, "& \"git\" 'fetch' 'x\u2019\u2019;New-Item(\"/tmp/pwned\");#'")
-	assert.NotContains(t, out, "'x\u2019;")
+	assert.Contains(t, out, "& \"git\" 'fetch' 'a\u2019\u2019b'")
+	assert.NotContains(t, out, "'a\u2019b'")
 }
 
 func TestPowershell_MkTmpDirOnUNCShare(t *testing.T) {
@@ -182,6 +184,118 @@ func TestPowershell_MkTmpDirOnUNCShare(t *testing.T) {
 	}
 
 	assert.Equal(t, expected, writer.String())
+}
+
+func TestPowershell_TmpFileWithWindowsBuildDir(t *testing.T) {
+	tests := map[string]struct {
+		buildsDir string
+		want      string
+	}{
+		"drive with backslashes":     {buildsDir: `C:\Users\jenkins\builds`, want: "C:/Users/jenkins/builds/group/project.tmp/gitlab_runner_env"},
+		"drive with forward slashes": {buildsDir: "C:/Users/jenkins/builds", want: "C:/Users/jenkins/builds/group/project.tmp/gitlab_runner_env"},
+		"lowercase drive":            {buildsDir: `d:\builds`, want: "d:/builds/group/project.tmp/gitlab_runner_env"},
+		"UNC share":                  {buildsDir: `\\server\share\builds`, want: "//server/share/builds/group/project.tmp/gitlab_runner_env"},
+		"relative":                   {buildsDir: "builds", want: "$CurrentDirectory/builds/group/project.tmp/gitlab_runner_env"},
+		"drive relative":             {buildsDir: "C:builds", want: "$CurrentDirectory/C:builds/group/project.tmp/gitlab_runner_env"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			// The same BuildDir that Build.StartBuild sets from builds_dir.
+			build := &common.Build{BuildDir: path.Join(tc.buildsDir, "group/project")}
+			writer := &PsWriter{TemporaryPath: build.TmpProjectDir(), EOL: "\n"}
+
+			assert.Equal(t, filepath.FromSlash(tc.want), writer.TmpFile("gitlab_runner_env"))
+		})
+	}
+}
+
+func TestPowershell_GenerateScriptWithWindowsBuildsDir(t *testing.T) {
+	if runtime.GOOS == OSWindows {
+		t.Skip("filepath.IsAbs recognizes Windows paths on a Windows host")
+	}
+
+	// A path that was made relative to $CurrentDirectory, or a temporary file
+	// path on a UNC share that lost one of its two leading separators.
+	brokenPath := regexp.MustCompile(`\$CurrentDirectory[\\/]+([a-zA-Z]:|server)|(^|[^/\\])/server/share/builds/group/project\.tmp`)
+
+	for _, shell := range []string{SNPwsh, SNPowershell} {
+		for name, tc := range map[string]struct{ buildsDir, wantTmpDir string }{
+			"drive": {buildsDir: `C:\Users\jenkins\builds`, wantTmpDir: `"C:/Users/jenkins/builds/group/project.tmp/`},
+			"UNC":   {buildsDir: `\\server\share\builds`, wantTmpDir: `"//server/share/builds/group/project.tmp/`},
+		} {
+			t.Run(shell+" "+name, func(t *testing.T) {
+				build := &common.Build{
+					Job: spec.Job{
+						GitInfo:   spec.GitInfo{Sha: "1234567890abcdef", RepoURL: "https://example.com/group/project.git"},
+						Variables: spec.Variables{{Key: "FILE_VAR", Value: "content", File: true}},
+						Steps: spec.Steps{
+							{Name: spec.StepNameScript, Script: spec.StepScript{"echo script"}},
+							{Name: spec.StepNameAfterScript, Script: spec.StepScript{"echo after_script"}},
+						},
+					},
+					BuildDir: path.Join(tc.buildsDir, "group/project"),
+					CacheDir: path.Join(tc.buildsDir, "cache"),
+					Runner: &common.RunnerConfig{
+						RunnerSettings: common.RunnerSettings{Executor: "virtualbox", Shell: shell},
+					},
+				}
+				info := common.ShellScriptInfo{Shell: shell, Build: build}
+
+				var all strings.Builder
+				for _, stage := range build.BuildStages() {
+					script, err := common.GetShell(shell).GenerateScript(t.Context(), stage, info)
+					if errors.Is(err, common.ErrSkipBuildStage) {
+						continue
+					}
+					require.NoError(t, err, stage)
+					assert.NotRegexp(t, brokenPath, script, stage)
+					all.WriteString(script)
+				}
+
+				assert.Contains(t, all.String(), tc.wantTmpDir)
+			})
+		}
+	}
+}
+
+func TestPowershell_isAbsPath(t *testing.T) {
+	tests := map[string]struct {
+		dir           string
+		want          bool
+		skipOnWindows bool
+	}{
+		"windows drive, forward slashes":   {dir: "C:/builds", want: true},
+		"windows drive, backslashes":       {dir: `C:\builds`, want: true},
+		"windows drive root":               {dir: "c:/", want: true},
+		"windows drive root, backslash":    {dir: `C:\`, want: true},
+		"windows UNC":                      {dir: `\\server\share`, want: true},
+		"windows UNC, forward slashes":     {dir: "//server/share", want: true},
+		"windows named pipe":               {dir: `\\.\pipe\name`, want: true},
+		"windows long path prefix":         {dir: `\\?\C:\builds`, want: true},
+		"windows drive relative":           {dir: "C:builds", want: false},
+		"windows drive only":               {dir: "C:", want: false},
+		"two separators only":              {dir: `\\`, want: false, skipOnWindows: true},
+		"three separators":                 {dir: `\\\builds`, want: false, skipOnWindows: true},
+		"digit before colon":               {dir: "1:/builds", want: false, skipOnWindows: true},
+		"non-ASCII letter before colon":    {dir: "Ä:/builds", want: false},
+		"leading space before drive":       {dir: " C:/builds", want: false},
+		"drive after a relative directory": {dir: "builds/C:/project", want: false},
+		"unix absolute":                    {dir: "/builds", want: runtime.GOOS != OSWindows},
+		"unix relative":                    {dir: "builds/project", want: false},
+		"unix relative, colon in name":     {dir: "a:b/builds", want: false},
+		"empty":                            {dir: "", want: false},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			if tc.skipOnWindows && runtime.GOOS == OSWindows {
+				t.Skip("filepath.IsAbs decides this case on a Windows host")
+			}
+
+			assert.Equal(t, tc.want, isAbsPath(tc.dir))
+		})
+	}
 }
 
 func TestPowershell_GetName(t *testing.T) {
@@ -584,38 +698,14 @@ func TestPowershell_GenerateScript(t *testing.T) {
 		`  Remove-Item -Force "$CurrentDirectory/.tmp/.glr.gconf"` + eol +
 		`}` + eol +
 		`` + eol +
-		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/index.lock" -PathType Leaf) ) {` + eol +
-		`  Remove-Item2 -Force ".git/index.lock"` + eol +
-		`} elseif(Test-Path ".git/index.lock") {` + eol +
-		`  Remove-Item -Force ".git/index.lock"` + eol +
-		`}` + eol +
-		`` + eol +
-		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/shallow.lock" -PathType Leaf) ) {` + eol +
-		`  Remove-Item2 -Force ".git/shallow.lock"` + eol +
-		`} elseif(Test-Path ".git/shallow.lock") {` + eol +
-		`  Remove-Item -Force ".git/shallow.lock"` + eol +
-		`}` + eol +
-		`` + eol +
-		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/HEAD.lock" -PathType Leaf) ) {` + eol +
-		`  Remove-Item2 -Force ".git/HEAD.lock"` + eol +
-		`} elseif(Test-Path ".git/HEAD.lock") {` + eol +
-		`  Remove-Item -Force ".git/HEAD.lock"` + eol +
-		`}` + eol +
-		`` + eol +
 		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/hooks/post-checkout" -PathType Leaf) ) {` + eol +
 		`  Remove-Item2 -Force ".git/hooks/post-checkout"` + eol +
 		`} elseif(Test-Path ".git/hooks/post-checkout") {` + eol +
 		`  Remove-Item -Force ".git/hooks/post-checkout"` + eol +
 		`}` + eol +
 		`` + eol +
-		`if( (Get-Command -Name Remove-Item2 -Module NTFSSecurity -ErrorAction SilentlyContinue) -and (Test-Path ".git/config.lock" -PathType Leaf) ) {` + eol +
-		`  Remove-Item2 -Force ".git/config.lock"` + eol +
-		`} elseif(Test-Path ".git/config.lock") {` + eol +
-		`  Remove-Item -Force ".git/config.lock"` + eol +
-		`}` + eol +
-		`` + eol +
-		`if(Test-Path ".git/refs" -PathType Container) {` + eol +
-		`  Get-ChildItem -Path ".git/refs" -Filter "*.lock" -Recurse | ?{ -not $_.PSIsContainer } | ForEach-Object { Remove-Item -Force $_.FullName }` + eol +
+		`if(Test-Path ".git" -PathType Container) {` + eol +
+		`  Get-ChildItem -Path ".git" -Filter "*.lock" -Recurse | ?{ -not $_.PSIsContainer } | ForEach-Object { Remove-Item -Force $_.FullName }` + eol +
 		`}` + eol
 
 	cleanGitConfigs := `` +
@@ -664,13 +754,17 @@ func TestPowershell_GenerateScript(t *testing.T) {
 		`}`
 
 	clearGitCredentials := `` +
+		`${GIT_TERMINAL_PROMPT}="0"` + eol +
+		`${env:GIT_TERMINAL_PROMPT}=${GIT_TERMINAL_PROMPT}` + eol +
+		`${GCM_INTERACTIVE}="Never"` + eol +
+		`${env:GCM_INTERACTIVE}=${GCM_INTERACTIVE}` + eol +
 		`& {` + eol +
 		`  try {` + eol +
 		`    $tmpFile = Get-Item ([System.IO.Path]::GetTempFilename())` + eol +
 		`    [System.IO.File]::WriteAllText($tmpFile, 'url=https://test-hostname` + eol +
 		`username=gitlab-ci-token` + eol +
 		`')` + eol +
-		`    $CommandWithStdin = Start-Process -NoNewWindow -RedirectStandardInput $tmpFile -PassThru -Wait -FilePath 'git' -ArgumentList 'credential','reject'` + eol +
+		`    $CommandWithStdin = Start-Process -NoNewWindow -RedirectStandardInput $tmpFile -PassThru -Wait -FilePath 'git' -ArgumentList '-c','credential.interactive=never','credential','reject'` + eol +
 		`  } catch {` + eol +
 		`  } finally {` + eol +
 		`    if ($tmpFile) { Remove-Item -Force -ErrorAction SilentlyContinue -Path $tmpFile }` + eol +
@@ -702,6 +796,7 @@ func TestPowershell_GenerateScript(t *testing.T) {
 					`$ErrorActionPreference = "Stop"` + eol +
 					`echo "Running on $([Environment]::MachineName) via "Test Hostname"..."` +
 					eol +
+					strings.ReplaceAll(pwshCPUInfoScript, "\n", eol) + eol +
 					rmGitLabEnvScript +
 					eol + eol + eol +
 					"}" + eol + eol
@@ -883,6 +978,45 @@ func Test_PsWriter_isTmpFile(t *testing.T) {
 	}
 }
 
+func Test_PsWriter_VariableInWindowsTmpDir(t *testing.T) {
+	if runtime.GOOS == OSWindows {
+		t.Skip("filepath.IsAbs recognizes Windows paths on a Windows host")
+	}
+
+	tests := map[string]struct {
+		buildsDir   string
+		wantTmpFile string
+		otherPath   string
+	}{
+		"drive": {
+			buildsDir:   `C:\Users\jenkins\builds`,
+			wantTmpFile: "C:/Users/jenkins/builds/group/project.tmp/gitlab_runner_env",
+			otherPath:   "D:/Users/jenkins/builds/group/project.tmp/gitlab_runner_env",
+		},
+		"UNC": {
+			buildsDir:   `\\server\share\builds`,
+			wantTmpFile: "//server/share/builds/group/project.tmp/gitlab_runner_env",
+			otherPath:   "//other/share/builds/group/project.tmp/gitlab_runner_env",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			build := &common.Build{BuildDir: path.Join(tc.buildsDir, "group/project")}
+			writer := &PsWriter{TemporaryPath: build.TmpProjectDir(), EOL: "\n"}
+
+			tmpFile := writer.TmpFile("gitlab_runner_env")
+			require.Equal(t, tc.wantTmpFile, tmpFile)
+			assert.True(t, writer.isTmpFile(tmpFile))
+			assert.False(t, writer.isTmpFile(tc.otherPath))
+
+			writer.Variable(spec.Variable{Key: "GITLAB_ENV", Value: tmpFile})
+			assert.Contains(t, writer.String(), `${GITLAB_ENV}="`+tc.wantTmpFile+`"`)
+			assert.NotContains(t, writer.String(), "$CurrentDirectory")
+		})
+	}
+}
+
 func Test_PsWriter_cleanPath(t *testing.T) {
 	tests := map[string]struct {
 		path, wantLinux, wantWindows string
@@ -899,7 +1033,7 @@ func Test_PsWriter_cleanPath(t *testing.T) {
 		},
 		"absolute path with drive": {
 			path:        "C:/foo/bar/KEY",
-			wantLinux:   "$CurrentDirectory/C:/foo/bar/KEY",
+			wantLinux:   "C:/foo/bar/KEY",
 			wantWindows: "C:\\foo\\bar\\KEY",
 		},
 	}
@@ -941,7 +1075,7 @@ func Test_PsWriter_Variable(t *testing.T) {
 		"file var, absolute path with drive": {
 			variable:    spec.Variable{Key: "KEY", Value: "the secret", File: true},
 			writer:      PsWriter{TemporaryPath: "C:/foo/bar"},
-			wantLinux:   "$CurrentDirectory = (Resolve-Path ./).PathNew-Item -ItemType directory -Force -Path \"C:/foo/bar\" | out-null[System.IO.File]::WriteAllText(\"$CurrentDirectory/C:/foo/bar/KEY\", \"the secret\")${KEY}=\"$CurrentDirectory/C:/foo/bar/KEY\"${env:KEY}=${KEY}",
+			wantLinux:   "New-Item -ItemType directory -Force -Path \"C:/foo/bar\" | out-null[System.IO.File]::WriteAllText(\"C:/foo/bar/KEY\", \"the secret\")${KEY}=\"C:/foo/bar/KEY\"${env:KEY}=${KEY}",
 			wantWindows: "New-Item -ItemType directory -Force -Path \"C:\\foo\\bar\" | out-null[System.IO.File]::WriteAllText(\"C:\\foo\\bar\\KEY\", \"the secret\")${KEY}=\"C:\\foo\\bar\\KEY\"${env:KEY}=${KEY}",
 		},
 		"tmp file var, relative path": {
@@ -961,6 +1095,18 @@ func Test_PsWriter_Variable(t *testing.T) {
 			writer:      PsWriter{TemporaryPath: "C:/foo/bar"},
 			wantLinux:   "${KEY}=\"VALUE\"${env:KEY}=${KEY}",
 			wantWindows: "${KEY}=\"VALUE\"${env:KEY}=${KEY}",
+		},
+		"regular var with double quotation marks": {
+			variable:    spec.Variable{Key: "KEY", Value: "a“b”c„d"},
+			writer:      PsWriter{TemporaryPath: "C:/foo/bar"},
+			wantLinux:   "${KEY}=\"a`“b`”c`„d\"${env:KEY}=${KEY}",
+			wantWindows: "${KEY}=\"a`“b`”c`„d\"${env:KEY}=${KEY}",
+		},
+		"regular var with single quotation marks": {
+			variable:    spec.Variable{Key: "KEY", Value: "a‘b’c‚d‛e"},
+			writer:      PsWriter{TemporaryPath: "C:/foo/bar"},
+			wantLinux:   "${KEY}=\"a‘b’c‚d‛e\"${env:KEY}=${KEY}",
+			wantWindows: "${KEY}=\"a‘b’c‚d‛e\"${env:KEY}=${KEY}",
 		},
 		"regular var with dashes": {
 			variable:    spec.Variable{Key: "Test-Variable", Value: "value"},
@@ -1018,6 +1164,70 @@ func Test_PsWriter_Variable(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_PsWriter_Variable_EnvironmentLimit(t *testing.T) {
+	longValue := strings.Repeat("a", 32767)
+
+	for _, key := range []string{
+		"CI_COMMIT_MESSAGE",
+		"CI_COMMIT_DESCRIPTION",
+		"CI_MERGE_REQUEST_DESCRIPTION",
+		"OTHER_VARIABLE",
+	} {
+		t.Run(key+" long value", func(t *testing.T) {
+			writer := &PsWriter{TemporaryPath: "C:/builds/project.tmp"}
+			writer.Variable(spec.Variable{Key: key, Value: longValue})
+			output := writer.String()
+
+			assert.Contains(t, output, "if (([Version]$PSVersionTable.PSVersion) -lt [Version]'6.1' -and ${"+key+"}.Length -gt 32766) {")
+			assert.NotContains(t, output, "$psVer")
+			assert.NotContains(t, output, "$env:OS")
+
+			assert.Contains(t, output, key+" exceeded the environment variable length limit and was truncated")
+			assert.Contains(t, output, "[char]::IsHighSurrogate(${"+key+"}[32765])")
+			assert.Contains(t, output, "${env:"+key+"}=${"+key+"}.Substring(0, 32765)")
+			assert.Contains(t, output, "${env:"+key+"}=${"+key+"}.Substring(0, 32766)")
+		})
+	}
+
+	t.Run("short values do not generate truncation guard", func(t *testing.T) {
+		for _, key := range []string{
+			"CI_COMMIT_MESSAGE",
+			"CI_COMMIT_DESCRIPTION",
+			"CI_MERGE_REQUEST_DESCRIPTION",
+			"OTHER_VARIABLE",
+		} {
+			writer := &PsWriter{TemporaryPath: "C:/builds/project.tmp"}
+			writer.Variable(spec.Variable{Key: key, Value: "message"})
+			output := writer.String()
+
+			assert.NotContains(t, output, "32766")
+			assert.NotContains(t, output, "$PSVersionTable")
+			assert.Contains(t, output, "${env:"+key+"}=${"+key+"}")
+		}
+	})
+
+	t.Run("file variables do not generate truncation guard", func(t *testing.T) {
+		writer := &PsWriter{TemporaryPath: "C:/builds/project.tmp"}
+		writer.Variable(spec.Variable{
+			Key:   "LONG_FILE_VARIABLE",
+			Value: longValue,
+			File:  true,
+		})
+		output := writer.String()
+
+		assert.NotContains(t, output, "32766")
+		assert.NotContains(t, output, "$PSVersionTable")
+		assert.Contains(t, output, "${env:LONG_FILE_VARIABLE}=${LONG_FILE_VARIABLE}")
+	})
+
+	t.Run("other variables remain unchanged", func(t *testing.T) {
+		writer := &PsWriter{TemporaryPath: "C:/builds/project.tmp"}
+		writer.Variable(spec.Variable{Key: "OTHER_VARIABLE", Value: "value"})
+
+		assert.Equal(t, "${OTHER_VARIABLE}=\"value\"${env:OTHER_VARIABLE}=${OTHER_VARIABLE}", writer.String())
+	})
 }
 
 func Test_PsWriter_DotEnvVariables(t *testing.T) {
@@ -1243,6 +1453,86 @@ func TestPowershell_IfFileReadable(t *testing.T) {
 			writer.IfFileReadable(tc.path)
 
 			assert.Equal(t, tc.expected, writer.String())
+		})
+	}
+}
+
+// pwshCPUKeyLiteral is the registry key literal in pwshCPUInfoScript. The CPU info tests
+// point the script at fixtures by rewriting it.
+const pwshCPUKeyLiteral = `'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0'`
+
+// runPwshCPUInfoScript runs the script the way the job script does, with errors stopping
+// it, and returns the line it printed.
+func runPwshCPUInfoScript(t *testing.T, pwsh, script string) string {
+	t.Helper()
+
+	var stderr strings.Builder
+	cmd := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command",
+		`$ErrorActionPreference = "Stop"`+"\n"+script+"\n")
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	assert.Empty(t, stderr.String(), "the probe must not write to stderr")
+
+	return strings.TrimRight(string(out), "\r\n")
+}
+
+func TestPowershell_CPUInfoMessage(t *testing.T) {
+	pwsh, err := exec.LookPath(SNPwsh)
+	if err != nil {
+		t.Skip("requires pwsh")
+	}
+
+	// The test points the script at fixtures by rewriting these literals. Pointing it at a
+	// missing registry key makes it fall back to the cpuinfo fixture on Windows as well.
+	const (
+		cpuKey      = pwshCPUKeyLiteral
+		missingKey  = `'HKLM:\SOFTWARE\GitLab\gitlab-runner-test\missing'`
+		cpuinfoPath = "'/proc/cpuinfo'"
+	)
+	require.Contains(t, pwshCPUInfoScript, cpuKey)
+	require.Contains(t, pwshCPUInfoScript, cpuinfoPath)
+
+	tests := map[string]struct {
+		windowsOnly bool
+		cpuinfo     string // no cpuinfo file is created when empty
+		expected    string
+	}{
+		"model from cpuinfo": {
+			cpuinfo:  "model name\t: AMD EPYC 7B12\n",
+			expected: "Running on CPU: AMD EPYC 7B12",
+		},
+		"no registry key and no cpuinfo": {
+			expected: "Running on CPU: unknown",
+		},
+		"model from registry": {
+			windowsOnly: true,
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			if tc.windowsOnly && runtime.GOOS != OSWindows {
+				t.Skip("the registry exists only on Windows")
+			}
+
+			cpuinfo := filepath.Join(t.TempDir(), "cpuinfo")
+			if tc.cpuinfo != "" {
+				require.NoError(t, os.WriteFile(cpuinfo, []byte(tc.cpuinfo), 0o644))
+			}
+
+			script := strings.Replace(pwshCPUInfoScript, cpuinfoPath, "'"+cpuinfo+"'", 1)
+			if !tc.windowsOnly {
+				script = strings.Replace(script, cpuKey, missingKey, 1)
+			}
+
+			line := runPwshCPUInfoScript(t, pwsh, script)
+			if tc.windowsOnly {
+				assert.NotEqual(t, "Running on CPU: unknown", line)
+				assert.True(t, strings.HasPrefix(line, "Running on CPU: "), "unexpected line: %q", line)
+			} else {
+				assert.Equal(t, tc.expected, line)
+			}
 		})
 	}
 }

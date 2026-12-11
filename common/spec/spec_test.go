@@ -3,6 +3,7 @@
 package spec
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -84,4 +85,12 @@ func Test_Image_ExecutorOptions_GetUIDGID(t *testing.T) {
 			require.Equal(t, tt.expectedGID, gid)
 		})
 	}
+}
+
+func TestJob_JobScopedRunnerTokenIsNotEncoded(t *testing.T) {
+	// The custom executor writes the encoded job to the job's response file
+	encoded, err := json.Marshal(Job{ID: 1, JobScopedRunnerToken: "gljsrt-test"})
+
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "gljsrt-test")
 }

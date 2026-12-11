@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Advanced configuration
 ---
 
@@ -43,7 +43,7 @@ These settings are global. They apply to all runners.
 
 | Setting              | Description |
 |----------------------|-------------|
-| `concurrent`         | Limits how many jobs can run concurrently, across all registered runners. Each `[[runners]]` section can define its own limit, but this value sets a maximum for all of those values combined. For example, a value of `10` means no more than 10 jobs can run concurrently. `0` is forbidden. If you use this value, the runner process exits with a critical error. View how this setting works with the [Docker Machine executor](autoscale.md#limit-the-number-of-vms-created-by-the-docker-machine-executor), [Instance executor](../executors/instance.md), [Docker Autoscaler executor](../executors/docker_autoscaler.md#example-aws-autoscaling-for-1-job-per-instance), and [`runners.custom_build_dir` configuration](#the-runnerscustom_build_dir-section). |
+| `concurrent`         | Limits how many jobs can run concurrently, across all registered runners. Each `[[runners]]` section can define its own limit, but this value sets a maximum for all of those values combined. For example, a value of `10` means no more than 10 jobs can run concurrently. `0` is forbidden. If you use this value, the runner process exits with a critical error. `concurrency` is also accepted as an alias for `concurrent`. If both are specified, `concurrent` takes precedence. View how this setting works with the [Docker Machine executor](autoscale.md#limit-the-number-of-vms-created-by-the-docker-machine-executor), [Instance executor](../executors/instance.md), [Docker Autoscaler executor](../executors/docker_autoscaler.md#example-aws-autoscaling-for-1-job-per-instance), and [`runners.custom_build_dir` configuration](#the-runnerscustom_build_dir-section). |
 | `log_level`          | Defines the log level. Options are `debug`, `info`, `warn`, `error`, `fatal`, and `panic`. This setting has lower priority than the level set by the command-line arguments `--debug`, `-l`, or `--log-level`. |
 | `log_format`         | Specifies the log format. Options are `runner`, `text`, and `json`. This setting has lower priority than the format set by command-line argument `--log-format`. The default value is `runner`, which contains ANSI escape codes for coloring. |
 | `log_field_schema_version` | Sets the log field schema version. Fields standardized in this version or earlier use their standardized names. Fields standardized in a later version keep their legacy names. The default value is `0`, which keeps all legacy names. For the version of each field, see the [LabKit field table](https://gitlab.com/gitlab-org/labkit/-/blob/master/v2/fields/fields.go). |
@@ -59,13 +59,15 @@ These settings are global. They apply to all runners.
 #### Long polling issues
 
 GitLab Runner can experience long polling issues in several configuration scenarios when GitLab
-long polling is turned on through GitLab Workhorse. These range from performance bottlenecks to severe processing delays, depending on the configuration. GitLab Runner workers can get stuck in long polling requests for extended periods (matches the GitLab Workhorse configuration `-apiCiLongPollingDuration`, which defaults to 50 seconds), preventing other jobs from being processed promptly.
+long polling is turned on through GitLab Workhorse. These range from performance bottlenecks to severe processing delays, depending on the configuration. GitLab Runner workers can get stuck in long polling requests for up to the duration set in the GitLab Workhorse `-apiCiLongPollingDuration` configuration, preventing other jobs from being processed promptly.
 
 This issue is related to GitLab CI/CD long polling feature, which is controlled by
 the GitLab Workhorse `-apiCiLongPollingDuration` setting. When turned on, job requests
 can block for up to the configured duration while they wait for jobs to become available.
 
-The default GitLab Workhorse long polling configuration value is 50 seconds (turned on by default in recent GitLab versions).
+Long polling is effectively turned off by default. The GitLab Workhorse default for
+`-apiCiLongPollingDuration` is 50 nanoseconds, so job requests are effectively never held.
+These issues apply only when an administrator sets a longer duration, such as `50s`.
 
 The following are some configuration examples:
 
@@ -304,15 +306,50 @@ repeated after all requests for the other runners and their sleep periods are ca
 The `[machine]` section configures global settings for the `docker+machine` executor provider.
 These settings apply to all runners that use the `docker+machine` executor.
 
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `creation_duration_seconds_buckets` | array of floats | Histogram buckets for `gitlab_runner_autoscaling_machine_creation_duration_seconds`. Default: `[30, 37.5, 46.9, 58.6, 73.2, 91.6, 114.4, 143.1, 178.8, 223.5, 279.4, 349.2, 436.6, 545.7]`. |
+| `creation_phase_duration_seconds_buckets` | array of floats | Histogram buckets for `gitlab_runner_autoscaling_machine_creation_phase_duration_seconds`. Default: `[1, 2, 5, 10, 20, 40, 80, 160, 320, 640]`. |
+| `disable_creation_phase_metrics` | boolean | Do not record `gitlab_runner_autoscaling_machine_creation_phase_duration_seconds`. Phase durations are still logged. Default: `false`. |
+
+`gitlab_runner_autoscaling_machine_creation_phase_duration_seconds` breaks machine creation down
+by Docker Machine phase (`bootstrap`, `pre_create`, `driver_create`, `wait_running`, `wait_ssh`, `detect_os`,
+`provision`, `docker_check`). It requires the `FF_DOCKER_MACHINE_JSON_OUTPUT` [feature flag](feature-flags.md)
+and Docker Machine `0.16.2-gitlab.55` or later. With the flag enabled, the runner runs `docker-machine create`
+with `--log-format=json`, logs Docker Machine's fields under `docker_machine`, and records the phase timings.
+Without it, the runner logs Docker Machine output as plain text as before and the phase histogram has no
+samples.
+
+The `result` label is `success` or `failure` and reflects the outcome of the whole `docker-machine create`,
+not of the individual phase. When a create times out waiting for SSH, the phases that completed before it
+are recorded with `result="failure"` as well.
+
+The histograms are built when the runner starts. Changes to these settings take effect after a restart,
+not on configuration reload.
+
+Example:
+
+```toml
+[machine]
+  creation_duration_seconds_buckets = [10, 12.5, 15.6, 19.5, 24.4, 30.5, 38.1, 47.7, 59.6, 74.5, 93.1, 116.4, 145.5, 181.9, 227.4, 284.2, 355.3, 444.1, 555.1]
+```
+
 ### The `[machine.shutdown_drain]` section
 
 When the runner process shuts down, idle machines in the pool are typically left to run.
 You must clean them up externally (for example, through a `systemd` post-stop hook).
 The `shutdown_drain` section configures the runner to automatically remove idle machines during shutdown.
 
+By default the drain runs after the last job has finished. With `early = true`, it
+starts as soon as the runner stops requesting jobs. During a
+[graceful shutdown](../commands/_index.md#signals), idle machines are removed while
+the remaining jobs run, and machines released by finishing jobs are removed as well.
+Machines still in use are removed after the last job finishes, within `shutdown_timeout`.
+
 | Parameter       | Type     | Description |
 |-----------------|----------|-------------|
 | `enabled`       | boolean  | Turn on automatic removal of idle machines on shutdown. Default: `false`. |
+| `early`         | boolean  | Start removing idle machines as soon as the runner stops requesting jobs, instead of after the last job finishes. Default: `false`. |
 | `concurrency`   | integer  | Number of machines to remove concurrently. Default: `3`. |
 | `max_retries`   | integer  | Maximum retry attempts per machine. Default: `3`. |
 | `retry_backoff` | duration | Base backoff duration between retries (multiplied by attempt number). Default: `5s`. |
@@ -426,13 +463,14 @@ Each `[[runners]]` section defines one runner.
 | `tls-ca-file`                         | When using HTTPS, file that contains the certificates to verify the peer. See [Self-signed certificates or custom Certification Authorities documentation](tls-self-signed.md).                                                                                                                                                                                                                             |
 | `tls-cert-file`                       | When using HTTPS, file that contains the certificate to authenticate with the peer.                                                                                                                                                                                                                                                                                                                         |
 | `tls-key-file`                        | When using HTTPS, file that contains the private key to authenticate with the peer.                                                                                                                                                                                                                                                                                                                         |
-| `limit`                               | Limit how many jobs can be handled concurrently by this registered runner. `0` (default) means do not limit. View how this setting works with the [Docker Machine](autoscale.md#limit-the-number-of-vms-created-by-the-docker-machine-executor), [Instance](../executors/instance.md), and [Docker Autoscaler](../executors/docker_autoscaler.md#example-aws-autoscaling-for-1-job-per-instance) executors. |
+| `allow_http2`                         | When using HTTPS, enable or disable HTTP/2 for GitLab API requests. Disabled by default (`false`). Set to `true` to use HTTP/2 transport.                                                                                                                                                                                                                                     |
+| `limit`                               | Limit how many jobs can be handled concurrently by this registered runner. `0` (default) means do not limit. `concurrency` is also accepted as an alias for `limit`. If both are specified, `limit` takes precedence. View how this setting works with the [Docker Machine](autoscale.md#limit-the-number-of-vms-created-by-the-docker-machine-executor), [Instance](../executors/instance.md), and [Docker Autoscaler](../executors/docker_autoscaler.md#example-aws-autoscaling-for-1-job-per-instance) executors. |
 | `executor`                            | The environment or command processor on the host operating system that the runner uses to run a CI/CD job. For more information, see [executors](../executors/_index.md).                                                                                                                                                                                                                                   |
 | `shell`                               | Name of shell to generate the script. Default value is [platform dependent](../shells/_index.md).                                                                                                                                                                                                                                                                                                           |
 | `builds_dir`                          | Absolute path to a directory where builds are stored in the context of the selected executor. For example, locally, Docker, or SSH.                                                                                                                                                                                                                                                                         |
 | `cache_dir`                           | Absolute path to a directory where build caches are stored in context of selected executor. For example, locally, Docker, or SSH. If the `docker` executor is used, this directory needs to be included in its `volumes` parameter.                                                                                                                                                                         |
 | `environment`                         | Append or overwrite environment variables.                                                                                                                                                                                                                                                                                                                                                                  |
-| `allowed_docker_credential_helpers`   | Allowlist of Docker credential helpers that a job-supplied `DOCKER_AUTH_CONFIG` may execute on the runner host. Each helper maps to the registry glob patterns it may serve. By default, the runner executes no job-supplied helper. Applies to the Docker and Kubernetes executors. For more information, see [Restrict Docker credential helpers](#restrict-docker-credential-helpers).                   |
+| `allowed_docker_credential_helpers`   | Allowlist of Docker credential helpers that a job-supplied `DOCKER_AUTH_CONFIG` can execute on the runner host. Each helper maps to the registry glob patterns it can serve. By default, the runner runs no job-supplied helper. Applies to the Docker and Kubernetes executors. For more information, see [restrict Docker credential helpers](#restrict-docker-credential-helpers).                   |
 | `request_concurrency`                 | Limit number of concurrent requests for new jobs from GitLab. Default is `1`. For more information about how `concurrency` , `limit`, and `request_concurrency` interact to control job flow, see the [KB article on GitLab Runner concurrency tuning](https://support.gitlab.com/hc/en-us/articles/21324350882076-GitLab-Runner-Concurrency-Tuning-Understanding-request-concurrency).                     |
 | `strict_check_interval`               | Under normal operation, when a runner polls for jobs and receives a job, it immediately re-polls for jobs until the number of jobs being processed matches `concurrent` or `limit`, or until no jobs are available. When you turn on `strict_check_interval`, the runner disables this faster-than-`check_interval` re-polling loop and strictly respects `check_interval`. Default is `false`.             |
 | `output_limit`                        | Maximum build log size in kilobytes. Default is `4096` (4 MB).                                                                                                                                                                                                                                                                                                                                              |
@@ -441,14 +479,18 @@ Each `[[runners]]` section defines one runner.
 | `pre_build_script`                    | Commands to be executed on the runner before executing the job. Runs in the same shell context as `before_script`, `script`, and `post_build_script`. If `pre_build_script` fails, the remaining commands in that context are skipped, but `after_script` still runs. To insert multiple commands, use a (triple-quoted) multi-line string or `\n` character.                                               |
 | `post_build_script`                   | Commands to be executed on the runner after executing the job. Runs in the same shell context as `pre_build_script`, `before_script`, and `script`. If any of those fail, `post_build_script` is skipped. `after_script` runs in a separate shell context and is not affected by `post_build_script`. To insert multiple commands, use a (triple-quoted) multi-line string or `\n` character.               |
 | `clone_url`                           | Overwrite the URL for the GitLab instance. Used only if the runner can't connect to the GitLab URL.                                                                                                                                                                                                                                                                                                         |
+| `api_url`                             | URL the runner manager uses for GitLab API requests (job requests, job updates, log patches, token verification). Defaults to `url`. Does not affect Git clones or artifact uploads and downloads in the job. Supports environment variable expansion.                                                                                                                                                      |
+| `job_router_url`                      | (Experiment) URL of the Job Router (GitLab Relay) the runner manager requests jobs from when the `FF_USE_JOB_ROUTER` [feature flag](feature-flags.md) is enabled, for example, `grpcs://kas.example.com:8150`. The runner still asks GitLab whether the Job Router is enabled, but connects to this URL instead of the one GitLab advertises. Supports environment variable expansion.                       |
 | `debug_trace_disabled`                | Disables [debug tracing](https://docs.gitlab.com/ci/variables/variables_troubleshooting/#enable-debug-logging). When set to `true`, the debug log (trace) remains disabled even if `CI_DEBUG_TRACE` is set to `true`.                                                                                                                                                                                                                 |
 | `clean_git_config`                    | Cleans the Git configuration. For more information, see [Cleaning Git configuration](#cleaning-git-configuration).                                                                                                                                                                                                                                                                                          |
+| `use_git_packfile_uris`               | When set to `true`, the Git `fetch.uriProtocols` configuration option is set to `https`, which allows the Git client to download packfiles that the server offers as URIs, offloading part of the fetch to object storage. Defaults to `false`. This setting is a default for jobs on the runner, not an enforced policy. Jobs can still override `fetch.uriProtocols`, for example with the `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, and `GIT_CONFIG_VALUE_<n>` variables. Has no effect unless the GitLab instance serves packfile URIs and the client runs a Git version that supports them. If either condition is not met, Git falls back to a regular fetch. |
 | `referees`                            | Extra job monitoring workers that pass their results as job artifacts to GitLab.                                                                                                                                                                                                                                                                                                                            |
 | `unhealthy_requests_limit`            | The number of `unhealthy` responses to new job requests after which a runner worker is disabled.                                                                                                                                                                                                                                                                                                            |
-| `unhealthy_interval`                  | Duration that a runner worker is disabled for after it exceeds the unhealthy requests limit. Supports syntax like `3600 s`, `1 h 30 min`, and similar.                                                                                                                                                                                                                                                      |
-| `job_status_final_update_retry_limit` | The maximum number of times GitLab Runner can retry to push the final job status to the GitLab instance.                                                                                                                                                                                                                                                                                                    |
+| `unhealthy_interval`                  | Maximum duration that a runner worker is disabled after it exceeds the unhealthy requests limit. The first disable lasts 30 seconds and grows with jitter on each failed re-check, up to this value. `0` never disables the worker. Supports syntax like `3600 s` and `1 h 30 min`.                                                                                                                                                                                                                                                      |
+| `job_status_final_update_retry_limit` | The maximum number of times GitLab Runner can retry to push the final job status to the GitLab instance. If GitLab Runner cannot send the job log, it sends the final job status in a separate retry round of the same size. In the worst case, the runner retries up to twice this limit.                                                                                                                                |
 | `prepare_timeout`                     | Maximum duration allowed for the `prepare` stage (executor initialization and shell environment setup). Accepts a duration string such as `30s` or `1h30m`. If unset, zero, or greater than the job timeout, defaults to the job timeout. For more information, see [prepare stage timeout](#prepare-stage-timeout).                                                                                        |
 | `get_sources_timeout`                 | Maximum duration allowed for the `get_sources` stage (cloning or fetching the project repository, including submodules). Accepts a duration string such as `30s` or `1h30m`. If unset, zero, or greater than the job timeout, defaults to the job timeout. For more information, see [get sources timeout](#get-sources-timeout).                                                                          |
+| `runtime_environment_ttl`             | (Experiment) Maximum age of a suspended job environment, counted from when its first job was prepared. When the environment is created, the runner records its expiry on it. Suspends and resumes do not reset the expiry, and changing this value affects only environments created afterward. The runner refuses to resume an environment past its expiry, and a cleanup loop removes suspended environments a few minutes after they pass it. Accepts a duration string such as `72h`. If unset or zero, defaults to `168h` (7 days). Values above `720h` (30 days) prevent the runner from starting. Requires the `FF_SUSPENDABLE_ENVIRONMENTS` [feature flag](feature-flags.md) in the runner configuration. |
 
 Example:
 
@@ -560,6 +602,38 @@ of `http://gitlab-ci-token:s3cr3tt0k3n@192.168.1.23/namespace/project.git`.
 > [!note]
 > `clone_url` does not affect Git LFS endpoints or artifact uploads or downloads.
 
+The runner uses up to four URLs for a `[[runners]]` entry:
+
+- `url`: the GitLab instance URL. Identifies the runner, and the job uses it for
+  artifact uploads and downloads and as the fallback when `clone_url` is not set.
+- `clone_url`: used by the job for Git clone and fetch.
+- `api_url`: used by the runner manager for GitLab API requests, such as requesting jobs,
+  updating job status, sending job logs, and uploading [referee](#the-runnersreferees-section) results. Defaults to `url`. Set `api_url` when the manager
+  reaches the GitLab API through a different network path than the jobs, for example a private
+  endpoint that should not handle Git or artifact traffic.
+- `job_router_url`: used by the runner manager to request jobs through the Job Router (GitLab Relay)
+  when the `FF_USE_JOB_ROUTER` [feature flag](feature-flags.md) is enabled. By default the manager
+  connects to the address GitLab advertises. Set `job_router_url` when the manager should reach the
+  Job Router through a different network path, for example a private endpoint. GitLab still decides
+  whether the Job Router is enabled, and the job's certificate data is unaffected. The runner looks
+  for certificates for the `job_router_url` host in the
+  [certificate directory](tls-self-signed.md#supported-options-for-self-signed-certificates-targeting-the-gitlab-server),
+  as it does for the advertised address; `tls-ca-file`, `tls-cert-file`, and `tls-key-file` take
+  precedence when set. This setting is an experiment and might change or be removed in any release.
+
+The `tls-ca-file`, `tls-cert-file`, and `tls-key-file` settings apply to `url`, `api_url`, and `job_router_url`.
+When `api_url` is not set, the job receives the certificate chain of the server that answered
+the job request in `CI_SERVER_TLS_CA_FILE`, as described in
+[Git cloning](tls-self-signed.md#git-cloning). When `api_url` is set, that chain belongs to the
+`api_url` host and is not passed to the job. The job instead receives, in this order:
+
+- The contents of `tls-ca-file`, if configured. The file must then contain the certificate
+  authorities for both `url` and `api_url`.
+- The certificate for the `url` host from the [predefined certificate directory](tls-self-signed.md#supported-options-for-self-signed-certificates-targeting-the-gitlab-server),
+  for example `/etc/gitlab-runner/certs/gitlab.example.com.crt`, if present. The certificate for
+  the `api_url` host in the same directory is used by the runner manager only.
+- Nothing. The job verifies `url` against its own system certificates.
+
 #### Modify Git LFS endpoints
 
 To modify [Git LFS](https://docs.gitlab.com/topics/git/lfs/) endpoints, set `pre_get_sources_script` in one of the following files:
@@ -582,16 +656,28 @@ To modify [Git LFS](https://docs.gitlab.com/topics/git/lfs/) endpoints, set `pre
 
 ### How `unhealthy_requests_limit` and `unhealthy_interval` works
 
-When a GitLab instance is unavailable for a long time (for example, during a
-version upgrade), its runners become idle. The runners
-do not resume job processing for 30-60 minutes after
-the GitLab instance is available again.
+When the GitLab instance rejects a job request with a `403` `unhealthy_requests_limit`
+times in a row (for example, an expired token or authentication failing during a version
+upgrade), the runner worker stops requesting jobs. Running jobs are not affected.
+Connection errors do not count. The runner keeps requesting at `check_interval`
+and resumes as soon as the instance is reachable.
 
-To increase or decrease the duration that runners are idle, change the `unhealthy_interval` setting.
+The worker is disabled for 30 seconds, then sends one request. If that request
+fails, the worker is disabled again for a random duration between 30 seconds and
+twice the previous maximum, up to `unhealthy_interval`.
+A successful request enables the worker and resets the backoff. After a short
+failure the next request is 30 seconds away. After a long one the wait has grown
+towards `unhealthy_interval`, so with the default of one hour the worker resumes
+job processing at most one hour after the instance accepts requests again.
+Set `unhealthy_interval` to `0` to never disable the worker.
 
-To change runner's number of connection attempts to the GitLab server and
-receive an unhealthy sleep before becoming idle, change the `unhealthy_requests_limit` setting.
-For more information, see [How `check_interval` works](advanced-configuration.md#how-check_interval-works).
+While a worker is disabled, the `gitlab_runner_worker_healthy` metric is `0`.
+
+To change the longest time a runner can stay idle, change the `unhealthy_interval` setting.
+
+To change the number of failed requests before the worker is disabled, change the
+`unhealthy_requests_limit` setting.
+For more information, see [How `check_interval` works](#how-check_interval-works).
 
 ### Prepare stage timeout
 
@@ -702,6 +788,14 @@ authenticate but cannot provision or dispatch work, which the default liveness
 and readiness probes miss. The check runs once per process start and is not
 re-run on config reload.
 
+For `docker+machine` runners with [warm-up](#warm-up) enabled,
+`/health/ready` also waits until the warm-up pool is built. The response body
+says what the endpoint is waiting on (`boot-verify pending` or
+`warm-up: booted 61/120 (<runner>)`). The endpoint reports ready when
+`WarmupDuration` has passed even if the pool is short, so a startup probe does
+not restart the container over a slow cloud provider. Once ready, the endpoint
+does not go back to `503`.
+
 | Parameter             | Type     | Description |
 |-----------------------|----------|-------------|
 | `enabled`             | boolean  | Run the startup canary for this runner. Default: `false`. |
@@ -799,10 +893,10 @@ The following settings define the Docker container parameters. These settings ar
 | `allowed_services`                 | `["postgres:9", "redis:*", "mysql:*"]`           | Wildcard list of services that can be specified in the `.gitlab-ci.yml` file. If not present, all images are allowed (equivalent to `["**"]`). Use with the [Docker](../executors/docker.md#restrict-docker-images-and-services) or [Kubernetes](../executors/kubernetes/_index.md#restrict-docker-images-and-services) executors. |
 | `allowed_privileged_services`      |                                                  | Wildcard subset of `allowed_services` that is allowed to run in privileged mode, when `privileged` or `services_privileged` is enabled. If not present, all images are allowed (equivalent to `["**"]`). Use with the [Docker](../executors/docker.md#restrict-docker-images-and-services) executors. |
 | `cache_dir`                        |                                                  | Directory where Docker caches should be stored. This path can be absolute or relative to current working directory. See `disable_cache` for more information. |
-| `cap_add`                          | `["NET_ADMIN"]`                                  | Add additional Linux capabilities to the container. |
-| `services_cap_add`                 | `["NET_ADMIN"]`                                  | Add additional Linux capabilities to service containers. If unset (default), services use the Docker default capability set. [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7209) in GitLab Runner 19.4. |
-| `cap_drop`                         | `["DAC_OVERRIDE"]`                               | Drop additional Linux capabilities from the container. |
-| `services_cap_drop`                | `["ALL"]`                                        | Drop Linux capabilities from service containers. If unset (default), services use the Docker default capability set. [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7209) in GitLab Runner 19.4. |
+| `cap_add`                          | `["NET_ADMIN"]`                                  | Add additional Linux capabilities to the container. Has no effect when the container runs in privileged mode. See [capabilities in privileged mode](#capabilities-in-privileged-mode). |
+| `services_cap_add`                 | `["NET_ADMIN"]`                                  | Add additional Linux capabilities to service containers. If unset (default), services use the Docker default capability set. Has no effect when a service runs in privileged mode. See [capabilities in privileged mode](#capabilities-in-privileged-mode). [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7209) in GitLab Runner 19.4. |
+| `cap_drop`                         | `["DAC_OVERRIDE"]`                               | Drop additional Linux capabilities from the container. Has no effect when the container runs in privileged mode. See [capabilities in privileged mode](#capabilities-in-privileged-mode). |
+| `services_cap_drop`                | `["ALL"]`                                        | Drop Linux capabilities from service containers. If unset (default), services use the Docker default capability set. Has no effect when a service runs in privileged mode. See [capabilities in privileged mode](#capabilities-in-privileged-mode). [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7209) in GitLab Runner 19.4. |
 | `cpuset_cpus`                      | `"0,1"`                                          | The control group's `CpusetCpus`. A string. |
 | `cpuset_mems`                      | `"0,1"`                                          | The control group's `CpusetMems`. A string. |
 | `cpu_shares`                       |                                                  | Number of CPU shares used to set relative CPU usage. Default is `1024`. |
@@ -817,7 +911,7 @@ The following settings define the Docker container parameters. These settings ar
 | `gpus`                             |                                                  | GPU devices for Docker container. Uses the same format as the `docker` CLI. View details in the [Docker documentation](https://docs.docker.com/engine/containers/resource_constraints/#gpu). Requires [configuration to enable GPUs](gpus.md#docker-executor). |
 | `group_add`                        | `["docker"]`                                     | Add additional groups for the container process to run. |
 | `helper_image`                     |                                                  | (Advanced) [The default helper image](#helper-image) used to clone repositories and upload artifacts. |
-| `helper_image_flavor`              |                                                  | Sets the helper image flavor (`alpine`, `alpine3.21`, `alpine-latest`, `ubi-fips` or `ubuntu`). Defaults to `alpine`. The `alpine` flavor uses the same version as `alpine-latest`. |
+| `helper_image_flavor`              |                                                  | Sets the helper image flavor (`alpine`, `alpine-latest`, `ubi-fips` or `ubuntu`). Defaults to `alpine`. The `alpine` flavor uses the same version as `alpine-latest`. |
 | `helper_image_autoset_arch_and_os` |                                                  | Uses the underlying OS to set the Helper Image architecture and OS. |
 | `host`                             |                                                  | Custom Docker endpoint. Default is `DOCKER_HOST` environment or `unix:///var/run/docker.sock`. |
 | `hostname`                         |                                                  | Custom hostname for the Docker container. |
@@ -858,6 +952,22 @@ The following settings define the Docker container parameters. These settings ar
 | `service_memory`                   |                                                  | String value of the memory limit for a service. |
 | `service_memory_swap`              |                                                  | String value of the total memory limit for a service. |
 | `service_memory_reservation`       |                                                  | String value of the memory soft limit for a service. |
+
+### Capabilities in privileged mode
+
+Docker grants all Linux capabilities to a privileged container. The `cap_add`, `cap_drop`,
+`services_cap_add`, and `services_cap_drop` settings do not change the capabilities of a container
+that runs in privileged mode.
+
+A build container runs in privileged mode when `privileged` is `true` and the image matches
+`allowed_privileged_images`. A service container runs in privileged mode when the image matches
+`allowed_privileged_services`, and either `services_privileged` is `true`, or `services_privileged`
+is unset and `privileged` is `true`.
+
+> [!note]
+> To drop capabilities from a container, first make sure the container does not run in privileged
+> mode. For example, `services_cap_drop = ["ALL"]` does not harden a service that still runs in
+> privileged mode.
 
 ### The `[[runners.docker.services]]` section
 
@@ -1080,7 +1190,7 @@ if you add credentials for the integrated registry with the
 
 {{< history >}}
 
-- Introduced in GitLab Runner 19.4.
+- Introduced in GitLab Runner 19.4 and backported to GitLab Runner 19.3.2, 19.2.4, and 19.1.3.
 
 {{< /history >}}
 
@@ -1091,7 +1201,7 @@ with the `credHelpers` and `credsStore` keys. Configure `allowed_docker_credenti
 
 > [!warning]
 > Credential helpers execute as binaries on the host where the runner manager runs, not in the
-> job environment. The credentials they return come from that host's identity, for example a
+> job environment. The credentials they return come from that host's identity, for example, a
 > cloud instance profile. A job that could execute any `docker-credential-*` binary on the runner
 > manager for any registry could pull images with that identity. On shared runners, every job
 > the runner executes would gain that access.
@@ -1120,13 +1230,14 @@ helpers for specific registries:
   [`doublestar` glob syntax](https://github.com/bmatcuk/doublestar#patterns). The runner matches
   them against the registry key the job specifies in `credHelpers`, or the server URL a
   `credsStore` lists, not against the image name. Before matching, the runner normalizes that name:
+
   - For a name with an `http://` or `https://` scheme, the runner keeps only the host and port, in
     lowercase. The runner maps the Docker Hub host `index.docker.io` to `docker.io`. For example,
     `https://index.docker.io/v1/` becomes `docker.io`, and `https://registry.example.com:5000/v1/`
     becomes `registry.example.com:5000`.
   - Otherwise, the runner removes a trailing `/` and any image tag, and converts the hostname to
-    lowercase. The path keeps its case, for example `registry.example.com:5000` or
-    `registry.example.com/my/repository`.
+    lowercase. The path keeps its case. For example, `Registry.Example.com:5000/My/Repository:v1`
+    becomes `registry.example.com:5000/My/Repository`.
 
   The runner converts only the hostname of a pattern to lowercase and matches the rest as written.
   Write patterns in the normalized form without a scheme or trailing `/`. For Docker Hub, use
@@ -1136,13 +1247,19 @@ helpers for specific registries:
   Use `"**"` to match any registry. When the runner skips a helper, the warning in the job log
   shows the normalized name to add.
 
+  To match a registry that is an IPv6 literal, escape the square brackets. The glob syntax reads
+  `[` and `]` as a character class, so an unescaped IPv6 address matches no registry. Use a TOML
+  literal string, because a TOML basic string rejects the `\[` escape. For example, use
+  `'\[2001:db8::1\]:5000'`, not `"[2001:db8::1]:5000"`.
+
 If a `DOCKER_AUTH_CONFIG` references a credential helper that is not listed, the runner skips
 that entry and logs a warning in the job log. The same applies to a listed helper used for a
 registry that matches none of the helper's patterns. If an unlisted helper's binary is not
 installed on the runner host, the skip is logged only at debug level. Other credentials in the
 same `DOCKER_AUTH_CONFIG`, such as statically defined `auths` or permitted helpers, are still
-used. A job fails only if an image it pulls requires a credential that was skipped. For a
-`credsStore`, the helper must be listed. The runner asks the helper to list the registries it
+used. A job fails only if an image it pulls requires a credential that was skipped.
+
+For a `credsStore`, the helper must be listed. The runner asks the helper to list the registries it
 holds, then requests the secret only for registries that match the helper's patterns. Secrets
 for other registries are never retrieved.
 
@@ -1236,8 +1353,9 @@ The following parameters define the SSH connection.
 | `port`                             | Port. Default is `22`. |
 | `user`                             | Username.   |
 | `password`                         | Password.   |
-| `identity_file`                    | File path to SSH private key (`id_rsa`, `id_dsa`, or `id_edcsa`). The file must be stored unencrypted. |
-| `disable_strict_host_key_checking` | This value determines if the runner should use strict host key checking. Default is `true`. In GitLab 15.0, the default value, or the value if it's not specified, is `false`. |
+| `identity_file`                    | File path to SSH private key (`id_rsa`, `id_ecdsa`, or `id_ed25519`). DSA keys (`id_dsa`) and SSH servers that offer only an `ssh-dss` host key are no longer supported. The file must be stored unencrypted. |
+| `disable_strict_host_key_checking` | If `true`, the runner does not check the host key of the remote server. Default is `false`. For more information, see [configure strict host key checking](../executors/ssh.md#configure-strict-host-key-checking). |
+| `known_hosts_file`                 | Path to the `known_hosts` file that the runner uses to check the host key of the remote server. Default is `.ssh/known_hosts` in the home directory of the user that runs GitLab Runner. |
 
 Example:
 
@@ -1268,13 +1386,19 @@ The following parameters define the Docker Machine-based autoscaling feature. Fo
 | `OffPeakIdleTime`                 | Deprecated: Like `IdleTime`, but for _Off Peak_ time periods. |
 | `MaxBuilds`                       | Maximum job (build) count before machine is removed. |
 | `HeartbeatInterval`               | How often to refresh a provider-side liveness label (`runner_manager_heartbeat`) on each tracked machine (duration, for example `"30m"`), so external cleanup can tell tracked machines from orphaned ones. Requires a Docker Machine driver that supports label updates (currently `google`). Default is `0` (disabled). |
+| `WarmupIdleFraction`              | Experiment. Fraction of `IdleCount` to build as the idle target during warm-up, regardless of how many machines are in use. Follows the active `[[runners.machine.autoscaling]]` period. Must be a float between `0` and `1`. Default is `0.0` (warm-up disabled). See [warm-up](#warm-up). |
+| `WarmupDuration`                  | Experiment. How long warm-up lasts from the runner's first machine acquisition (duration, for example, `"10m"`). Default is `10m`. You should not need to set this. |
+| `WarmupReadyFraction`             | Experiment. Fraction of the warm-up idle target (`WarmupIdleFraction × IdleCount`), not of `IdleCount`, that must be booted before `/health/ready` reports ready. Must be a float between `0` and `1`. Default is `0.8`, which `0` also selects. You should not need to set this. |
+| `RemoveWithoutStop`               | Experiment. When `true`, GitLab Runner removes machines with `docker-machine rm` without running `docker-machine stop` first. On providers whose delete operation already shuts down the instance, like Google Compute Engine, this saves one API write request for each removal. Default is `false`. |
 | `MachineName`                     | Name of the machine. It **must** contain `%s`, which is replaced with a unique machine identifier. |
 | `MachineDriver`                   | Docker Machine `driver`. View details in the [Cloud Providers Section in the Docker Machine configuration](autoscale.md#supported-cloud-providers). |
 | `MachineOptions`                  | Docker Machine options for the MachineDriver. For more information, see [Supported Cloud Providers](autoscale.md#supported-cloud-providers). For more information about all options for AWS, see the [AWS](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/aws.md) and [GCP](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/gce.md) projects in the Docker Machine repository. |
 
 ### The `[[runners.machine.autoscaling]]` sections
 
-The following parameters define the configuration available when using the [Instance](../executors/instance.md) or [Docker Autoscaler](../executors/docker_autoscaler.md#example-aws-autoscaling-for-1-job-per-instance) executor.
+The following parameters define the configuration available when using the [Docker Machine](../executors/docker_machine.md) executor.
+For the [Instance](../executors/instance.md) and [Docker Autoscaler](../executors/docker_autoscaler.md) executors, use the
+[`[[runners.autoscaler.policy]]` sections](#the-runnersautoscalerpolicy-sections) instead.
 
 | Parameter         | Description |
 |-------------------|-------------|
@@ -1315,6 +1439,113 @@ Example:
     IdleCount = 5
     IdleTime = 60
     Timezone = "UTC"
+```
+
+### Warm-up
+
+{{< details >}}
+
+- Status: Experiment
+
+{{< /details >}}
+
+With `IdleScaleFactor`, a freshly started runner manager has no machines in
+use, so its idle target is `IdleCountMin`. It only asks for more machines as
+jobs arrive. When many runner managers restart at once, for example, on a
+rolling restart of a Kubernetes deployment, all of them scale up one
+`IdleScaleFactor` step at a time while the previous pool is already gone.
+
+`WarmupIdleFraction` makes the runner manager build a fraction of `IdleCount`
+first. For `WarmupDuration` (default 10 minutes) after the runner's first
+machine acquisition:
+
+- The idle target is at least `WarmupIdleFraction * IdleCount`, using the
+  `IdleCount` of the active `[[runners.machine.autoscaling]]` period.
+- Machines are created with an in-flight cap of the warm-up target instead of
+  `MaxGrowthRate`, so the target arrives in one or two boots. The first
+  creation error during warm-up drops the cap back to `MaxGrowthRate` for
+  the rest of it. `Limit` still caps the total.
+- `/health/ready` reports ready only when `WarmupReadyFraction` (default 80%)
+  of the warm-up target is booted, whether idle or running a job, or when
+  `WarmupDuration` has passed.
+
+Ready and the idle target are separate. The runner manager reports ready as
+soon as enough machines are booted, but keeps the warm-up idle target until
+`WarmupDuration` has passed. Reaching the target or receiving the first job
+does not end warm-up. During a rolling restart, the previous runner managers
+keep taking jobs for some minutes after the new one is ready, so the new one
+has almost nothing in use. If the target dropped back to the `IdleScaleFactor`
+value at that point, it would be `IdleCountMin`, and `IdleTime` would remove
+the machines just built before the jobs arrive. After `WarmupDuration`, the
+`IdleScaleFactor` target applies again and `IdleTime` removes the surplus.
+
+Warm-up happens once per process start. A runner whose first machine
+acquisition comes more than `WarmupDuration` after the process started, for
+example one added by a configuration reload, does not warm up.
+
+```toml
+[runners.machine]
+  IdleCount = 200
+  IdleCountMin = 16
+  IdleScaleFactor = 0.9
+  MaxGrowthRate = 90
+  WarmupIdleFraction = 0.75   # build 150 machines, ready once 80% of them are booted
+```
+
+### The `[runners.machine.creation_breaker]` section
+
+`MaxGrowthRate` limits how many machines are being created at once. It limits
+how many are created per second only through the time a creation takes. A
+provider that provisions a machine in a minute is called `MaxGrowthRate` times
+per minute. A provider that rejects the request in a second is called
+`MaxGrowthRate` times per second. The rejected requests still count against
+API quotas, so a provider outage turns into a quota outage.
+
+With `enabled = true`, the runner manager stops creating machines for a runner
+when most of its recent creations failed. It waits, then lets a few probe
+creations through to find out whether the provider recovered.
+
+| Parameter       | Description |
+|-----------------|-------------|
+| `enabled`       | Stop creating machines for a while when most recent creations fail. Default is `false`. |
+| `failure_rate`  | Fraction of the counted creations that must have failed before creation stops. Must be a float between `0` and `1`. Default is `0.5`. |
+| `window`        | How far back creations are counted (duration, for example `"1m"`). Default is `1m`. |
+| `settle`        | Creations younger than this value are not counted yet (duration, for example `"5s"`). Must be shorter than `window`. Default is `5s`. |
+| `min_creations` | Creation does not stop before this many creations are counted. Default is `20`. |
+| `open_initial`  | How long creation stops the first time (duration, for example `"5s"`). Doubles each time the probes that follow all fail. Default is `5s`. |
+| `open_max`      | Longest time creation stops (duration, for example `"1m"`). Default is `1m`. |
+| `probes`        | Number of creations allowed at once after a stop. Default is `MaxGrowthRate / 10`, at least `1`. |
+
+Creations are counted by when they started, not by when they finished. A
+failed creation returns in a second while a successful one takes a minute, so
+counting them as they finish would see the failures first. Creations
+younger than `settle` are not counted. Creations older than `settle` are
+counted as failed if they failed, and as not failed otherwise, whether they
+succeeded or are still running. Creation stops once at least `min_creations`
+are counted and at least `failure_rate` of them failed.
+
+A slow creation is not a failure. If the provider accepts requests but takes
+minutes to complete them, creation does not stop, and `MaxGrowthRate` limits
+the load as before.
+
+Creation stops for `open_initial`, shortened by up to half as jitter. Then
+`probes` creations are allowed. If one succeeds, creation resumes. If all of
+them fail, creation stops for twice as long, up to `open_max`. Creations that
+were running when creation stopped do not count toward resuming or stopping
+again, whatever their outcome.
+
+Jobs that need a machine wait while creation is stopped, the same way they
+wait while `MaxGrowthRate` is exhausted. The state is exported as a metric and
+each change is logged. Disabling the breaker or changing its settings in a
+configuration reload releases the creations waiting on it and starts over
+with creation allowed.
+
+```toml
+[runners.machine]
+  IdleCount = 200
+  MaxGrowthRate = 90
+  [runners.machine.creation_breaker]
+    enabled = true   # stop after half of a minute's creations fail, 9 probes after 5s to 1m
 ```
 
 ### Environment variables in machine options
@@ -1407,7 +1638,7 @@ The following parameters configure the autoscaler feature. You can only use thes
 | `log_internal_ip`                | Specifies whether the CI/CD output logs the internal IP address of the VM. Default: `false`. Introduced in [GitLab Runner 18.1](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5519). |
 | `log_external_ip`                | Specifies whether the CI/CD output logs the external IP address of the VM. Default: `false`. Introduced in [GitLab Runner 18.1](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5519). |
 
-If the `instance_ready_command` frequently fails with idle scale rules, instances might be removed and created
+If the `instance_ready_command` frequently fails with idle scaling policies, instances might be removed and created
 faster than the runner accepts jobs. To support scale throttling, an exponential backoff was added in
 [GitLab 17.0](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/37497).
 
@@ -1471,7 +1702,7 @@ the empty values that the plugin cannot determine.
 | `protocol_port`          | The port used to establish connection based on the specified protocol. Defaults to `ssh:22`, `winrm+http:5985`, `winrm+https:5986`. |
 | `username`               | The username used to connect with. |
 | `password`               | The password used to connect with. |
-| `key_path`               | The TLS key used to connect with or dynamically provision credentials with. |
+| `key_path`               | The path to a private key file. The key is used to connect to instances over SSH, or by the plugin to dynamically provision credentials. |
 | `use_static_credentials` | Disabled automatic credential provisioning. Default: `false`. |
 | `keepalive`              | The connection keepalive duration. |
 | `timeout`                | The connection timeout duration. |
@@ -1648,7 +1879,7 @@ The `zipzstd` format uses ZIP with Zstandard compression on each file. It compre
 is faster to create on multi-core runners than `tarzstd`. Archives are slightly larger because each file is
 compressed independently. `zipzstd` caches are extracted in parallel by default. If you disable the
 `FF_USE_FASTZIP` feature flag, extraction is single-threaded. The `FF_USE_FASTZIP` feature flag is deprecated and
-is removed in GitLab Runner 19.7, after which extraction is always parallel.
+is removed in GitLab Runner 19.9, after which extraction is always parallel.
 The compression levels range from `fastest` (minimal compression for maximum speed) to `slowest` (maximum compression for smallest file size).
 The `default` level provides a balanced trade-off between compression ratio and speed.
 
@@ -1695,8 +1926,8 @@ job:
 
 ### Parallel artifact downloads (direct download)
 
-By default, when [`direct_download`](https://docs.gitlab.com/ci/jobs/job_artifacts/#download-job-artifacts)
-returns a redirect to object storage, the runner downloads artifacts with a single HTTP GET stream.
+By default, when GitLab [redirects an artifact download](https://docs.gitlab.com/ci/jobs/job_artifacts/#download-job-artifacts)
+to object storage, the runner downloads artifacts with a single HTTP GET stream.
 
 Enable the `FF_USE_PARALLEL_ARTIFACT_TRANSFER` [feature flag](feature-flags.md) to allow parallel HTTP Range GETs when the
 object storage backend supports `206 Partial Content` with a `Content-Range` total. Chunk size and concurrency are fixed
@@ -1767,19 +1998,20 @@ credentials from the environment, you can define `AWS_ACCESS_KEY_ID` and
 
 - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5751) in GitLab Runner 18.4.0.
 - Object path in distributed caches [changed](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6628) in GitLab Runner 19.0 to include a shard prefix when `FF_HASH_CACHE_KEYS` is enabled.
+- `FF_HASH_CACHE_KEYS` [enabled by default](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39561) in GitLab Runner 19.7.
 
 {{< /history >}}
 
-In GitLab Runner 18.4.0 and later, you can hash cache keys with the
-`FF_HASH_CACHE_KEYS` [feature flag](feature-flags.md).
+In GitLab Runner 19.7 and later, GitLab Runner hashes cache keys by default.
+You can control this with the `FF_HASH_CACHE_KEYS` [feature flag](feature-flags.md).
 
-When `FF_HASH_CACHE_KEYS` is turned off (default), GitLab Runner sanitizes the
+When `FF_HASH_CACHE_KEYS` is turned off, GitLab Runner sanitizes the
 cache key before using it to build the path for both the local cache file and
 the object in the storage bucket. If the sanitization changes the cache key,
 GitLab Runner logs this change. If GitLab Runner cannot sanitize the cache key,
 it also logs this, and does not use this specific cache.
 
-When you turn on this feature flag, GitLab Runner hashes the cache key (SHA-256)
+When this feature flag is turned on, GitLab Runner hashes the cache key (SHA-256)
 before using it to build the path for the local cache artifact and the object in
 the remote storage bucket. GitLab Runner does not sanitize the cache key. To help
 you understand which cache key created a specific cache artifact, GitLab Runner
@@ -1827,27 +2059,51 @@ when many parallel jobs access the cache at high request rates.
 
 #### Cache key handling behavior summary
 
-When you change `FF_HASH_CACHE_KEYS`, GitLab Runner ignores existing cache artifacts
-because hashing the cache key changes the cache artifact's name and location.
+When you change `FF_HASH_CACHE_KEYS`, the name and location of each cache artifact change,
+because GitLab Runner builds the path from either the hashed or the original cache key.
 This change applies in both directions, from `FF_HASH_CACHE_KEYS=true` to
 `FF_HASH_CACHE_KEYS=false` and vice versa.
 
-If you run multiple runners that share a distributed cache but have different
-settings for `FF_HASH_CACHE_KEYS`, they do not share cache artifacts.
+GitLab Runner continues to use the cache artifacts stored at the previous location:
+
+- Distributed caches: In GitLab Runner 19.0 and later, GitLab Runner checks both locations
+  when it extracts a cache, and uses the newer cache artifact. It uploads the cache artifact
+  to the location for the current setting.
+- Local caches: In GitLab Runner 18.11 and later, GitLab Runner moves the cache artifact to
+  the location for the current setting when a job saves the cache. Until a job saves the cache,
+  jobs that extract it, such as jobs with `policy: pull`, have a cache miss.
+
+The helper image extracts and saves caches, so these versions refer to the helper image version.
+By default, the helper image version matches the GitLab Runner version.
+
+If you do not set `FF_HASH_CACHE_KEYS`, GitLab Runner 19.7 and later turns it on by default.
+To keep the previous behavior, set `FF_HASH_CACHE_KEYS` to `false` in the
+[`[runners.feature_flags]` section](feature-flags.md#enable-feature-flag-in-runner-configuration).
+
+Runners that share a distributed cache share cache artifacts when their `FF_HASH_CACHE_KEYS`
+settings differ, if all of them run GitLab Runner 19.0 or later.
+Runners earlier than 19.0 use only the location for their own setting.
+
+If sanitization changes a cache key, runners with `FF_HASH_CACHE_KEYS` turned off do not find
+the cache that runners with the flag turned on saved. The same applies when you turn off the flag.
+For example, sanitization changes keys that contain `\`, `%2F`, or a `..` path segment,
+such as `a/../b`.
+
+Tools outside GitLab Runner that find cache artifacts by their path, such as cleanup scripts
+or storage lifecycle rules for a cache key prefix, do not match the new path.
+Update these tools before you upgrade to GitLab Runner 19.7 or change `FF_HASH_CACHE_KEYS`.
 
 Therefore, best practice is:
 
-- Keep `FF_HASH_CACHE_KEYS` in sync across runners which share distributed
-  caches.
-
-- Expect cache misses, cache artifacts rebuild, and longer first job runs after
-  you change `FF_HASH_CACHE_KEYS`.
-
+- Upgrade all runners that share a distributed cache to GitLab Runner 19.0 or later before
+  any of them runs GitLab Runner 19.7 or later, or before you change `FF_HASH_CACHE_KEYS`.
+- Expect a cache miss for each local cache until a job saves the cache after you upgrade to
+  GitLab Runner 19.7 or change `FF_HASH_CACHE_KEYS`.
 - Expect additional network requests during the transition period while
   GitLab Runner checks both the primary and alternate cache locations.
 
 > [!warning]
-> If you turn on `FF_HASH_CACHE_KEYS` but run an older version of the helper binary
+> If `FF_HASH_CACHE_KEYS` is turned on and you run an older version of the helper binary
 > (for example, because you pinned the helper image to an older version), hashing the
 > cache key and uploading or downloading caches still works. However, GitLab Runner
 > does not maintain the metadata of cache artifacts.
@@ -1865,7 +2121,7 @@ The following parameters define S3 storage for cache.
 | `BucketName`                | string  | Name of the storage bucket where cache is stored. |
 | `BucketLocation`            | string  | Name of S3 region. |
 | `Insecure`                  | boolean | Set to `true` if the S3 service is available by `HTTP`. Default is `false`. |
-| `AuthenticationType`        | string  | Set to `iam` or `access-key`. Default is `access-key` if `ServerAddress`, `AccessKey`, and `SecretKey` are all provided. Defaults to `iam` if `ServerAddress`, `AccessKey`, or `SecretKey` are missing. |
+| `AuthenticationType`        | string  | Optional. Set to `iam` or `access-key`. Values are case-insensitive. Default is `access-key` if `ServerAddress`, `AccessKey`, and `SecretKey` are all provided. Defaults to `iam` if `ServerAddress`, `AccessKey`, or `SecretKey` are missing. |
 | `ServerSideEncryption`      | string  | The server-side encryption type to use with S3. In GitLab 15.3 and later, available types are `S3`, or `KMS`. In GitLab 17.5 and later, [`DSSE-KMS`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingDSSEncryption.html) is supported. |
 | `ServerSideEncryptionKeyID` | string  | The alias, ID, or ARN of a KMS key used for encryption when you use KMS. If you use an alias, prefix it with `alias/`. Use ARN format for cross-account scenarios. Available in GitLab 15.3 and later. |
 | `DualStack`                 | boolean | Enables IPv4 and IPv6 endpoints. Default is `true`. Disable this setting if you are using AWS S3 Express. GitLab ignores this setting if you set `ServerAddress`. Available in GitLab 17.5 and later. |
@@ -2327,10 +2583,13 @@ For more details, see [issue 38330](https://gitlab.com/gitlab-org/gitlab-runner/
 {{< history >}}
 
 - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/5900) in GitLab Runner 18.10.
+- `direct_download` [introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/7816) in GitLab Runner 19.6.
 
 {{< /history >}}
 
-The following parameters control the HTTP timeouts used when the runner uploads job artifacts.
+The following parameters control how the runner uploads and downloads job artifacts.
+
+The timeouts apply to artifact uploads.
 In environments with slow networks, large artifacts, or high-latency storage backends,
 the default 1-hour upload timeout may be insufficient. You might want to reduce it to fail faster.
 
@@ -2340,6 +2599,7 @@ Set `upload_timeout` to a value appropriate for your largest expected artifact s
 |---------------------------|----------|-------------|
 | `upload_timeout`          | duration | Optional. Maximum time for the entire artifact upload operation. Default: `1h`. |
 | `response_header_timeout` | duration | Optional. Maximum time to wait for server response headers after the upload body is sent. Default: `10m`. |
+| `direct_download`         | boolean  | Optional. When `true`, the runner asks GitLab to redirect artifact downloads to object storage on the first attempt. Set to `false` to always download artifacts through GitLab, for example when the runner can't reach object storage. If neither this parameter nor `FF_USE_DIRECT_DOWNLOAD` in `[runners.feature_flags]` is set, jobs can use the `ARTIFACT_DIRECT_DOWNLOAD` CI/CD variable. Replaces the deprecated `FF_USE_DIRECT_DOWNLOAD` [feature flag](feature-flags.md). Default: `true`. |
 
 Example:
 
@@ -2401,7 +2661,7 @@ The helper image is available for amd64, arm, arm64, s390x, ppc64le, and riscv64
 a `gitlab-runner-helper` binary, which is a special compilation of GitLab Runner binary. It contains only a subset
 of available commands, and Git, Git LFS, and SSL certificates store.
 
-The helper image has a few flavors: `alpine`, `alpine3.21`, `alpine-latest`, `ubi-fips` and `ubuntu`.
+The helper image has these flavors: `alpine`, `alpine-latest`, `ubi-fips` and `ubuntu`.
 The `alpine` image is the default due to its small footprint.
 Using `helper_image_flavor = "ubuntu"` selects the `ubuntu` flavor of the helper image.
 
@@ -2410,6 +2670,9 @@ In GitLab Runner 18.4 and later, it's an alias for `alpine-latest`.
 
 The `alpine-latest` flavor uses `alpine:latest` as its base image, and will naturally increment versions as new upstream
 versions are released.
+
+GitLab Runner 19.7 and later do not publish `alpine3.21` images, because Alpine 3.21 reached end of life on November 1, 2026.
+If you set `helper_image_flavor = "alpine3.21"`, jobs fail because the helper image does not exist, and the job log shows a warning. Set `helper_image_flavor` to `alpine-latest` instead.
 
 When GitLab Runner is installed from the `DEB` or `RPM` packages, images for the supported architectures are installed on the host.
 If Docker Engine can't find the specified image version, the runner automatically downloads it before running the job. Both the
@@ -2454,28 +2717,28 @@ For the list of available images, see [Windows helper images](../executors/docke
 
 {{< /history >}}
 
-Images are built with multiple versions of Alpine Linux. You can use a newer version of Alpine, but at the same time use older versions as well.
+The `alpine` images use the latest Alpine Linux version.
 
 For the helper image, change the `helper_image_flavor` or read the [Helper image](#helper-image) section.
 
-For the GitLab Runner image, follow the same logic, where `alpine`, `alpine3.19`, `alpine3.21`, or `alpine-latest`
-is used as a prefix in the image, before the version:
+For the GitLab Runner image, use `alpine` as a prefix in the image tag, before the version:
 
 ```shell
-docker pull gitlab/gitlab-runner:alpine3.19-v16.1.0
+docker pull gitlab/gitlab-runner:alpine-v19.7.0
 ```
+
+GitLab Runner 19.7 and later do not publish `alpine3.21` runner images, so the `gitlab/gitlab-runner:alpine3.21`
+tag no longer gets updates. If you use that tag, use `gitlab/gitlab-runner:alpine` instead.
 
 ### Alpine `pwsh` images
 
-As of GitLab Runner 16.1 and later, the pinned Alpine flavors (`alpine3.18`, `alpine3.19`, and
-`alpine3.21`) have a `pwsh` variant. In GitLab Runner 17.8 and later, the `alpine-latest` flavor also
-has a `pwsh` variant. These images install the PowerShell `linux-musl` build on top of the Alpine base
-image, so they support any Alpine version.
+In GitLab Runner 17.8 and later, the `alpine-latest` flavor has a `pwsh` variant.
+This image installs the PowerShell `linux-musl` build on top of the Alpine base image.
 
 Example:
 
 ```shell
-docker pull registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:alpine3.21-x86_64-v17.7.0-pwsh
+docker pull registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:alpine-latest-x86_64-v19.7.0-pwsh
 ```
 
 ### Helper image registry
@@ -2546,6 +2809,11 @@ valid and point to the same image.
     (...)
     helper_image = "my.registry.local/gitlab/gitlab-runner-helper:x86_64-v${CI_RUNNER_VERSION}"
 ```
+
+On Windows, the `v${CI_RUNNER_VERSION}` and `v${CI_RUNNER_VERSION}-pwsh` tags include only one
+Windows version. On an older Windows host, use a tag with an explicit Windows version, such as
+`v${CI_RUNNER_VERSION}-servercore21H2`. For more information, see
+[Windows helper images](../executors/docker.md#windows-helper-images).
 
 #### When using PowerShell Core
 
@@ -2643,7 +2911,7 @@ place.
 At the beginning and end of every build, GitLab Runner removes the following
 files from the repository and its submodules:
 
-- Git lock files (`{index,shallow,HEAD,config}.lock`)
+- Git lock files (every `*.lock` file under `.git`)
 - Post-checkout hooks (`hooks/post-checkout`)
 
 If you enable `clean_git_config`, the following additional files or directories

@@ -86,7 +86,6 @@ func CreateZipArchive(w io.Writer, fileNames []string) error {
 	tracker := newPathErrorTracker()
 
 	archive := zip.NewWriter(w)
-	defer func() { _ = archive.Close() }()
 
 	for _, fileName := range fileNames {
 		if err := errorIfGitDirectory(fileName); tracker.actionable(err) {
@@ -95,9 +94,10 @@ func CreateZipArchive(w io.Writer, fileNames []string) error {
 
 		err := createZipEntry(archive, fileName)
 		if err != nil {
+			_ = archive.Close()
 			return err
 		}
 	}
 
-	return nil
+	return archive.Close()
 }

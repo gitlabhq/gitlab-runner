@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Security for self-managed runners
 ---
 
@@ -45,8 +45,8 @@ projects that are run on this server. Use it only for running trusted builds.
 such a configuration more secure, run jobs as a non-root user in Docker
 containers with disabled `sudo` or dropped `SETUID` and `SETGID` capabilities.
 
-More granular permissions can be configured in non-privileged mode via the
-`cap_add`/`cap_drop` settings.
+More granular permissions can be configured in non-privileged mode through the
+`cap_add` and `cap_drop` settings.
 
 > [!warning]
 > Privileged containers in Docker have all the root capabilities of the host VM.
@@ -110,7 +110,7 @@ if you never configured one.
 
 By default, GitLab Runner does not execute any credential helper referenced by a job-supplied
 `DOCKER_AUTH_CONFIG`. To use credential helpers, list the ones you trust and the registries they
-may serve with the
+can serve with the
 [`allowed_docker_credential_helpers` setting](../configuration/advanced-configuration.md#restrict-docker-credential-helpers).
 
 This setting does not restrict the runner host's own `~/.docker/config.json` and `~/.dockercfg`
@@ -155,10 +155,10 @@ Use `GIT_STRATEGY: fetch` only when you trust all users who have access to the s
 
 ### Reduce the security risk of using privileged containers
 
-If you must run CI/CD jobs that require the use of Docker's `--privileged` flag, you can take these steps to reduce the security risk:
+If you must run CI/CD jobs that require the use of the Docker `--privileged` flag, you can take these steps to reduce the security risk:
 
 - Run Docker containers with the `--privileged` flag enabled only on isolated and ephemeral virtual machines.
-- Configure dedicated runners that are meant to execute jobs that require the use of Docker's `--privileged` flag. Then configure these runners to execute jobs only on protected branches.
+- Configure dedicated runners that are meant to execute jobs that require the use of the Docker `--privileged` flag. Then configure these runners to execute jobs only on protected branches.
 
 ### Network segmentation
 

@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Configure GitLab Runner for Oracle Cloud Infrastructure
 ---
 
@@ -21,9 +21,9 @@ This configuration applies to environments with:
 
 ## Add an empty directory volume
 
-To define an empty directory for GitLab Runner configuration, add the following block to the runners section of your `values.yaml` file:
+To define an empty directory for GitLab Runner configuration, add this TOML block to the `runners.config` string in your `values.yaml` file:
 
-```yaml
+```toml
 [[runners.kubernetes.volumes.empty_dir]]
   mount_path = "/var/lib"
   name = "docker-data"
@@ -36,7 +36,7 @@ The following example shows a complete Helm chart `values.yaml` for the GitLab R
 ```yaml
 image:
   registry: registry.gitlab.com
-  image: gitlab-org/gitlab-runner
+  repository: gitlab-org/gitlab-runner
   tag: alpine-v16.11.0
 
 useTini: false

@@ -11,12 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gitlab.com/gitlab-org/gitlab-runner/common"
@@ -25,6 +27,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/network"
 	"gitlab.com/gitlab-org/gitlab-runner/router/rpc"
+	"gitlab.com/gitlab-org/labkit/v2/fields"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -280,6 +283,136 @@ func TestRequestJob_JobRouterDisabled_FallsBackAndRediscovers(t *testing.T) {
 	assert.EqualValues(t, 2, discoveryCalls.Load())
 }
 
+// startMockRouter serves srv on a loopback port and returns its grpc:// address.
+func startMockRouter(t *testing.T, srv *mockRouterServer) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+	r := grpc.NewServer()
+	rpc.RegisterJobRouterServer(r, srv)
+	go func() { assert.NoError(t, r.Serve(l)) }()
+	t.Cleanup(r.GracefulStop)
+	return fmt.Sprintf("grpc://%s", l.Addr())
+}
+
+// newGitLabStub serves discovery (501 when disabled) and the direct job request.
+func newGitLabStub(t *testing.T, advertisedURL string, disabled bool, discoveryCalls *atomic.Int32) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v4/runners/router/discovery", func(w http.ResponseWriter, req *http.Request) {
+		discoveryCalls.Add(1)
+		if disabled {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		discoveryJSON, err := json.Marshal(&common.RouterDiscovery{ServerURL: advertisedURL})
+		require.NoError(t, err)
+		w.Header().Set("Content-Type", "application/json")
+		_, writeErr := w.Write(discoveryJSON)
+		assert.NoError(t, writeErr)
+	})
+	mux.HandleFunc("POST /api/v4/jobs/request", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, writeErr := w.Write([]byte(fakeJobResponse))
+		assert.NoError(t, writeErr)
+	})
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		assert.Failf(t, "unexpected call", "%s %s", req.Method, req.URL)
+		w.WriteHeader(http.StatusNotImplemented)
+	}))
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// routerURLLogs returns the "Using job router at" messages recorded by hook, in order.
+func routerURLLogs(hook *logrustest.Hook) []string {
+	var msgs []string
+	for _, e := range hook.AllEntries() {
+		if strings.HasPrefix(e.Message, "Using job router at ") {
+			msgs = append(msgs, e.Message)
+		}
+	}
+	return msgs
+}
+
+func TestRequestJob_ConfiguredJobRouterURL(t *testing.T) {
+	newClient := func(t *testing.T) *Client {
+		certDir := t.TempDir()
+		rc := NewClient(network.NewGitLabClient(network.WithCertificateDirectory(certDir)), certDir, "runner-test")
+		t.Cleanup(rc.Shutdown)
+		return rc
+	}
+
+	t.Run("connects to the configured address, not the advertised one", func(t *testing.T) {
+		configured := &mockRouterServer{t: t}
+		configuredURL := startMockRouter(t, configured)
+		var discoveryCalls atomic.Int32
+		// GitLab advertises an address nothing listens on; the configured one must win.
+		gitLabURL := newGitLabStub(t, "grpc://127.0.0.1:1", false, &discoveryCalls)
+
+		rc := newClient(t)
+		config := newConfig(gitLabURL)
+		logger, hook := logrustest.NewNullLogger()
+		config.Logger = logger
+		config.JobRouterURL = configuredURL
+
+		job, healthy := rc.RequestJob(t.Context(), config, &common.SessionInfo{})
+		require.True(t, healthy)
+		require.NotNil(t, job)
+		assert.EqualValues(t, 1223, job.ID)
+		assert.EqualValues(t, 1, configured.calls.Load())
+		assert.EqualValues(t, 1, discoveryCalls.Load(), "discovery is still consulted as the on/off switch")
+		assert.Equal(t, []string{"Using job router at " + configuredURL}, routerURLLogs(hook),
+			"the discovery refresh logs the address in use, not the advertised one")
+	})
+
+	t.Run("discovery still gates the router", func(t *testing.T) {
+		configured := &mockRouterServer{t: t}
+		configuredURL := startMockRouter(t, configured)
+		var discoveryCalls atomic.Int32
+		gitLabURL := newGitLabStub(t, "", true, &discoveryCalls)
+
+		rc := newClient(t)
+		config := newConfig(gitLabURL)
+		config.JobRouterURL = configuredURL
+
+		// Discovery says the router is disabled, so the configured address is not dialed.
+		job, healthy := rc.RequestJob(t.Context(), config, &common.SessionInfo{})
+		require.True(t, healthy)
+		require.NotNil(t, job)
+		assert.EqualValues(t, 1223, job.ID)
+		assert.EqualValues(t, 0, configured.calls.Load())
+		assert.EqualValues(t, 1, discoveryCalls.Load())
+	})
+
+	t.Run("a changed address applies on the next request", func(t *testing.T) {
+		first := &mockRouterServer{t: t}
+		second := &mockRouterServer{t: t}
+		firstURL := startMockRouter(t, first)
+		secondURL := startMockRouter(t, second)
+		var discoveryCalls atomic.Int32
+		gitLabURL := newGitLabStub(t, "grpc://127.0.0.1:1", false, &discoveryCalls)
+
+		rc := newClient(t)
+		config := newConfig(gitLabURL)
+		config.JobRouterURL = firstURL
+		_, healthy := rc.RequestJob(t.Context(), config, &common.SessionInfo{})
+		require.True(t, healthy)
+		assert.EqualValues(t, 1, first.calls.Load())
+
+		// Config reload while the discovery cache is still warm.
+		config.JobRouterURL = secondURL
+		_, healthy = rc.RequestJob(t.Context(), config, &common.SessionInfo{})
+		require.True(t, healthy)
+		assert.EqualValues(t, 1, first.calls.Load())
+		assert.EqualValues(t, 1, second.calls.Load())
+		assert.EqualValues(t, 1, discoveryCalls.Load())
+	})
+}
+
 // installTestBreaker replaces the client's breaker with one matching production
 // (threshold, open timeout, failure grace) but driven by a controllable clock,
 // so tests can advance time to cross the grace and cooldown windows.
@@ -298,6 +431,8 @@ func TestRequestJob_SustainedRouterFailure_TripsAndFallsBack(t *testing.T) {
 	installTestBreaker(rc, &now)
 	routerSrv.failCode.Store(int32(codes.Unavailable))
 	sessionInfo := &common.SessionInfo{}
+	logger, hook := logrustest.NewNullLogger()
+	config.Logger = logger
 
 	// Failures within the grace window are transient: the runner stays healthy,
 	// keeps polling the router, and does not fall back to Rails - even once the
@@ -316,6 +451,9 @@ func TestRequestJob_SustainedRouterFailure_TripsAndFallsBack(t *testing.T) {
 	require.NotNil(t, job)
 	assert.EqualValues(t, 1223, job.ID)
 	assert.EqualValues(t, 1, railsCalls.Load())
+	tripped := logEntries(hook, "Job router circuit breaker tripped, falling back to direct job requests")
+	require.Len(t, tripped, 1)
+	assertRouterErrorFields(t, tripped[0], codes.Unavailable, rc.disco.ServerURL)
 
 	// While open, further polls go straight to Rails without contacting the router.
 	callsWhileOpen := routerSrv.calls.Load()
@@ -439,26 +577,139 @@ func TestRequestJob_CircuitBreakerRecoversDespiteEmptyDiscovery(t *testing.T) {
 }
 
 func TestRequestJob_RequestErrorHealth(t *testing.T) {
-	tests := map[codes.Code]bool{
-		codes.FailedPrecondition: true, // 409/422 from Rails
-		codes.ResourceExhausted:  true, // 429
-		codes.Unauthenticated:    true, // 401, healthy on the direct path too
-		codes.Internal:           true,
-		codes.Unknown:            true,
-		codes.PermissionDenied:   false, // 403
+	tests := map[codes.Code]struct {
+		healthy bool
+		retried bool // adaptive request concurrency signal; only a 429 is server push-back
+	}{
+		codes.FailedPrecondition: {healthy: true},                // 409/422 from Rails
+		codes.ResourceExhausted:  {healthy: true, retried: true}, // 429
+		codes.Unauthenticated:    {healthy: true},                // 401, healthy on the direct path too
+		codes.Internal:           {healthy: true},
+		codes.Unknown:            {healthy: true},
+		codes.PermissionDenied:   {healthy: false}, // 403
 	}
 
-	for code, wantHealthy := range tests {
+	for code, want := range tests {
 		t.Run(code.String(), func(t *testing.T) {
 			rc, config, routerSrv, railsCalls := setupRouterWithRailsFallback(t)
 			routerSrv.failCode.Store(int32(code))
 
-			job, healthy := rc.RequestJob(t.Context(), config, &common.SessionInfo{})
+			ctx, retried := network.WithRetryTracker(t.Context())
+			job, healthy := rc.RequestJob(ctx, config, &common.SessionInfo{})
 			assert.Nil(t, job)
-			assert.Equal(t, wantHealthy, healthy)
+			assert.Equal(t, want.healthy, healthy)
+			assert.Equal(t, want.retried, retried.Load())
 			assert.EqualValues(t, 0, railsCalls.Load(), "request errors do not fall back to Rails")
 		})
 	}
+}
+
+// A rate limited job request is handled like a 429 on the direct path: one warning
+// with the forwarded Retry-After, no job, runner healthy, no retry or fallback.
+func TestRequestJob_RateLimited(t *testing.T) {
+	rc, config, routerSrv, railsCalls := setupRouterWithRailsFallback(t)
+	routerSrv.failCode.Store(int32(codes.ResourceExhausted))
+	routerSrv.retryAfterToReturn = "60"
+
+	logger, hook := logrustest.NewNullLogger()
+	config.Logger = logger
+
+	ctx, retried := network.WithRetryTracker(t.Context())
+	job, healthy := rc.RequestJob(ctx, config, &common.SessionInfo{})
+
+	assert.Nil(t, job)
+	assert.True(t, healthy)
+	assert.True(t, retried.Load(), "a 429 must feed adaptive request concurrency as on the direct path")
+	assert.EqualValues(t, 1, routerSrv.calls.Load(), "a rate limited job request is not retried in place")
+	assert.EqualValues(t, 0, railsCalls.Load(), "a rate limited job request does not fall back to Rails")
+
+	var rateLimited []*logrus.Entry
+	for _, entry := range hook.AllEntries() {
+		if entry.Message == "Checking for jobs... rate limited" {
+			rateLimited = append(rateLimited, entry)
+		}
+	}
+	require.Len(t, rateLimited, 1)
+	entry := rateLimited[0]
+	assert.Equal(t, logrus.WarnLevel, entry.Level)
+	assert.Equal(t, codes.ResourceExhausted.String(), entry.Data[grpcCodeLogField])
+	assert.Equal(t, "60", entry.Data["retry_after"])
+	assert.Equal(t, responseRequestID, entry.Data[fields.CorrelationID])
+	for _, other := range hook.AllEntries() {
+		assert.NotEqual(t, "Error requesting a job", other.Message, "a 429 is not an error on the direct path either")
+	}
+}
+
+// Every failed GetJob is logged with the gRPC code, the router it was sent to and
+// the correlation ID, whichever branch handles it, so one log line is enough to
+// find the matching GitLab Relay (KAS) entry and tell routers apart.
+func TestRequestJob_ErrorLogFields(t *testing.T) {
+	tests := map[codes.Code]struct {
+		message string
+		level   logrus.Level
+	}{
+		codes.Unavailable:       {message: "Error requesting a job", level: logrus.ErrorLevel},
+		codes.PermissionDenied:  {message: "Error requesting a job", level: logrus.ErrorLevel},
+		codes.Internal:          {message: "Error requesting a job", level: logrus.ErrorLevel},
+		codes.ResourceExhausted: {message: "Checking for jobs... rate limited", level: logrus.WarnLevel},
+		codes.Unimplemented:     {message: "Job router is disabled, falling back to direct job requests", level: logrus.InfoLevel},
+	}
+
+	for code, want := range tests {
+		t.Run(code.String(), func(t *testing.T) {
+			rc, config, routerSrv, _ := setupRouterWithRailsFallback(t)
+			routerSrv.failCode.Store(int32(code))
+			logger, hook := logrustest.NewNullLogger()
+			config.Logger = logger
+			// Unimplemented drops the cached discovery, so capture the URL up front.
+			routerURL := rc.getRouterDiscovery(t.Context(), config).ServerURL
+
+			rc.RequestJob(t.Context(), config, &common.SessionInfo{})
+
+			entries := logEntries(hook, want.message)
+			require.Len(t, entries, 1)
+			assert.Equal(t, want.level, entries[0].Level)
+			assertRouterErrorFields(t, entries[0], code, routerURL)
+		})
+	}
+}
+
+// A job payload that does not decode is logged with the same fields as a failed
+// GetJob, so the response can be traced back to the router that sent it.
+func TestRequestJob_UndecodableJobLogFields(t *testing.T) {
+	rc, config, routerSrv, _ := setupRouterWithRailsFallback(t)
+	routerSrv.badJob.Store(true)
+	logger, hook := logrustest.NewNullLogger()
+	config.Logger = logger
+
+	job, healthy := rc.RequestJob(t.Context(), config, &common.SessionInfo{})
+	assert.Nil(t, job)
+	assert.False(t, healthy)
+
+	entries := logEntries(hook, "json.Unmarshal()")
+	require.Len(t, entries, 1)
+	assert.Equal(t, logrus.ErrorLevel, entries[0].Level)
+	assert.Equal(t, responseRequestID, entries[0].Data[fields.CorrelationID])
+	assert.Equal(t, rc.disco.ServerURL, entries[0].Data[jobRouterURLLogField])
+}
+
+// logEntries returns the entries recorded by hook with the given message, in order.
+func logEntries(hook *logrustest.Hook, message string) []*logrus.Entry {
+	var entries []*logrus.Entry
+	for _, e := range hook.AllEntries() {
+		if e.Message == message {
+			entries = append(entries, e)
+		}
+	}
+	return entries
+}
+
+// assertRouterErrorFields checks the fields every failed GetJob log line carries.
+func assertRouterErrorFields(t *testing.T, entry *logrus.Entry, code codes.Code, routerURL string) {
+	t.Helper()
+	assert.Equal(t, code.String(), entry.Data[grpcCodeLogField])
+	assert.Equal(t, routerURL, entry.Data[jobRouterURLLogField])
+	assert.Equal(t, responseRequestID, entry.Data[fields.CorrelationID])
 }
 
 func TestIsRouterFailure(t *testing.T) {
@@ -618,9 +869,11 @@ type mockRouterServer struct {
 	disabled bool         // when true, reports the Job Router as disabled, mirroring the router when the job_router flag is off
 	failCode atomic.Int32 // when non-zero, every GetJob fails with this gRPC code, simulating a router outage
 	noJob    atomic.Bool  // when true, every GetJob succeeds with an empty payload, simulating a long-poll with no job
+	badJob   atomic.Bool  // when true, every GetJob succeeds with a payload that is not a job
 	calls    atomic.Int32
 
 	lastUpdateToReturn string // when set, returned to the runner as the x-gitlab-last-update response metadata
+	retryAfterToReturn string // when set with failCode ResourceExhausted, returned as the retry-after response metadata
 
 	mu        sync.Mutex
 	gotBodies [][]byte // request bodies received, in order, for assertions
@@ -634,6 +887,12 @@ func (s *mockRouterServer) GetJob(ctx context.Context, req *rpc.GetJobRequest) (
 	}
 
 	if code := codes.Code(s.failCode.Load()); code != codes.OK {
+		// As GitLab Relay does: the response metadata is set before the error is returned.
+		md := metadata.Pairs(requestIDMetadataKey, responseRequestID)
+		if code == codes.ResourceExhausted && s.retryAfterToReturn != "" {
+			md.Append(retryAfterMetadataKey, s.retryAfterToReturn)
+		}
+		assert.NoError(s.t, grpc.SetHeader(ctx, md))
 		return nil, status.Error(code, "simulated router failure")
 	}
 
@@ -650,7 +909,42 @@ func (s *mockRouterServer) GetJob(ctx context.Context, req *rpc.GetJobRequest) (
 	if s.noJob.Load() {
 		return &rpc.GetJobResponse{}, nil
 	}
+	if s.badJob.Load() {
+		return &rpc.GetJobResponse{JobResponse: []byte("not json")}, nil
+	}
 	return &rpc.GetJobResponse{
 		JobResponse: []byte(fakeJobResponse),
 	}, nil
+}
+
+func TestParseJobResponse_JobScopedRunnerToken(t *testing.T) {
+	tests := map[string]struct {
+		jobResponse   string
+		expectedToken string
+	}{
+		"token issued": {
+			jobResponse:   `{"id":1223,"job_scoped_runner_token":"gljsrt-test"}`,
+			expectedToken: "gljsrt-test",
+		},
+		"token absent": {
+			jobResponse: fakeJobResponse,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			job, healthy := parseJobResponse(
+				&rpc.GetJobResponse{JobResponse: []byte(tc.jobResponse)},
+				metadata.MD{},
+				&common.RouterDiscovery{},
+				responseRequestID,
+				common.RunnerConfig{},
+			)
+
+			require.True(t, healthy)
+			require.NotNil(t, job)
+			assert.EqualValues(t, 1223, job.ID)
+			assert.Equal(t, tc.expectedToken, job.JobScopedRunnerToken)
+		})
+	}
 }

@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://gitlab.com/gitlab-org/caproni/-/raw/main/schema/caproni-project.schema.json
+
+reloaders:
+  gitlab-runner:
+    type: mirror
+    repository: gitlab-runner
+    edit_mode: false
+    mirror:
+      target:
+        namespace: gitlab
+        kubernetes_type: deployment
+        name: gitlab-runner
+        container: gitlab-runner
+      filesystem:
+        mode: localwithoverrides
+        read_only:
+          - "^/configmaps/.*"
+          - "^/secrets/.*"
+          - "^/var/run/secrets/kubernetes\\.io/.*"
+      network:
+        outgoing:
+          ignore_localhost: true
+      edit_mode_processes:
+        gitlab-runner:
+          command: mise exec -- air

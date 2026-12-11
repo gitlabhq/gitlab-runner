@@ -132,6 +132,7 @@ func (b *builder) buildGetSources() (stages.GetSources, error) {
 		UseExponentialBackoffStageRetry: b.isFeatureFlagOn(featureflags.UseExponentialBackoffStageRetry),
 		SubmoduleStrategy:               variables.Default(b.variables, "GIT_SUBMODULE_STRATEGY", "none", "none", "normal", "recursive"),
 		LFSDisabled:                     variables.DefaultBool(b.variables, "GIT_LFS_SKIP_SMUDGE", false),
+		LFSPullFlags:                    b.splitVarFlagsDefault("GIT_LFS_PULL_FLAGS", nil),
 		Depth:                           b.meta.GitInfo.Depth,
 		RepoURL:                         repoURL,
 		Refspecs:                        b.meta.GitInfo.Refspecs,
@@ -174,6 +175,7 @@ func (b *builder) buildGetSources() (stages.GetSources, error) {
 		ClearWorktreeOnRetry:  true,
 		UseNativeClone:        b.isFeatureFlagOn(featureflags.UseGitNativeClone),
 		UseBundleURIs:         b.isFeatureFlagOn(featureflags.UseGitBundleURIs),
+		UsePackfileURIs:       b.opts.usePackfileURIs,
 		SafeDirectoryCheckout: b.opts.safeDirectoryCheckout,
 		CleanGitConfig:        b.opts.gitCleanConfig,
 		UseProactiveAuth:      b.isFeatureFlagOn(featureflags.UseGitProactiveAuth),
@@ -419,6 +421,7 @@ func (b *builder) buildArtifactDownloads() []stages.ArtifactDownload {
 			DownloadAttempts:                variables.DefaultIntClamp(b.variables, "ARTIFACT_DOWNLOAD_ATTEMPTS", 1, 1, 10),
 			Concurrency:                     variables.DefaultIntClamp(b.variables, "FASTZIP_EXTRACTOR_CONCURRENCY", 0, 0, 128),
 			UseExponentialBackoffStageRetry: b.isFeatureFlagOn(featureflags.UseExponentialBackoffStageRetry),
+			DirectDownload:                  b.opts.artifactDirectDownload,
 		})
 	}
 

@@ -1,0 +1,193 @@
+#!/bin/sh
+# Runs scripts/notify-pulp-failure against a fake curl. Needs jq.
+set -eu
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+mkdir "$tmp/bin"
+# The fake curl answers the jobs API call with $FAKE_JOBS_FILE, or fails when it is unset. It answers
+# a job log call with $FAKE_TRACE_DIR/<job id>, or fails when that file is missing. It saves the body
+# of the Slack call to $FAKE_SLACK_BODY.
+cat > "$tmp/bin/curl" <<'EOF'
+#!/bin/sh
+case "$*" in
+  */trace*)
+    # Like curl with --output and --write-out: the body goes to the file, the HTTP status to stdout.
+    # GitLab answers a job token on this route with 401, so only the project token works.
+    echo "trace" >> "$FAKE_TRACE_CALLS"
+    out=""
+    prev=""
+    for arg in "$@"; do
+      [ "$prev" = --output ] && out=$arg
+      prev=$arg
+    done
+    case "$*" in
+      *"PRIVATE-TOKEN: trace-token"*) status=${FAKE_TRACE_STATUS:-200} ;;
+      *) status=401 ;;
+    esac
+    if [ "$status" = 200 ]; then
+      id=$(printf '%s' "$*" | sed -E 's|.*/jobs/([0-9]+)/trace.*|\1|')
+      if [ -f "${FAKE_TRACE_DIR:-/nonexistent}/$id" ]; then
+        cat "$FAKE_TRACE_DIR/$id" > "$out"
+      else
+        status=404
+      fi
+    fi
+    printf '%s' "$status"
+    ;;
+  *JOB-TOKEN*)
+    [ -n "${FAKE_JOBS_FILE:-}" ] || exit 22
+    cat "$FAKE_JOBS_FILE"
+    ;;
+  *)
+    cat > "$FAKE_SLACK_BODY"
+    ;;
+esac
+EOF
+chmod +x "$tmp/bin/curl"
+
+cat > "$tmp/jobs.json" <<'EOF'
+[
+  {"name": "dockerfile:lint", "id": 1, "web_url": "https://example.test/jobs/1"},
+  {"name": "unstable pulp: [debian]", "id": 2, "web_url": "https://example.test/jobs/2"},
+  {"name": "stable pulp: [el]", "id": 3, "web_url": "https://example.test/jobs/3"},
+  {"name": "unstable pulp: [%s&x]", "id": 4, "web_url": "https://example.test/jobs/4"},
+  {"name": "unstable pulp: [sles]", "id": 5, "web_url": "https://example.test/jobs/5"}
+]
+EOF
+echo '[]' > "$tmp/empty.json"
+echo '[{"name": "unstable pulp: [el]", "id": 7, "web_url": "https://example.test/jobs/7"}]' > "$tmp/failed.json"
+echo '[{"name": "unstable pulp: [el]", "id": 8, "web_url": "https://example.test/jobs/8"}]' > "$tmp/repeat.json"
+echo '[{"name": "unstable pulp: [debian]", "id": 9, "web_url": "https://example.test/jobs/9"}]' > "$tmp/skipped.json"
+jq -n '[range(1; 13) | {name: "unstable pulp: [flavor\(.)]", id: (100 + .), web_url: "https://example.test/jobs/\(100 + .)"}]' > "$tmp/twelve.json"
+long_name="unstable pulp: [$(printf 'x%.0s' $(seq 1 90))]"
+jq -n --arg name "$long_name" '[{name: $name, id: 6, web_url: "https://example.test/jobs/6"}]' > "$tmp/long.json"
+
+# Job 2 started three tasks and finished two. Job 3 started none. Job 4 has no log. Job 5 retried a
+# failed task, so it started three tasks, one of them failed, and finished two.
+mkdir "$tmp/traces"
+printf 'Started background task /a/\n.Done.\nStarted background task /b/\nError: Task /b/ failed: boom\nERROR: execution of command (pulp [rpm content upload]) failed: Started background task /b/\nError: Task /b/ failed: boom\n' > "$tmp/traces/7"
+# Job 8 finished both tasks, then failed on something else. The push error repeats their lines.
+printf 'Started background task /a/\n.Done.\nStarted background task /b/\n.Done.\nERROR: execution of command (pulp [deb content upload]) failed: Started background task /a/\n.Done.\nStarted background task /b/\n.Done.\nError: other\n' > "$tmp/traces/8"
+# Job 9 follows a real log of an unstable pulp debian job. Three tasks finished, then an upload failed
+# without a "Task ... failed" line, so the pool skipped 41 uploads. The push error repeats the lines.
+{
+  printf 'Started background task /a/\n.Done.\nStarted background task /b/\n.Done.\nStarted background task /c/\n.Done.\n'
+  printf 'Error: Response ended prematurely\n'
+  for i in $(seq 1 41); do
+    printf 'time=2026-11-17T19:24:34.011Z level=WARN msg="skipping, an earlier upload failed for good" skipped="upload of out/deb/%s.deb to debian/duke"\n' "$i"
+  done
+  printf 'Error: execution of command (pulp [deb content upload]) failed: Response ended prematurely\n'
+  printf 'time=2026-11-17T19:26:26.000Z level=WARN msg="skipping, an earlier upload failed for good" skipped="after the push error"\n'
+} > "$tmp/traces/9"
+printf 'Started background task /a/\n...Done.\nStarted background task /b/\nError: Task /b/ failed: boom\nStarted background task /c/\n.Done.\n' > "$tmp/traces/5"
+printf 'Started background task /a/\n...Done.\nStarted background task /b/\n.Done.\nStarted background task /c/\n' > "$tmp/traces/2"
+printf 'nothing to see\n' > "$tmp/traces/3"
+
+failures=0
+
+# run_script <name> [env assignments...] runs the script, saving stderr and the Slack text.
+run_script() {
+  name=$1
+  shift
+  env -i PATH="$tmp/bin:$PATH" \
+    CI_API_V4_URL=https://example.test/api/v4 CI_PROJECT_ID=1 CI_PIPELINE_ID=2 CI_JOB_TOKEN=token \
+    CI_COMMIT_REF_NAME=main CI_PIPELINE_URL=https://example.test/pipelines/2 \
+    PULP_ALERT_SLACK_WEBHOOK_URL=https://example.test/webhook \
+    PULP_ALERT_GITLAB_TOKEN=trace-token FAKE_TRACE_CALLS="$tmp/$name.calls" \
+    FAKE_SLACK_BODY="$tmp/$name.body" \
+    "$@" sh "$script_dir/notify-pulp-failure" > "$tmp/$name.out" 2> "$tmp/$name.err" || return 1
+  jq -r .text "$tmp/$name.body" > "$tmp/$name.text"
+}
+
+expect() {
+  description=$1
+  shift
+  if "$@"; then
+    echo "ok: $description"
+  else
+    echo "FAIL: $description"
+    failures=$((failures + 1))
+  fi
+}
+
+has() { grep -qF -- "$2" "$1"; }
+lacks() { ! grep -qF -- "$2" "$1"; }
+
+run_script listed FAKE_JOBS_FILE="$tmp/jobs.json" FAKE_TRACE_DIR="$tmp/traces"
+expect "lists an unstable pulp job" has "$tmp/listed.text" "- <https://example.test/jobs/2|unstable pulp: [debian]>"
+expect "lists a stable pulp job" has "$tmp/listed.text" "- <https://example.test/jobs/3|stable pulp: [el]>"
+expect "keeps printf characters in a job name" has "$tmp/listed.text" "unstable pulp: [%s&x]"
+expect "leaves out a job that is not a pulp job" lacks "$tmp/listed.text" "dockerfile:lint"
+expect "does not link the failures page" lacks "$tmp/listed.text" "/failures"
+expect "gives the finished and started task counts" has "$tmp/listed.text" "unstable pulp: [debian]>: 2/3 pulp tasks finished"
+expect "leaves out the counts when the log has no tasks" lacks "$tmp/listed.text" "[el]>: "
+expect "leaves out the counts when the log cannot be read" lacks "$tmp/listed.text" "[%s&x]>: "
+expect "adds a button for each failed pulp job" test "$(jq '[.blocks[] | select(.type == "actions") | .elements[]] | length' "$tmp/listed.body")" = 4
+expect "buttons open the job page" has "$tmp/listed.body" '"url": "https://example.test/jobs/2"'
+expect "shows a failed task attempt as failed, not as a smaller total" has "$tmp/listed.text" "unstable pulp: [sles]>: 2/3 pulp tasks finished, 1 failed"
+
+run_script failedtask FAKE_JOBS_FILE="$tmp/failed.json" FAKE_TRACE_DIR="$tmp/traces"
+expect "does not hide a task that failed for good" has "$tmp/failedtask.text" ": 1/2 pulp tasks finished, 1 failed"
+
+run_script repeat FAKE_JOBS_FILE="$tmp/repeat.json" FAKE_TRACE_DIR="$tmp/traces"
+expect "does not count the lines the push error repeats" has "$tmp/repeat.text" ": 2/2 pulp tasks finished"
+expect "adds no failed count when no task failed" lacks "$tmp/repeat.text" "failed,"
+expect "adds no skipped count when no upload was skipped" lacks "$tmp/repeat.text" "skipped"
+
+run_script skipped FAKE_JOBS_FILE="$tmp/skipped.json" FAKE_TRACE_DIR="$tmp/traces"
+expect "counts the uploads skipped after an early failure" has "$tmp/skipped.text" ": 3/3 pulp tasks finished, 41 skipped"
+expect "does not report a failed task when none logged one" lacks "$tmp/skipped.text" "failed,"
+
+run_script nodeadline FAKE_JOBS_FILE="$tmp/jobs.json" FAKE_TRACE_DIR="$tmp/traces" PULP_ALERT_COUNTS_SECONDS=0
+expect "stops asking for counts after the deadline" lacks "$tmp/nodeadline.text" "pulp tasks finished"
+expect "does not call the log API after the deadline" test ! -e "$tmp/nodeadline.calls"
+expect "still adds the buttons after the deadline" has "$tmp/nodeadline.body" '"url": "https://example.test/jobs/2"'
+
+expect "does not blame the token when one log is missing" lacks "$tmp/listed.text" "PULP_ALERT_GITLAB_TOKEN"
+
+run_script expired FAKE_JOBS_FILE="$tmp/jobs.json" FAKE_TRACE_DIR="$tmp/traces" FAKE_TRACE_STATUS=401
+expect "still sends the message when the token is refused" has "$tmp/expired.text" "failed on \`main\`"
+expect "leaves out the counts when the token is refused" lacks "$tmp/expired.text" "pulp tasks finished"
+expect "says in the message that the token may have expired" has "$tmp/expired.text" "GitLab refused PULP_ALERT_GITLAB_TOKEN"
+expect "still adds the buttons when the token is refused" has "$tmp/expired.body" '"url": "https://example.test/jobs/2"'
+expect "says in the job log which log could not be read" has "$tmp/expired.err" "Could not read the log of job 2 (HTTP 401)"
+
+run_script forbidden FAKE_JOBS_FILE="$tmp/jobs.json" FAKE_TRACE_DIR="$tmp/traces" FAKE_TRACE_STATUS=403
+expect "treats HTTP 403 like a refused token" has "$tmp/forbidden.text" "GitLab refused PULP_ALERT_GITLAB_TOKEN"
+
+run_script ratelimited FAKE_JOBS_FILE="$tmp/jobs.json" FAKE_TRACE_DIR="$tmp/traces" FAKE_TRACE_STATUS=429
+expect "does not blame the token for HTTP 429" lacks "$tmp/ratelimited.text" "PULP_ALERT_GITLAB_TOKEN"
+
+run_script notoken FAKE_JOBS_FILE="$tmp/jobs.json" FAKE_TRACE_DIR="$tmp/traces" PULP_ALERT_GITLAB_TOKEN=
+expect "leaves out all counts without the project token" lacks "$tmp/notoken.text" "pulp tasks finished"
+expect "does not call the log API without the project token" test ! -e "$tmp/notoken.calls"
+expect "does not mention the token when it is not configured" lacks "$tmp/notoken.text" "PULP_ALERT_GITLAB_TOKEN"
+expect "still adds the buttons without the project token" has "$tmp/notoken.body" '"url": "https://example.test/jobs/2"'
+
+run_script twelve FAKE_JOBS_FILE="$tmp/twelve.json"
+expect "splits twelve buttons into rows of at most five" test "$(jq -c '[.blocks[] | select(.type == "actions") | (.elements | length)]' "$tmp/twelve.body")" = "[5,5,2]"
+
+run_script longname FAKE_JOBS_FILE="$tmp/long.json"
+expect "cuts a long button label to 75 characters" test "$(jq '.blocks[1].elements[0].text.text | length' "$tmp/longname.body")" = 75
+
+run_script empty FAKE_JOBS_FILE="$tmp/empty.json"
+expect "falls back to the failures page when no pulp job is listed" has "$tmp/empty.text" "https://example.test/pipelines/2/failures"
+
+run_script apifail
+expect "falls back to the failures page when the jobs API fails" has "$tmp/apifail.text" "https://example.test/pipelines/2/failures"
+expect "says in the job log that the API call failed" has "$tmp/apifail.err" "Could not list the failed jobs"
+
+expect "names the branch" has "$tmp/listed.text" "failed on \`main\`"
+
+if run_script nohook FAKE_JOBS_FILE="$tmp/jobs.json" PULP_ALERT_SLACK_WEBHOOK_URL=; then
+  echo "FAIL: exits with an error when the webhook is not set"
+  failures=$((failures + 1))
+else
+  echo "ok: exits with an error when the webhook is not set"
+fi
+
+[ "$failures" -eq 0 ] || { echo "$failures check(s) failed"; exit 1; }
+echo "all checks passed"

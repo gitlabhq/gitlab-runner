@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 description: Configuration, certificates, autoscaling, proxy setup.
 title: Configure GitLab Runner
 ---
@@ -40,4 +40,5 @@ Learn how to configure GitLab Runner.
   up a Linux proxy and configure GitLab Runner. This setup works well with the Docker executor.
 - [Configure GitLab Runner for Oracle Cloud Infrastructure (OCI)](oracle_cloud_performance.md): Optimize your GitLab Runner performance in OCI.
 - [Handling rate limited requests](proxy.md#handling-rate-limited-requests).
+- [Network requirements between GitLab Runner and GitLab](proxy.md#network-requirements-between-gitlab-runner-and-gitlab).
 - [Configure GitLab Runner Operator](configuring_runner_operator.md).

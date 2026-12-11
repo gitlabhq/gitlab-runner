@@ -59,6 +59,11 @@ type ManagerConfig struct {
 	APIVersion *version.Version
 }
 
+// WarningLogger is the part of a logger that ParsePlatform needs.
+type WarningLogger interface {
+	Warningln(args ...any)
+}
+
 type pullLogger interface {
 	Debugln(args ...any)
 	Infoln(args ...any)
@@ -71,6 +76,7 @@ type manager struct {
 	usedImagesLock sync.Mutex
 
 	context             context.Context
+	contextProvider     func() context.Context
 	config              ManagerConfig
 	client              docker.Client
 	onPullImageHookFunc func()
@@ -87,6 +93,22 @@ type manager struct {
 // so tests can override retry timing without depending on the unexported
 // manager type or the production defaults below.
 type ManagerOption func(*manager)
+
+// WithContextProvider overrides static context with a dynamic context provider.
+func WithContextProvider(provider func() context.Context) ManagerOption {
+	return func(m *manager) {
+		m.contextProvider = provider
+	}
+}
+
+func (m *manager) getContext() context.Context {
+	if m.contextProvider != nil {
+		if ctx := m.contextProvider(); ctx != nil {
+			return ctx
+		}
+	}
+	return m.context
+}
 
 // WithPullRetryConfig overrides the image-pull retry attempt count and
 // jittered backoff window that shouldRetryImagePull and pullDockerImage use.
@@ -149,6 +171,12 @@ func (m *manager) GetDockerImage(
 
 	m.logger.Println(fmt.Sprintf("Using effective pull policy of %s for container %s", pullPolicies, imageName))
 
+	// Parsed once rather than per pull policy to avoid repeating its warning.
+	platform, err := ParsePlatform(options.Platform, m.logger)
+	if err != nil {
+		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
+	}
+
 	var imageErr error
 	for idx, pullPolicy := range pullPolicies {
 		attempt := 1 + idx
@@ -157,7 +185,7 @@ func (m *manager) GetDockerImage(
 		}
 
 		var img *image.InspectResponse
-		img, imageErr = m.getImageUsingPullPolicy(imageName, options, pullPolicy)
+		img, imageErr = m.getImageUsingPullPolicy(imageName, options, platform, pullPolicy)
 		if imageErr != nil {
 			m.logger.Warningln(fmt.Sprintf("Failed to pull image with policy %q: %v", pullPolicy, imageErr))
 			continue
@@ -203,11 +231,10 @@ func (m *manager) markImageAsUsed(imageName string, image *image.InspectResponse
 	}
 }
 
-// parsePlatform converts the user-provided platform string (e.g. "linux/arm64")
-// into an OCI platform spec, or returns nil if none was specified. This lets
-// image pull/inspect calls disambiguate between platform variants stored
-// under the same image reference.
-func parsePlatform(rawPlatform string, logger pullLogger) (*ocispec.Platform, error) {
+// ParsePlatform converts a platform string (e.g. "linux/arm64") into an OCI
+// platform spec, or nil if none was given. A nil logger skips the warning
+// about a normalized OS, for callers parsing a platform already warned about.
+func ParsePlatform(rawPlatform string, logger WarningLogger) (*ocispec.Platform, error) {
 	if rawPlatform == "" {
 		return nil, nil
 	}
@@ -218,14 +245,70 @@ func parsePlatform(rawPlatform string, logger pullLogger) (*ocispec.Platform, er
 	}
 
 	if normalized := normalizeContainerOS(platform.OS); normalized != platform.OS {
-		logger.Warningln(fmt.Sprintf(
-			"Platform OS %q in %q is not a valid container OS; using %q instead",
-			platform.OS, rawPlatform, normalized,
-		))
+		if logger != nil {
+			logger.Warningln(fmt.Sprintf(
+				"Platform OS %q in %q is not a valid container OS; using %q instead",
+				platform.OS, rawPlatform, normalized,
+			))
+		}
 		platform.OS = normalized
 	}
 
 	return &platform, nil
+}
+
+// ImagePlatform returns image's platform. The containerd image store can leave
+// the top-level Architecture and Variant empty and report them in the OCI
+// descriptor instead.
+func ImagePlatform(image *image.InspectResponse) ocispec.Platform {
+	p := ocispec.Platform{
+		OS:           image.Os,
+		Architecture: image.Architecture,
+		Variant:      image.Variant,
+		OSVersion:    image.OsVersion,
+	}
+	if d := image.Descriptor; d != nil && d.Platform != nil {
+		if p.Architecture == "" {
+			p.Architecture = d.Platform.Architecture
+		}
+		if p.Variant == "" {
+			p.Variant = d.Platform.Variant
+		}
+	}
+	return p
+}
+
+// PlatformMatchesImage treats a component the request left empty as matching
+// anything, since it asks for no particular value. A nil platform asks for
+// nothing, so it matches every image.
+func PlatformMatchesImage(platform *ocispec.Platform, image *image.InspectResponse) bool {
+	if platform == nil {
+		return true
+	}
+
+	have := ImagePlatform(image)
+	if platform.OS != have.OS || platform.Architecture != have.Architecture {
+		return false
+	}
+	// Compare normalized variants, so that the default variant of an
+	// architecture (arm64/v8) equals an image that records none.
+	if platform.Variant != "" && platforms.Normalize(*platform).Variant != platforms.Normalize(have).Variant {
+		return false
+	}
+	return platform.OSVersion == "" || windowsBuild(platform.OSVersion) == windowsBuild(have.OSVersion)
+}
+
+// windowsBuild drops the revision from a Windows OS version
+// (major.minor.build.revision), as containerd does when matching platforms.
+func windowsBuild(osVersion string) string {
+	parts := strings.SplitN(osVersion, ".", 4)
+	return strings.Join(parts[:min(len(parts), 3)], ".")
+}
+
+// FormatImagePlatform formats image's platform as an "os/arch[/variant]"
+// specifier.
+func FormatImagePlatform(image *image.InspectResponse) string {
+	return platforms.FormatAll(ImagePlatform(image))
 }
 
 // normalizeContainerOS corrects a quirk of platforms.Parse: given a bare,
@@ -264,25 +347,36 @@ func (m *manager) inspectOptions(imageName string, platform *ocispec.Platform) [
 }
 
 func (m *manager) getImageUsingPullPolicy(
-	imageName string, options spec.ImageDockerOptions,
+	imageName string, options spec.ImageDockerOptions, platform *ocispec.Platform,
 	pullPolicy common.DockerPullPolicy,
 ) (*image.InspectResponse, error) {
 	m.logger.Debugln("Looking for image", imageName, "...")
 
-	platform, err := parsePlatform(options.Platform, m.logger)
-	if err != nil {
-		return nil, &common.BuildError{Inner: err, FailureReason: common.ConfigurationError}
-	}
+	inspectOptions := m.inspectOptions(imageName, platform)
+	existingImage, _, err := m.client.ImageInspectWithRaw(m.getContext(), imageName, inspectOptions...)
 
-	existingImage, _, err := m.client.ImageInspectWithRaw(m.context, imageName, m.inspectOptions(imageName, platform)...)
+	// A platform-aware inspect only finds an image for the requested platform.
+	// Without one (below minPlatformAwareInspectAPIVersion), the local image
+	// can be another platform's, and reusing it would run the job on that one.
+	wrongPlatform := err == nil && platform != nil && len(inspectOptions) == 0 &&
+		!PlatformMatchesImage(platform, &existingImage)
 
 	// Return early if we already used that image
-	if err == nil && m.wasImageUsed(imageName, existingImage.ID) {
+	if err == nil && !wrongPlatform && m.wasImageUsed(imageName, existingImage.ID) {
 		return &existingImage, nil
 	}
 
 	// If never is specified then we return what inspect did return
 	if pullPolicy == common.PullPolicyNever {
+		// Warn instead of failing: the daemon decides at container creation,
+		// and a mismatch found by our matcher alone could be a false positive.
+		if wrongPlatform {
+			m.logger.Warningln(fmt.Sprintf(
+				"Locally found image is for platform %s, not the requested %q; "+
+					"it cannot be pulled with %q pull policy",
+				FormatImagePlatform(&existingImage), options.Platform, pullPolicy,
+			))
+		}
 		return &existingImage, err
 	}
 
@@ -294,8 +388,15 @@ func (m *manager) getImageUsingPullPolicy(
 
 		// If not-present is specified
 		if pullPolicy == common.PullPolicyIfNotPresent {
-			m.logger.Println(fmt.Sprintf("Using locally found image version due to %q pull policy", pullPolicy))
-			return &existingImage, err
+			if !wrongPlatform {
+				m.logger.Println(fmt.Sprintf("Using locally found image version due to %q pull policy", pullPolicy))
+				return &existingImage, err
+			}
+
+			m.logger.Println(fmt.Sprintf(
+				"Locally found image is for platform %s, not the requested %q; pulling it despite %q pull policy",
+				FormatImagePlatform(&existingImage), options.Platform, pullPolicy,
+			))
 		}
 	}
 
@@ -387,9 +488,9 @@ func (m *manager) pullDockerImage(
 		return nil, pullErr
 	}
 
-	image, _, err := m.client.ImageInspectWithRaw(m.context, imageName, m.inspectOptions(imageName, platform)...)
+	image, _, err := m.client.ImageInspectWithRaw(m.getContext(), imageName, m.inspectOptions(imageName, platform)...)
 	if err != nil {
-		if cancelErr := contextCancellationBuildError(m.context); cancelErr != nil {
+		if cancelErr := contextCancellationBuildError(m.getContext()); cancelErr != nil {
 			return nil, cancelErr
 		}
 		return nil, &common.BuildError{
@@ -421,8 +522,8 @@ func (m *manager) shouldRetryImagePull(imageName string, tries int, err error) b
 // image-pull failure (and must not be retried), so surface the cancellation
 // reason directly.
 func (m *manager) imagePullOnce(ref string, opts client.ImagePullOptions) error {
-	if err := m.client.ImagePullBlocking(m.context, ref, opts); err != nil {
-		if cancelErr := contextCancellationBuildError(m.context); cancelErr != nil {
+	if err := m.client.ImagePullBlocking(m.getContext(), ref, opts); err != nil {
+		if cancelErr := contextCancellationBuildError(m.getContext()); cancelErr != nil {
 			return cancelErr
 		}
 		return &common.BuildError{Inner: err, FailureReason: common.ClassifyImagePullFailure(err.Error())}

@@ -29,9 +29,10 @@ import (
 
 const (
 	// DefaultDockerRegistry is the name of the index
-	DefaultDockerRegistry        = "docker.io"
-	configSourceNameUserVariable = "$DOCKER_AUTH_CONFIG"
-	configSourceNameJobPayload   = "job payload (GitLab Registry)"
+	DefaultDockerRegistry              = "docker.io"
+	configSourceNameUserVariable       = "$DOCKER_AUTH_CONFIG"
+	configSourceNameUserVariableHelper = "$DOCKER_AUTH_CONFIG credential helper"
+	configSourceNameJobPayload         = "job payload (GitLab Registry)"
 
 	credHelperAllowlistDocsURL = "https://docs.gitlab.com/runner/configuration/advanced-configuration/#restrict-docker-credential-helpers"
 
@@ -56,6 +57,15 @@ type RegistryInfo struct {
 	AuthConfig types.AuthConfig
 }
 
+// VisibleToJob reports whether the job can already read this credential:
+// static entries of DOCKER_AUTH_CONFIG, which is a job variable or a runner
+// environment entry exported into the build container, and the job payload
+// credentials, which are the job's own token. Credentials a credential helper
+// produced on the runner host and the runner host's docker config are not.
+func (ri RegistryInfo) VisibleToJob() bool {
+	return ri.Source == configSourceNameUserVariable || ri.Source == configSourceNameJobPayload
+}
+
 // RegistryInfos is a list of RegistryInfo, with a stable order
 type RegistryInfos []RegistryInfo
 
@@ -69,16 +79,16 @@ func (ri RegistryInfos) Get(path string) (RegistryInfo, bool) {
 	return RegistryInfo{}, false
 }
 
-// Append adds a RegistryInfo to the list of known registries. If a RegistryInfo for the same registry path exists already,
-// an error is returned and the RegistryInfo is not appended.
-func (ri *RegistryInfos) Append(newInfo RegistryInfo) error {
+// add adds a RegistryInfo if one does not already exist for the same path.
+// It returns the existing source and false if an entry for the path is already set.
+func (ri *RegistryInfos) add(newInfo RegistryInfo) (string, bool) {
 	for _, existingInfo := range *ri {
 		if existingInfo.Path == newInfo.Path {
-			return fmt.Errorf("credentials for %q already set from %q, ignoring credentials from %q", existingInfo.Path, existingInfo.Source, newInfo.Source)
+			return existingInfo.Source, false
 		}
 	}
 	*ri = append(*ri, newInfo)
-	return nil
+	return "", true
 }
 
 type Logger interface {
@@ -414,21 +424,23 @@ func (r Resolver) AllConfigs(
 		return nil, fmt.Errorf("allowed_docker_credential_helpers: %w", err)
 	}
 
-	resolvers := []func() (string, []types.AuthConfig, error){
-		func() (string, []types.AuthConfig, error) {
+	// Each resolver names its source and may return credentials under more
+	// than one source, which is what the user configuration does.
+	resolvers := []func() (string, []sourcedConfigs, error){
+		func() (string, []sourcedConfigs, error) {
 			return getUserConfiguration(dockerAuthConfig, gate)
 		},
-		func() (string, []types.AuthConfig, error) {
+		func() (string, []sourcedConfigs, error) {
 			return r.getHomeDirConfiguration(username)
 		},
-		func() (string, []types.AuthConfig, error) {
+		func() (string, []sourcedConfigs, error) {
 			return getBuildConfiguration(credentials)
 		},
 	}
 	res := RegistryInfos{}
 
-	for _, r := range resolvers {
-		source, configs, err := r()
+	for _, resolve := range resolvers {
+		source, sourced, err := resolve()
 		if errors.Is(err, errPathTraversal) {
 			return nil, err
 		}
@@ -439,59 +451,81 @@ func (r Resolver) AllConfigs(
 			))
 			continue
 		}
-
-		if len(configs) == 0 {
-			continue
-		}
-
-		hostnames := []string{} // used only for logging
-
-		for _, conf := range configs {
-			registryPath := convertToRegistryPath(conf.ServerAddress)
-			hostnames = append(hostnames, registryPath)
-
-			newRegistryInfo := RegistryInfo{
-				Path:       registryPath,
-				Source:     source,
-				AuthConfig: conf,
-			}
-
-			if err := res.Append(newRegistryInfo); err != nil {
-				logger.Debugln(fmt.Sprintf("Not adding Docker credentials: %s", err.Error()))
-			}
-		}
-
-		// Source can be blank if there is no home dir configuration
-		if source != "" {
-			logger.Debugln(fmt.Sprintf("Loaded Docker credentials, source = %q, hostnames = %v, error = %v", source, hostnames, err))
+		for _, sc := range sourced {
+			res.appendAll(sc.source, sc.configs, logger)
 		}
 	}
 
 	return res, nil
 }
 
-func getUserConfiguration(dockerAuthConfig string, gate credHelperGate) (string, []types.AuthConfig, error) {
-	authConfigs, err := readConfigsFromReader(bytes.NewBufferString(dockerAuthConfig), gate)
+type sourcedConfigs struct {
+	source  string
+	configs []types.AuthConfig
+}
+
+func (res *RegistryInfos) appendAll(source string, configs []types.AuthConfig, logger Logger) {
+	if len(configs) == 0 {
+		return
+	}
+
+	hostnames := []string{} // used only for logging
+
+	for _, conf := range configs {
+		registryPath := convertToRegistryPath(conf.ServerAddress)
+		hostnames = append(hostnames, registryPath)
+
+		newRegistryInfo := RegistryInfo{
+			Path:       registryPath,
+			Source:     source,
+			AuthConfig: conf,
+		}
+
+		if existingSource, ok := res.add(newRegistryInfo); !ok {
+			logger.Debugln(fmt.Sprintf(
+				"Not adding Docker credentials: credentials for %q already set from %q, ignoring credentials from %q",
+				newRegistryInfo.Path, existingSource, newRegistryInfo.Source,
+			))
+		}
+	}
+
+	// Source can be blank if there is no home dir configuration
+	if source != "" {
+		logger.Debugln(fmt.Sprintf("Loaded Docker credentials, source = %q, hostnames = %v, error = <nil>", source, hostnames))
+	}
+}
+
+// Credential helper output is its own source, listed first so that it still
+// overrides a static entry for the same registry (add keeps the first).
+func getUserConfiguration(dockerAuthConfig string, gate credHelperGate) (string, []sourcedConfigs, error) {
+	static, fromHelpers, err := readConfigsSplit(bytes.NewBufferString(dockerAuthConfig), gate)
 	if err != nil {
 		return configSourceNameUserVariable, nil, err
 	}
-	if authConfigs == nil {
-		return "", nil, nil
-	}
 
-	return configSourceNameUserVariable, authConfigs, nil
+	return configSourceNameUserVariable, []sourcedConfigs{
+		{source: configSourceNameUserVariableHelper, configs: withStableOrder(fromHelpers)},
+		{source: configSourceNameUserVariable, configs: withStableOrder(static)},
+	}, nil
 }
 
-func (r Resolver) getHomeDirConfiguration(username string) (string, []types.AuthConfig, error) {
+func (r Resolver) getHomeDirConfiguration(username string) (string, []sourcedConfigs, error) {
 	sourceFile, authConfigs, err := r.readDockerConfigsFromHomeDir(username)
-	if errors.Is(err, errPathTraversal) {
-		return "", nil, err
-	}
-	if authConfigs == nil {
+	if errors.Is(err, errNoHomeDir) {
 		return "", nil, nil
 	}
+	if err != nil {
+		if sourceFile == "" {
+			if username != "" {
+				sourceFile = fmt.Sprintf("home directory for %q", username)
+			} else {
+				sourceFile = "home directory"
+			}
+		}
+		return sourceFile, nil, err
+	}
 
-	return sourceFile, authConfigs, nil
+	return sourceFile, []sourcedConfigs{{source: sourceFile, configs: authConfigs}}, nil
 }
 
 // EncodeConfig constructs a token from an AuthConfig, suitable for
@@ -509,7 +543,7 @@ func EncodeConfig(authConfig *types.AuthConfig) (string, error) {
 	return base64.URLEncoding.EncodeToString(buf.Bytes()), nil
 }
 
-func getBuildConfiguration(credentials []spec.Credentials) (string, []types.AuthConfig, error) {
+func getBuildConfiguration(credentials []spec.Credentials) (string, []sourcedConfigs, error) {
 	authConfigs := make([]types.AuthConfig, 0, len(credentials))
 
 	for _, credentials := range credentials {
@@ -524,18 +558,19 @@ func getBuildConfiguration(credentials []spec.Credentials) (string, []types.Auth
 		})
 	}
 
-	return configSourceNameJobPayload, authConfigs, nil
+	return configSourceNameJobPayload, []sourcedConfigs{{source: configSourceNameJobPayload, configs: authConfigs}}, nil
 }
 
 // normalizeImageRef takes a raw image reference and normalizes it:
-//   - cuts off the tag
+//   - cuts off the tag and digest
 //   - normalizes docker.io image refs (nginx -> docker.io/nginx, index.docker.io/nginx -> docker.io/nginx)
 //   - lower-cases the hostname
 func normalizeImageRef(imageName string) string {
 	// foo.bar.tld/blipo/blupp:latest -> [ foo.bar.tld/blipp/, blupp:latest ]
 	dir, image := path.Split(imageName)
 
-	// remove tag: blupp:latest -> blupp
+	// remove digest and tag: blupp:latest@sha256:... -> blupp
+	image, _, _ = strings.Cut(image, "@")
 	image, _, _ = strings.Cut(image, ":")
 
 	// reconstruct again -> foo.bar.tld/blipo/blupp
@@ -571,6 +606,9 @@ func (r Resolver) readDockerConfigsFromHomeDir(userName string) (string, []types
 	if userName != "" {
 		u, err := user.Lookup(userName)
 		if err != nil {
+			if isUnknownUserError(err) {
+				return "", nil, errNoHomeDir
+			}
 			return "", nil, err
 		}
 		homeDir = u.HomeDir
@@ -586,18 +624,20 @@ func (r Resolver) readDockerConfigsFromHomeDir(userName string) (string, []types
 	}
 
 	var f *os.File
-	var err error
+	var firstErr error
+	var firstErrFile string
 	for _, fn := range configFiles {
+		var err error
 		f, err = os.Open(fn)
 		if err == nil {
 			break
 		}
-	}
-	if err != nil && !os.IsNotExist(err) {
-		return "", nil, err
+		if !os.IsNotExist(err) && firstErr == nil {
+			firstErr, firstErrFile = err, fn
+		}
 	}
 	if f == nil {
-		return "", []types.AuthConfig{}, nil
+		return firstErrFile, []types.AuthConfig{}, firstErr
 	}
 	defer f.Close()
 
@@ -608,34 +648,53 @@ func (r Resolver) readDockerConfigsFromHomeDir(userName string) (string, []types
 }
 
 func readConfigsFromReader(r io.Reader, gate credHelperGate) ([]types.AuthConfig, error) {
-	config := &configfile.ConfigFile{}
-	if err := config.LoadFromReader(r); err != nil {
+	static, fromHelpers, err := readConfigsSplit(r, gate)
+	if err != nil {
 		return nil, err
 	}
-	if !config.ContainsAuth() {
-		// we can bail out early when there is no auth configured at all
+	if static == nil && fromHelpers == nil {
 		return nil, nil
 	}
 
-	auths := config.GetAuthConfigs()
+	if static == nil {
+		static = make(map[string]types.AuthConfig, len(fromHelpers))
+	}
+	maps.Copy(static, fromHelpers)
+	return withStableOrder(static), nil
+}
+
+// Static entries of the config and the entries its credential store and
+// helpers produce, kept apart because only the former were visible to whoever
+// wrote the config.
+func readConfigsSplit(r io.Reader, gate credHelperGate) (map[string]types.AuthConfig, map[string]types.AuthConfig, error) {
+	config := &configfile.ConfigFile{}
+	if err := config.LoadFromReader(r); err != nil {
+		return nil, nil, err
+	}
+	if !config.ContainsAuth() {
+		return nil, nil, nil
+	}
+
+	static := config.GetAuthConfigs()
+	fromHelpers := map[string]types.AuthConfig{}
 
 	if config.CredentialsStore != "" {
 		authsFromCredentialsStore, err := readConfigsFromCredentialsStore(config, gate)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		maps.Copy(auths, authsFromCredentialsStore)
+		maps.Copy(fromHelpers, authsFromCredentialsStore)
 	}
 
 	if config.CredentialHelpers != nil {
 		authsFromCredentialsHelpers, err := readConfigsFromCredentialsHelper(config, gate)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		maps.Copy(auths, authsFromCredentialsHelpers)
+		maps.Copy(fromHelpers, authsFromCredentialsHelpers)
 	}
 
-	return withStableOrder(auths), nil
+	return static, fromHelpers, nil
 }
 
 // withStableOrder converts the map of AuthConfigs to a slice of AuthConfigs, ordered by the map's key.

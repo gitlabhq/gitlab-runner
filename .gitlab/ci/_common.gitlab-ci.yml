@@ -1,22 +1,21 @@
 variables:
-  # renovate: datasource=docker depName=golang allowedVersions=/1\.26\..+/
-  RUBY_VERSION: "4.0.6"
-  GO_VERSION: "1.26.5"
-  GOLANGLINT_VERSION: "2.12.2"
+  RUBY_VERSION: "4.0.9"
+  GO_VERSION: "1.26.11"
+  GOLANGLINT_VERSION: "2.15.0"
   RUNNER_LINTERS_IMAGE: registry.gitlab.com/gitlab-org/ci-cd/runner-tools/runner-linters:${GOLANGLINT_VERSION}-go${GO_VERSION}
   RUNNER_IMAGES_REGISTRY: registry.gitlab.com/gitlab-org/ci-cd/runner-tools/base-images
-  RUNNER_IMAGES_VERSION: "0.0.49"
+  RUNNER_IMAGES_VERSION: "0.0.69"
   RUNNER_IMAGES_WINDOWS_GO_URL: https://gitlab.com/api/v4/projects/gitlab-org%2fci-cd%2frunner-tools%2fbase-images/packages/generic/runner-images/v${RUNNER_IMAGES_VERSION}/golang-windows-amd64.zip
   CI_IMAGE: "${RUNNER_IMAGES_REGISTRY}/ci:${RUNNER_IMAGES_VERSION}"
-  DOCS_HUGO_IMAGE: registry.gitlab.com/gitlab-org/technical-writing/docs-gitlab-com/docs-gitlab-com-builder:hugo-0.154.5
-  DOCS_LINT_IMAGE: registry.gitlab.com/gitlab-org/technical-writing/docs-gitlab-com/lint-markdown:alpine-3.24-vale-3.18.0-markdownlint2-0.23.2-lychee-0.24.2-rumdl-0.2.60
+  DOCS_HUGO_IMAGE: registry.gitlab.com/gitlab-org/technical-writing/docs-gitlab-com/docs-gitlab-com-builder:alpine-3.24-hugo-0.166.0
+  DOCS_LINT_IMAGE: registry.gitlab.com/gitlab-org/technical-writing/docs-gitlab-com/lint-markdown:alpine-3.24-vale-3.21.0-markdownlint2-0.23.2-lychee-0.24.2-rumdl-0.2.69
   # Feature flags
   FF_SCRIPT_SECTIONS: "true"
   FF_USE_FASTZIP: "true"
   FF_TIMESTAMPS: "true"
   # Following variables are used in some jobs to install specified software
   RELEASE_INDEX_GEN_VERSION: "latest"
-  DOCKER_VERSION: 29.7.2
+  DOCKER_VERSION: 29.10.1
   LICENSE_MANAGEMENT_SETUP_CMD: echo "Skip setup. Dependency already vendored"
   DOCS_GITLAB_REPO_SUFFIX: "runner"
   # We're overriding rules for the jobs that we want to run.
@@ -24,11 +23,15 @@ variables:
   DEPENDENCY_SCANNING_DISABLED: "true"
   TRANSFER_METER_FREQUENCY: "5s"
   CACHE_COMPRESSION_FORMAT: tarzstd
+  # Retry transient network failures, e.g. "Connection reset by peer"
+  GET_SOURCES_ATTEMPTS: "3"
+  # only the default branch pushes the Go cache, see workflow rules
+  GO_CACHE_POLICY: pull
   GO111MODULE: "on"
-  # renovate: datasource=docker depName=redhat/ubi9-micro versioning=redhat allowedVersions=/9\.4-[0-9]+/
   PACKAGES_ITERATION: "1"
-  ZSTD_VERSION: "1.5.7.20250308"
-  ZSTD_CHECKSUM: "a96dc5417943c03fa231bf2d6a586b7ae7254fa52fdc15d302f296b5ff88e1ff0f07120a720149eb82ea0f0c65444393ebf05d2ee1bd1db341b803ff65a2e675"
+  ZSTD_VERSION: "1.5.7"
+  ZSTD_WINDOWS_URL: https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-v${ZSTD_VERSION}-win64.zip
+  ZSTD_WINDOWS_CHECKSUM: "acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9"
   # This is the runner tag that will be used for Kubernetes jobs. The "kubernetes_runner" tags picks uses the general runner kubernetes
   # runner. There are two deployments for the kubernetes runners - blue and green. Use either "kubernetes_runner_blue" or
   # "kubernetes_runner_green" if a specific one is desired. Usually one of the two colors will be paused in the CI/CD UI
@@ -97,11 +100,8 @@ default:
     - mkdir -p "$GOCACHE"
     - ./ci/touch_git
   cache:
-    # per-branch key with fallback to default branch (main)
-    # allows main cache to warm caches for non-main branches
-    key: "${CI_JOB_NAME}-${CI_COMMIT_REF_SLUG}"
-    fallback_keys:
-      - "${CI_JOB_NAME}-${CI_DEFAULT_BRANCH}"
+    key: "${CI_JOB_NAME}-${CI_DEFAULT_BRANCH}"
+    policy: $GO_CACHE_POLICY
     paths:
       - $CI_PROJECT_DIR/.gocache/
 
@@ -114,11 +114,8 @@ default:
     - $env:GOCACHE = (Resolve-Path $env:GOCACHE).Path
     - ./ci/touch_git.ps1
   cache:
-    # per-branch key with fallback to default branch (main)
-    # allows main cache to warm caches for non-main branches
-    key: "${CI_JOB_NAME}-${CI_COMMIT_REF_SLUG}"
-    fallback_keys:
-      - "${CI_JOB_NAME}-${CI_DEFAULT_BRANCH}"
+    key: "${CI_JOB_NAME}-${CI_DEFAULT_BRANCH}"
+    policy: $GO_CACHE_POLICY
     paths:
       - $CI_PROJECT_DIR\.gocache\
 

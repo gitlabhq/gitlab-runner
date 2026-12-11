@@ -33,10 +33,12 @@ const (
 
 type requestCredentials interface {
 	GetURL() string
+	GetAPIURL() string
 	GetToken() string
 	GetTLSCAFile() string
 	GetTLSCertFile() string
 	GetTLSKeyFile() string
+	GetAllowHTTP2() *bool
 }
 
 var dialer = net.Dialer{
@@ -54,18 +56,28 @@ type client struct {
 	certFile          string
 	keyFile           string
 	caData            []byte
+	jobTLSFiles       *jobTLSFiles
 	updateTime        time.Time
 	lastIdleRefresh   time.Time
 	lastUpdate        string
 	connectionMaxAge  time.Duration
 	requester         requester
 	httpClientOptions HttpClientOptions
+	allowHTTP2        *bool
 }
 
 type ResponseTLSData struct {
 	CAChain  string
 	CertFile string
 	KeyFile  string
+}
+
+// TLS files for the job when api_url is set: the job connects to url, so it
+// must not get the chain of the manager's connection to api_url.
+type jobTLSFiles struct {
+	caFile   string
+	certFile string
+	keyFile  string
 }
 
 func (n *client) getLastUpdate() string {
@@ -106,11 +118,13 @@ func (n *client) ensureTLSConfig() {
 	}
 }
 
-// To ensure long-lived TLS connections pick up rotated certificates
-// and to ensure load balancers distribute connections evenly, limit
-// the age of a connection to 15 minutes. Go has an upstream proposal
-// to do this in https://github.com/golang/go/issues/54429, but this
-// feature is not yet available.
+// To ensure idle TLS connections pick up rotated certificates and allow
+// load balancers to redistribute idle connections, close them after the
+// configured maximum age. CloseIdleConnections does not interrupt active
+// requests or HTTP/2 streams, so long-lived active HTTP/2 connections can
+// outlive this limit. Go has an upstream proposal to limit connection age
+// in https://github.com/golang/go/issues/54429, but this feature is not yet
+// available.
 func (n *client) ensureTransportMaxAge() {
 	if n.connectionMaxAge == 0 {
 		return
@@ -144,9 +158,10 @@ func (n *client) addTLSCA(tlsConfig *tls.Config) {
 
 	data, err := os.ReadFile(file)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			logrus.Errorln("Failed to load", n.caFile, err)
-		}
+		// A missing file is an error too: discoverCertificates only sets the
+		// path when the file exists, so reaching here means the user configured
+		// a file that cannot be read.
+		logrus.WithError(err).WithField("file", file).Error("Failed to load TLS CA certificate file")
 		return
 	}
 
@@ -176,9 +191,10 @@ func (n *client) addTLSAuth(tlsConfig *tls.Config) {
 	// load TLS client keypair
 	certificate, err := tls.LoadX509KeyPair(n.certFile, n.keyFile)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			logrus.Errorln("Failed to load", n.certFile, n.keyFile, err)
-		}
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"file":     n.certFile,
+			"key_file": n.keyFile,
+		}).Error("Failed to load TLS client certificate and key pair")
 		return
 	}
 
@@ -196,12 +212,17 @@ func (n *client) createTransport() {
 	n.addTLSCA(&tlsConfig)
 	n.addTLSAuth(&tlsConfig)
 
+	forceAttemptHTTP2 := false
+	if n.allowHTTP2 != nil {
+		forceAttemptHTTP2 = *n.allowHTTP2
+	}
+
 	// create transport
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
-		Dial: func(network, addr string) (net.Conn, error) {
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			logrus.Debugln("Dialing:", network, addr, "...")
-			return dialer.Dial(network, addr)
+			return dialer.DialContext(ctx, network, addr)
 		},
 		TLSClientConfig:       &tlsConfig,
 		MaxIdleConns:          100,
@@ -209,6 +230,11 @@ func (n *client) createTransport() {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Minute,
+		ForceAttemptHTTP2:     forceAttemptHTTP2,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: 30 * time.Second,
+			PingTimeout:     15 * time.Second,
+		},
 	}
 	n.Timeout = common.DefaultNetworkClientTimeout
 
@@ -483,6 +509,10 @@ func getMessageFromJSONOrXMLResponse(res *http.Response) string {
 }
 
 func (n *client) getResponseTLSData(tls *tls.ConnectionState, resolveFullChain bool) (ResponseTLSData, error) {
+	if n.jobTLSFiles != nil {
+		return n.jobTLSFiles.responseTLSData()
+	}
+
 	TLSData := ResponseTLSData{
 		CertFile: n.certFile,
 		KeyFile:  n.keyFile,
@@ -494,6 +524,25 @@ func (n *client) getResponseTLSData(tls *tls.ConnectionState, resolveFullChain b
 	}
 
 	TLSData.CAChain = caChain
+
+	return TLSData, nil
+}
+
+func (f *jobTLSFiles) responseTLSData() (ResponseTLSData, error) {
+	TLSData := ResponseTLSData{
+		CertFile: f.certFile,
+		KeyFile:  f.keyFile,
+	}
+
+	if f.caFile == "" {
+		return TLSData, nil
+	}
+
+	data, err := os.ReadFile(f.caFile)
+	if err != nil {
+		return TLSData, fmt.Errorf("reading CA file for the job: %w", err)
+	}
+	TLSData.CAChain = string(data)
 
 	return TLSData, nil
 }
@@ -563,33 +612,77 @@ func withHttpClientOptions(opts HttpClientOptions) option {
 }
 
 func newClient(requestCredentials requestCredentials, collector *APIRequestsCollector, options ...option) (*client, error) {
-	url, err := url.Parse(fixCIURL(requestCredentials.GetURL()) + "/api/v4/")
+	apiURL, err := parseGitLabURL(requestCredentials.GetAPIURL())
 	if err != nil {
-		return nil, fmt.Errorf("parse URL: %w", err)
-	}
-
-	if url.Scheme != "http" && url.Scheme != "https" {
-		return nil, errors.New("only http or https scheme supported")
+		return nil, err
 	}
 
 	c := &client{
-		url:      url,
+		url:      apiURL,
 		caFile:   requestCredentials.GetTLSCAFile(),
 		certFile: requestCredentials.GetTLSCertFile(),
 		keyFile:  requestCredentials.GetTLSKeyFile(),
 	}
+	c.allowHTTP2 = requestCredentials.GetAllowHTTP2()
 	c.requester = newRetryRequester(&c.Client, collector)
 
 	for _, o := range options {
 		o(c)
 	}
 
-	if c.certDirectory != "" {
-		host := strings.Split(url.Host, ":")[0]
-		c.findCertificate(&c.caFile, host+".crt")
-		c.findCertificate(&c.certFile, host+".auth.crt")
-		c.findCertificate(&c.keyFile, host+".auth.key")
+	jobURL, err := parseGitLabURL(requestCredentials.GetURL())
+	if err != nil {
+		return nil, err
 	}
 
+	if !sameServer(apiURL, jobURL) {
+		c.jobTLSFiles = &jobTLSFiles{
+			caFile:   c.caFile,
+			certFile: c.certFile,
+			keyFile:  c.keyFile,
+		}
+		c.discoverCertificates(jobURL, &c.jobTLSFiles.caFile, &c.jobTLSFiles.certFile, &c.jobTLSFiles.keyFile)
+	}
+
+	c.discoverCertificates(apiURL, &c.caFile, &c.certFile, &c.keyFile)
+
 	return c, nil
+}
+
+func parseGitLabURL(base string) (*url.URL, error) {
+	u, err := url.Parse(fixCIURL(base) + "/api/v4/")
+	if err != nil {
+		return nil, fmt.Errorf("parse URL: %w", err)
+	}
+
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("only http or https scheme supported")
+	}
+
+	return u, nil
+}
+
+func sameServer(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && a.Hostname() == b.Hostname() && portOrDefault(a) == portOrDefault(b)
+}
+
+func portOrDefault(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func (n *client) discoverCertificates(u *url.URL, caFile, certFile, keyFile *string) {
+	if n.certDirectory == "" {
+		return
+	}
+
+	host := u.Hostname()
+	n.findCertificate(caFile, host+".crt")
+	n.findCertificate(certFile, host+".auth.crt")
+	n.findCertificate(keyFile, host+".auth.key")
 }

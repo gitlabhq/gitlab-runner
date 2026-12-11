@@ -3,6 +3,7 @@ package kubernetes
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"gitlab.com/gitlab-org/gitlab-runner/common"
@@ -20,6 +22,7 @@ import (
 	kubeerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 var _ common.SuspendableExecutor = (*executor)(nil)
@@ -58,10 +61,28 @@ func (s *executor) overlayConfigMapName() string {
 // isHostUserEnabled returns false to isolate the linux user namespace of the pod from that of the host.
 // Read more https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/
 func (s *executor) isHostUserEnabled() *bool {
-	if !s.usesSuspendResume() {
-		return nil
+	f := false
+	if s.configurationOverwrites.hostUsers != nil && !*s.configurationOverwrites.hostUsers {
+		return &f
 	}
-	return new(false)
+	if s.usesSuspendResume() {
+		if s.configurationOverwrites.hostUsers != nil {
+			s.BuildLogger.Warningln(
+				"suspend/resume requires pod to use user namespaces and has overwritten actual " +
+					"configuration which is to use host's user namespace")
+		}
+		return &f
+	}
+	// Setting ProcMount to Unmasked requires the HostUsers value in the pod spec to be false
+	if s.Config.Kubernetes.UsesProcMountUnmasked() {
+		if s.configurationOverwrites.hostUsers != nil {
+			s.BuildLogger.Warningln(
+				"proc_mount unmasked requires pod to use user namespaces and has overwritten actual " +
+					"configuration which is to use host's user namespace")
+		}
+		return &f
+	}
+	return s.configurationOverwrites.hostUsers
 }
 
 // injectSuspendCap ensures CAP_SYS_ADMIN is present in c's security context
@@ -88,6 +109,10 @@ func injectSuspendCap(c *api.Container) {
 func (s *executor) guardSuspendCompatibility() error {
 	if !s.usesSuspendResume() {
 		return nil
+	}
+
+	if err := s.guardSweepVisibility(); err != nil {
+		return err
 	}
 
 	if s.Build.Runner.ID <= 0 {
@@ -117,20 +142,6 @@ func (s *executor) guardSuspendCompatibility() error {
 				"legacy code path. Disable that feature flag to use suspendable environments")
 	}
 
-	if s.Build.IsFeatureFlagOn(featureflags.KubernetesHonorEntrypoint) {
-		for name, svc := range s.options.Services {
-			if len(svc.Entrypoint) > 0 || len(svc.Command) > 0 {
-				return fmt.Errorf(
-					"suspend/resume is not compatible with FF_KUBERNETES_HONOR_ENTRYPOINT when "+
-						"a service (%q) declares an explicit entrypoint or command: the flag changes "+
-						"how the overlay entrypoint is threaded through the service container, "+
-						"causing the service to be unreachable after pivot_root. "+
-						"Disable FF_KUBERNETES_HONOR_ENTRYPOINT to use suspendable environments "+
-						"with overlay-wrapped service containers", name)
-			}
-		}
-	}
-
 	if err := s.guardSuspendCapabilityDrop(); err != nil {
 		return err
 	}
@@ -140,6 +151,47 @@ func (s *executor) guardSuspendCompatibility() error {
 	}
 
 	return s.guardSuspendReservedMountPaths()
+}
+
+// guardSweepVisibility refuses to create a suspended environment the cleanup
+// loop cannot see, since nothing would ever remove it after the TTL. The loop
+// runs only for runners that enable FF_SUSPENDABLE_ENVIRONMENTS in their
+// configuration, and only lists the configured namespace unless
+// NamespacePerJob is set. Release-only resumes are allowed through: they remove
+// an environment rather than leave one behind.
+func (s *executor) guardSweepVisibility() error {
+	if !s.Build.WillSuspend() {
+		return nil
+	}
+
+	if !s.Build.Runner.IsFeatureFlagOn(featureflags.SuspendableEnvironments) {
+		return &common.BuildError{
+			Inner: errors.New(
+				"suspend requires FF_SUSPENDABLE_ENVIRONMENTS to be enabled in [runners.feature_flags] " +
+					"of the runner configuration, not as a CI/CD variable or in [runners] environment: " +
+					"the cleanup loop that removes suspended environments " +
+					"after runtime_environment_ttl only runs for runners that enable it"),
+			FailureReason: common.ConfigurationError,
+		}
+	}
+
+	// A resume reuses an environment that already exists in the namespace from
+	// its key, so only a first run can create one outside the swept namespace.
+	if s.isResume || s.Config.Kubernetes.NamespacePerJob {
+		return nil
+	}
+
+	if swept := runtimeEnvironmentNamespace(s.Config.Kubernetes); s.configurationOverwrites.namespace != swept {
+		return &common.BuildError{
+			Inner: fmt.Errorf(
+				"suspend requires the job to run in namespace %q, which the cleanup loop sweeps, but it "+
+					"resolves to %q: namespace overwrites are not supported for suspendable jobs",
+				swept, s.configurationOverwrites.namespace),
+			FailureReason: common.ConfigurationError,
+		}
+	}
+
+	return nil
 }
 
 // guardSuspendCapabilityDrop rejects the job if cap_drop would undo the
@@ -366,6 +418,16 @@ func (s *executor) ensureSuspendResources(ctx context.Context) error {
 		if err := s.ensureSuspendRootfsPVC(ctx); err != nil {
 			return fmt.Errorf("creating suspend PVC: %w", err)
 		}
+		// The label only lets the cleanup loop delete the namespace later.
+		// Missing cleanup permissions must not break suspend, so warn and
+		// carry on: the labelled PVC is still swept, only the namespace stays.
+		if err := s.labelRuntimeEnvironmentNamespace(ctx); err != nil {
+			msg := "failed to label build namespace for suspended environment cleanup; " +
+				"the namespace will not be removed after the TTL"
+			s.BuildLogger.Warningln(fmt.Sprintf("%s: %v", msg, err))
+			// Operators fix the RBAC, so tell the manager log too.
+			s.Build.Log().WithError(err).Warningln(msg)
+		}
 	}
 	if err := s.createOverlayConfigMap(ctx); err != nil {
 		return fmt.Errorf("creating overlay ConfigMap: %w", err)
@@ -404,6 +466,14 @@ func (s *executor) buildSuspendPVC(name string, storageQty resource.Quantity) *a
 	pvc := &api.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name,
+			Labels: map[string]string{
+				common.RuntimeEnvironmentRunnerIDLabel: s.runtimeEnvironmentRunnerID(),
+				// Stamped once: the PVC outlives every suspend and resume,
+				// so resumes and the cleanup loop check this expiry rather
+				// than whatever TTL their own manager is configured with.
+				common.RuntimeEnvironmentExpiresAtLabel: common.FormatRuntimeEnvironmentExpiry(
+					s.Config.RuntimeEnvironmentExpiresAt(time.Now())),
+			},
 		},
 		Spec: api.PersistentVolumeClaimSpec{
 			AccessModes: []api.PersistentVolumeAccessMode{api.ReadWriteOnce},
@@ -422,16 +492,57 @@ func (s *executor) buildSuspendPVC(name string, storageQty resource.Quantity) *a
 	return pvc
 }
 
+func (s *executor) runtimeEnvironmentRunnerID() string {
+	return strconv.FormatInt(s.Build.Runner.ID, 10)
+}
+
+// labelRuntimeEnvironmentNamespace marks a per-job namespace as part of a
+// suspended environment so the cleanup loop can delete it once its PVC is
+// gone. It runs only after the PVC exists, so the loop never sees a labelled
+// namespace that is still being set up.
+func (s *executor) labelRuntimeEnvironmentNamespace(ctx context.Context) error {
+	if !s.Config.Kubernetes.NamespacePerJob {
+		return nil
+	}
+
+	patch, err := labelsMergePatch(map[string]string{
+		common.RuntimeEnvironmentRunnerIDLabel: s.runtimeEnvironmentRunnerID(),
+	})
+	if err != nil {
+		return err
+	}
+
+	//nolint:gocritic // kubeAPI annotation, not commented-out code
+	// kubeAPI: namespaces, patch, FF_SUSPENDABLE_ENVIRONMENTS=true,kubernetes.NamespacePerJob=true
+	_, err = s.kubeClient.CoreV1().Namespaces().Patch(ctx, s.configurationOverwrites.namespace,
+		types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return fmt.Errorf("patch namespace %q: %w", s.configurationOverwrites.namespace, err)
+	}
+	return nil
+}
+
+// labelsMergePatch builds a JSON merge patch that sets metadata.labels.
+func labelsMergePatch(labels map[string]string) ([]byte, error) {
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{"labels": labels},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal labels patch: %w", err)
+	}
+	return patch, nil
+}
+
+// retainsSuspendedEnvironment reports whether Cleanup must keep the
+// environment: the job suspended, or it is a resume that failed in Prepare
+// or failed in Run before its pod existed, so the environment can be
+// resumed again.
+func (s *executor) retainsSuspendedEnvironment() bool {
+	return s.suspended || (s.isResume && (!s.resumeStarted || s.pod == nil))
+}
+
 func (s *executor) deleteSuspendRootfsPVC(ctx context.Context) {
-	if s.suspendRootfsPVCName == "" {
-		return
-	}
-	if s.suspended {
-		return
-	}
-	// For a resume job, retain the PVC if no pod was created — Prepare failed
-	// before the job ran, so the user can retry with the same environment.
-	if s.isResume && s.pod == nil {
+	if s.suspendRootfsPVCName == "" || s.retainsSuspendedEnvironment() {
 		return
 	}
 	//nolint:gocritic // kubeAPI annotation, not commented-out code
@@ -457,6 +568,12 @@ func (s *executor) createOverlayConfigMap(ctx context.Context) error {
 	cm := &api.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: s.overlayConfigMapName(),
+			// Lets releaseRuntimeEnvironment remove a ConfigMap that a crashed
+			// job left behind.
+			Labels: map[string]string{
+				common.RuntimeEnvironmentRunnerIDLabel: s.runtimeEnvironmentRunnerID(),
+				runtimeEnvironmentPVCLabel:             s.suspendRootfsPVCName,
+			},
 		},
 		Data: map[string]string{
 			overlayScriptKey: overlayEntrypointScript,
@@ -489,9 +606,11 @@ func (s *executor) createOverlayConfigMap(ctx context.Context) error {
 	return nil
 }
 
-func (s *executor) deleteOverlayConfigMap(ctx context.Context) {
+// deleteOverlayConfigMap reports false only when the delete failed, so the
+// caller can keep the PVC that lets the cleanup loop find the ConfigMap.
+func (s *executor) deleteOverlayConfigMap(ctx context.Context) bool {
 	if s.Build == nil || s.kubeClient == nil || s.configurationOverwrites == nil {
-		return
+		return true
 	}
 	name := s.overlayConfigMapName()
 	//nolint:gocritic // kubeAPI annotation, not commented-out code
@@ -500,7 +619,9 @@ func (s *executor) deleteOverlayConfigMap(ctx context.Context) {
 		Delete(ctx, name, metav1.DeleteOptions{})
 	if err != nil && !kubeerrors.IsNotFound(err) {
 		s.BuildLogger.Warningln(fmt.Sprintf("failed to delete overlay ConfigMap %q: %v", name, err))
+		return false
 	}
+	return true
 }
 
 // suspendVolumes returns the 2 volumes required by a suspendable pod:
@@ -554,9 +675,9 @@ func (s *executor) Suspend(_ context.Context) (url.Values, error) {
 }
 
 // Resume restores workload state from fields produced by a prior Suspend() call.
-// SECURITY: callers must validate RunnerID and SystemID from the full RuntimeEnvironmentKey
-// before calling this method. Resume() only validates executor-specific fields
-// (namespace, PVC name). Identity validation is the caller's responsibility.
+// SECURITY: callers must validate RunnerID from the full RuntimeEnvironmentKey
+// before calling this method. Resume() checks the namespace and the PVC:
+// the PVC must exist, belong to this runner, and not be expired or deleted.
 func (s *executor) Resume(ctx context.Context, fields url.Values) error {
 	if s.configurationOverwrites == nil {
 		return errors.New("resume: executor not initialized")
@@ -579,11 +700,21 @@ func (s *executor) Resume(ctx context.Context, fields url.Values) error {
 	// creation.
 	//nolint:gocritic // kubeAPI annotation, not commented-out code
 	// kubeAPI: namespaces, get, FF_SUSPENDABLE_ENVIRONMENTS=true
-	if _, err := s.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil {
+	namespace, err := s.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
 		if kubeerrors.IsNotFound(err) {
-			return fmt.Errorf("resume: namespace %q no longer exists; the suspended environment cannot be resumed", ns)
+			return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf(
+				"resume: namespace %q no longer exists; the suspended environment cannot be resumed", ns))
 		}
-		return fmt.Errorf("resume: checking namespace %q exists: %w", ns, err)
+		return permanentIfForbidden(fmt.Errorf("resume: checking namespace %q exists: %w", ns, err))
+	}
+	if namespace.DeletionTimestamp != nil {
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf(
+			"resume: namespace %q is being deleted; the suspended environment cannot be resumed", ns))
+	}
+
+	if err := s.checkSuspendPVCResumable(ctx, ns, pvc); err != nil {
+		return err
 	}
 
 	// A resume pod cannot honor a configured namespace override: the
@@ -603,8 +734,74 @@ func (s *executor) Resume(ctx context.Context, fields url.Values) error {
 	return nil
 }
 
+// checkSuspendPVCResumable refuses a resume onto a PVC that is gone, being
+// deleted, owned by another runner, or past the expiry stamped on it when it
+// was created. A PVC without a valid stamp cannot be checked, so it is refused
+// too. The cleanup loop waits a grace period past the expiry before deleting.
+// A resume whose pod mounts the PVC inside that period is not affected by
+// cleanup.
+func (s *executor) checkSuspendPVCResumable(ctx context.Context, ns, name string) error {
+	//nolint:gocritic // kubeAPI annotation, not commented-out code
+	// kubeAPI: persistentvolumeclaims, get, FF_SUSPENDABLE_ENVIRONMENTS=true
+	pvc, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name, metav1.GetOptions{})
+	if kubeerrors.IsNotFound(err) {
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf(
+			"resume: PVC %q no longer exists in namespace %q", name, ns))
+	}
+	if err != nil {
+		return permanentIfForbidden(fmt.Errorf("resume: getting PVC %q in namespace %q: %w", name, ns, err))
+	}
+
+	if pvc.DeletionTimestamp != nil {
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf(
+			"resume: PVC %q in namespace %q is being deleted", name, ns))
+	}
+
+	// The key names the PVC, but only the label ties it to a runner: in a
+	// shared namespace a key could otherwise name another runner's PVC.
+	owner, want := pvc.Labels[common.RuntimeEnvironmentRunnerIDLabel], s.runtimeEnvironmentRunnerID()
+	if owner == "" {
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf(
+			"resume: PVC %q in namespace %q has no runner ID label", name, ns))
+	}
+	if owner != want {
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf(
+			"resume: PVC %q in namespace %q belongs to runner %q, not this runner %q", name, ns, owner, want))
+	}
+
+	stamp := pvc.Labels[common.RuntimeEnvironmentExpiresAtLabel]
+	if stamp == "" {
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf(
+			"resume: PVC %q in namespace %q has no expiry stamp", name, ns))
+	}
+
+	expiresAt, err := common.ParseRuntimeEnvironmentExpiry(stamp)
+	if err != nil {
+		return common.NewRuntimeEnvironmentUnavailableError(fmt.Errorf(
+			"resume: PVC %q in namespace %q: %w", name, ns, err))
+	}
+
+	if err := common.CheckRuntimeEnvironmentExpiry(expiresAt, time.Now()); err != nil {
+		return fmt.Errorf("resume: PVC %q in namespace %q: %w", name, ns, err)
+	}
+	return nil
+}
+
+// permanentIfForbidden turns a Forbidden API error into a BuildError so
+// prepare is not retried: a missing RBAC permission does not fix itself
+// between attempts. Other errors are returned unchanged and stay retryable.
+func permanentIfForbidden(err error) error {
+	if !kubeerrors.IsForbidden(err) {
+		return err
+	}
+	return &common.BuildError{
+		Inner:         fmt.Errorf("%w (check the RBAC permissions of the runner's service account)", err),
+		FailureReason: common.ConfigurationError,
+	}
+}
+
 // prepareResume is called from Prepare() when the build carries an RuntimeEnvironmentKey.
-// It parses the key, validates runner and system identity, and delegates state
+// It parses the key, validates the runner ID, and delegates state
 // restoration to Resume(). It is a no-op for first-run jobs.
 func (s *executor) prepareResume(options common.ExecutorPrepareOptions) error {
 	raw := options.Build.RuntimeEnvironmentKey()
@@ -621,10 +818,8 @@ func (s *executor) prepareResume(options common.ExecutorPrepareOptions) error {
 		return fmt.Errorf("prepareResume: environment key runner ID %d does not match this runner ID %d",
 			envKey.RunnerID, s.Build.Runner.ID)
 	}
-	if envKey.SystemID != s.Build.Runner.GetSystemID() {
-		return fmt.Errorf("prepareResume: environment key system ID %q does not match this system ID %q",
-			envKey.SystemID, s.Build.Runner.GetSystemID())
-	}
+	// The system ID is not checked: it changes when a manager moves to another
+	// machine, and any manager of the registration may resume its environments.
 
 	return s.Resume(options.Context, envKey.Fields)
 }

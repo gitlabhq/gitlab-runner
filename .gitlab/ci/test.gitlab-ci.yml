@@ -36,7 +36,6 @@ unit test:
     - .unit tests kubernetes limits
   timeout: 60m
   needs:
-    - "clone test repo"
     - "prepare done"
   script:
     - make splitic
@@ -51,10 +50,22 @@ unit test:
 .linux integration test:
   extends:
     - .docker
+  services:
+    - docker:${DOCKER_VERSION}-dind
+    # Serves the fixture repositories (see base-images, dockerfiles/tests) so
+    # jobs clone locally instead of from gitlab.com. The fixtures pin the
+    # alias to an address because containers started inside dind cannot
+    # resolve it.
+    - name: ${RUNNER_IMAGES_REGISTRY}/git-server:${RUNNER_IMAGES_VERSION}
+      alias: git-server
+  variables:
+    RUNNER_TEST_GIT_SERVER_URL: "http://git-server:8080"
 
 .with outer token:
   variables:
     OUTER_CI_JOB_TOKEN: ${CI_JOB_TOKEN}
+    OUTER_CI_JOB_URL: ${CI_JOB_URL}
+    OUTER_CI_PROJECT_PATH: ${CI_PROJECT_PATH}
 
 integration test:
   extends:
@@ -63,7 +74,6 @@ integration test:
     - .linux integration test
     - .with outer token
   needs:
-    - "clone test repo"
     - "prebuilt helper images"
     - "prepare done"
   script:
@@ -275,17 +285,56 @@ fuzz variable mask:
     - New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
       -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
     - $ProgressPreference = 'SilentlyContinue'
-    - (Measure-Command { curl -o golang-windows-amd64.zip $env:RUNNER_IMAGES_WINDOWS_GO_URL }).TotalSeconds
+    - Write-Host ("Go download took {0}s" -f [math]::Round((Measure-Command { curl -o golang-windows-amd64.zip $env:RUNNER_IMAGES_WINDOWS_GO_URL }).TotalSeconds))
     - if (Test-Path "C:\Program Files\Go") { Remove-Item -Path "C:\Program Files\Go" -Recurse -Force }
     - New-Item -Path "C:\Program Files\Go" -ItemType Directory > $null
-    - (Measure-Command { 7z x .\golang-windows-amd64.zip -o"C:\Program Files\Go" }).TotalSeconds
+    - Write-Host ("Go extract took {0}s" -f [math]::Round((Measure-Command { 7z x .\golang-windows-amd64.zip -o"C:\Program Files\Go" }).TotalSeconds))
     - rm golang-windows-amd64.zip
     - $env:Path = "C:\Program Files\Go\bin;$env:Path"
     - go version
+    - git --version
+    - cmd /c "git credential-manager --version 2>&1 & exit 0"
+    - Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n="UsedGB";e={[math]::Round($_.Used/1GB,1)}}, @{n="FreeGB";e={[math]::Round($_.Free/1GB,1)}} | Out-String | Write-Host
     - echo $env:GOCACHE
     - go env GOCACHE
     - go install gitlab.com/gitlab-org/ci-cd/runner-tools/splitic@latest
     - $env:Path += ";$(go env GOPATH)/bin"
+  after_script:
+    - |
+      if ($env:CI_JOB_STATUS -eq 'failed') {
+        $ErrorActionPreference = 'Continue'
+        Write-Host "Job failed. Failed tests and host state follow."
+        $quarantined = @(Get-Content "ci/.test-failures.$env:WINDOWS_VERSION.txt" -ErrorAction SilentlyContinue)
+        $failed = @(Get-ChildItem .splitic -Filter 'junit_*.xml' -ErrorAction SilentlyContinue | ForEach-Object {
+          $cases = @(([xml](Get-Content -Raw $_.FullName)).SelectNodes('//testcase'))
+          $passed = @($cases | Where-Object { -not $_.failure } | ForEach-Object { "$($_.classname) $($_.name)" })
+          $cases | Where-Object { $_.failure -and $_.name -notin $quarantined } |
+            ForEach-Object { "$($_.classname) $($_.name)" } | Where-Object { $_ -notin $passed }
+        } | Sort-Object -Unique)
+        if ($failed.Count -eq 0) {
+          Write-Host "No failed test case in the junit report. A test timeout or panic, a step before the tests, or a job timeout leaves none: search this log for 'panic:' and for the first error."
+        }
+        $failed | Select-Object -First 50 | ForEach-Object { Write-Host "FAILED $_" }
+        $os = Get-CimInstance Win32_OperatingSystem
+        Write-Host ("Memory MB: free {0} of {1}. Last boot: {2}" -f [math]::Round($os.FreePhysicalMemory / 1KB), [math]::Round($os.TotalVisibleMemorySize / 1KB), $os.LastBootUpTime)
+        if ($env:CI_JOB_STARTED_AT) {
+          $jobAge = (Get-Date).ToUniversalTime() - [datetime]::Parse($env:CI_JOB_STARTED_AT, [cultureinfo]::InvariantCulture).ToUniversalTime()
+          if (((Get-Date) - $os.LastBootUpTime) -lt $jobAge) {
+            Write-Host "The host restarted during this job. The data below describes the host after the restart."
+          }
+        }
+        $showEvent = {
+          $text = ($_.Message -replace '\s+', ' ')
+          "{0:u} {1} id={2} {3}" -f $_.TimeCreated, $_.ProviderName, $_.Id, $text.Substring(0, [math]::Min(600, $text.Length))
+        }
+        $since = (Get-Date).AddMinutes(-90)
+        Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n="UsedGB";e={[math]::Round($_.Used/1GB,1)}}, @{n="FreeGB";e={[math]::Round($_.Free/1GB,1)}} | Out-String | Write-Host
+        Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 | Format-Table Name, Id, @{n="MemMB";e={[math]::Round($_.WorkingSet64/1MB)}} | Out-String | Write-Host
+        Get-WinEvent -FilterHashtable @{LogName = 'Application', 'System'; Level = 1, 2; StartTime = $since} -MaxEvents 30 -ErrorAction SilentlyContinue | ForEach-Object $showEvent | Write-Host
+        Get-WinEvent -FilterHashtable @{LogName = 'System'; Id = 41, 1074, 6005, 6006, 6008; StartTime = $since} -MaxEvents 10 -ErrorAction SilentlyContinue | ForEach-Object $showEvent | Write-Host
+        Get-WinEvent -FilterHashtable @{LogName = 'System'; ProviderName = 'Microsoft-Windows-Resource-Exhaustion-Detector'; StartTime = $since} -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object $showEvent | Write-Host
+      }
+      exit 0
   artifacts:
     paths:
       - .splitic/
@@ -300,8 +349,7 @@ fuzz variable mask:
   extends:
     - .windows test
   parallel: 2
-  needs:
-    - "clone test repo"
+  needs: []
   #- 'prepare done'
   script:
     - splitic test -flaky .flaky-tests.txt -junit-report .splitic/junit_${WINDOWS_VERSION}_${CI_NODE_INDEX}.xml -quarantined ci/.test-failures.${WINDOWS_VERSION}.txt -cover-report .splitic/cover_windows_${CI_NODE_INDEX}.profile -cover -coverpkg gitlab.com/gitlab-org/gitlab-runner/... -env-passthrough ./scripts/envs/allowlist_common.env -env-passthrough ./scripts/envs/allowlist_windows.env -fail-exit-code 99 ./... -- -timeout 30m
@@ -317,13 +365,38 @@ fuzz variable mask:
   retry: !reference [.retry_flaky_integration, retry]
   script:
     # pre-pull windows images before starting tests
-    - choco install -y zstandard --version=$ZSTD_VERSION --checksum64=$ZSTD_CHECKSUM; if ($LASTEXITCODE -ne 0) { Write-Host "choco install exited with code $LASTEXITCODE"; exit $LASTEXITCODE }
-    - zstd -d out/helper-images/prebuilt-windows-${WINDOWS_PREBUILT}-x86_64.docker.tar.zst
-    - $output = docker load --input "out/helper-images/prebuilt-windows-${WINDOWS_PREBUILT}-x86_64.docker.tar" 2>&1
+    - |
+      $zstdDir = "$env:TEMP\zstd"
+      $zstdZip = "$env:TEMP\zstd-win64.zip"
+      foreach ($attempt in 1..5) {
+        curl.exe -fsSL --connect-timeout 10 --max-time 60 -o $zstdZip $ZSTD_WINDOWS_URL
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $zstdZip) -and (Get-FileHash $zstdZip -Algorithm SHA256).Hash -eq $ZSTD_WINDOWS_CHECKSUM) { break }
+        if ($attempt -eq 5) { Write-Host "zstd download failed after $attempt attempts"; exit 1 }
+        Start-Sleep -Seconds 10
+      }
+      7z e -y $zstdZip -o"$zstdDir" zstd.exe -r > $null
+      $env:Path = "$zstdDir;$env:Path"
+    - zstd -d --rm out/helper-images/prebuilt-windows-${WINDOWS_PREBUILT}-x86_64.docker.tar.zst
+    - |
+      $output = cmd /c "docker load --input out\helper-images\prebuilt-windows-${WINDOWS_PREBUILT}-x86_64.docker.tar 2>&1"
+      $loadExitCode = $LASTEXITCODE
+      $output | Write-Host
+      if ($loadExitCode -ne 0) {
+        Write-Host "docker load failed with exit code $loadExitCode"
+        Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n="UsedGB";e={[math]::Round($_.Used/1GB,1)}}, @{n="FreeGB";e={[math]::Round($_.Free/1GB,1)}} | Out-String | Write-Host
+        cmd /c "docker info 2>&1"
+        cmd /c "docker system df 2>&1"
+        exit 1
+      }
+    # The loaded tarball is several gigabytes; the tests have run out of disk
+    # with it left behind.
+    - Remove-Item -Force "out/helper-images/prebuilt-windows-${WINDOWS_PREBUILT}-x86_64.docker.tar"
     - $image_id = ($output | Select-String "Loaded image ID:").ToString().Split()[3]
     - docker tag ${image_id} gitlab/gitlab-runner-helper:x86_64-bleeding-${WINDOWS_VERSION}
     - docker tag ${image_id} registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-latest-${WINDOWS_VERSION}
-    - docker pull registry.gitlab.com/gitlab-org/ci-cd/tests/liveness:0.1.0
+    # The liveness test service for this Windows version, so the tests do not
+    # pull it one at a time.
+    - docker pull "${RUNNER_IMAGES_REGISTRY}/liveness:${RUNNER_IMAGES_VERSION}-nanoserver-$($env:WINDOWS_PREBUILT -replace '^(servercore|nanoserver)-','')"
     - docker network create -d "nat" test-network
     - docker network rm test-network
     - go install gitlab.com/gitlab-org/fleeting/fleeting-plugin-static/cmd/fleeting-plugin-static@latest

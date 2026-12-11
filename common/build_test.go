@@ -7,14 +7,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -29,6 +32,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	helpers_secrets "gitlab.com/gitlab-org/gitlab-runner/helpers/secrets"
+	"gitlab.com/gitlab-org/gitlab-runner/referees"
 	"gitlab.com/gitlab-org/gitlab-runner/session"
 	"gitlab.com/gitlab-org/gitlab-runner/session/terminal"
 	"gitlab.com/gitlab-org/gitlab-runner/steps"
@@ -51,6 +55,111 @@ func init() {
 type mockSuspendableExecutor struct {
 	*MockExecutor
 	*MockSuspendableExecutor
+}
+
+func TestBuildReleasesExecutorCapacityBeforeFinalUpdate(t *testing.T) {
+	afterBuild := []string{"finish", "cleanup", "release", "final update"}
+	afterScript := slices.Concat([]string{"script returns"}, afterBuild)
+
+	tests := map[string]struct {
+		prepareErr error
+		runErr     error
+		// canceled and timedOut end the job while the script is running. The script
+		// returns once its context is done, unless scriptStuck keeps it running.
+		canceled    bool
+		timedOut    bool
+		scriptStuck bool
+		expected    []string
+	}{
+		"job succeeds": {expected: afterScript},
+		"job fails":    {runErr: errors.New("build failed"), expected: afterScript},
+		"prepare fails": {
+			prepareErr: &BuildError{Inner: errors.New("prepare failed")},
+			expected:   []string{"cleanup", "release", "final update"},
+		},
+		"job is canceled": {canceled: true, expected: afterScript},
+		"job times out":   {timedOut: true, expected: afterScript},
+		// Build.run gives up after WaitForBuildFinishTimeout and the script outlives the release.
+		"job times out and the script keeps running": {
+			timedOut:    true,
+			scriptStuck: true,
+			expected:    slices.Concat(afterBuild, []string{"script returns"}),
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				executor, provider := setupMockExecutorAndProvider(t)
+				var sequence []string
+				record := func(event string) func(mock.Arguments) {
+					return func(mock.Arguments) { sequence = append(sequence, event) }
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				unblockScript := make(chan struct{})
+
+				executor.On("Prepare", mock.Anything).Return(tc.prepareErr).Once()
+				executor.On("Cleanup").Run(record("cleanup")).Once()
+				if tc.prepareErr == nil {
+					executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+					executor.On("Run", matchBuildStage("step_script")).Run(func(args mock.Arguments) {
+						if tc.canceled {
+							cancel()
+						}
+						if tc.canceled || tc.timedOut {
+							<-args.Get(0).(ExecutorCommand).Context.Done()
+						}
+						if tc.scriptStuck {
+							<-unblockScript
+						}
+						sequence = append(sequence, "script returns")
+					}).Return(tc.runErr).Once()
+					executor.On("Run", mock.Anything).Return(nil)
+					executor.On("Finish", mock.Anything).Run(record("finish")).Once()
+				}
+
+				build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
+				build.ReleaseExecutorCapacity = func() { sequence = append(sequence, "release") }
+				if tc.timedOut {
+					build.Job.RunnerInfo.Timeout = 1
+				}
+
+				wantErr := tc.prepareErr != nil || tc.runErr != nil || tc.canceled || tc.timedOut
+				trace := NewMockLightJobTrace(t)
+				trace.On("IsStdout").Return(true)
+				trace.On("SetCancelFunc", mock.Anything)
+				trace.On("SetAbortFunc", mock.Anything).Once()
+				trace.On("SetSupportedFailureReasonMapper", mock.Anything).Maybe()
+				if wantErr {
+					trace.On("Fail", mock.Anything, mock.Anything).Run(record("final update")).Return(nil).Once()
+				} else {
+					trace.On("Success").Run(record("final update")).Return(nil).Once()
+				}
+
+				start := time.Now()
+				err := build.Run(ctx, &Config{}, trace)
+				if tc.scriptStuck {
+					assert.GreaterOrEqual(t, time.Since(start), WaitForBuildFinishTimeout)
+				}
+				switch {
+				case tc.canceled:
+					require.ErrorIs(t, err, &BuildError{FailureReason: JobCanceled})
+				case tc.timedOut:
+					require.ErrorIs(t, err, &BuildError{FailureReason: JobExecutionTimeout})
+				case wantErr:
+					require.Error(t, err)
+				default:
+					require.NoError(t, err)
+				}
+
+				close(unblockScript)
+				synctest.Wait()
+				assert.Equal(t, tc.expected, sequence)
+			})
+		})
+	}
 }
 
 func TestBuildPredefinedVariables(t *testing.T) {
@@ -599,6 +708,71 @@ func TestBuildPrepareScriptTimeout(t *testing.T) {
 	assert.Contains(t, err.Error(), "exceeded timeout of 50ms")
 }
 
+type contextAwareMockExecutor struct {
+	*MockExecutor
+	contexts []context.Context
+}
+
+func (c *contextAwareMockExecutor) SetContext(ctx context.Context) {
+	c.contexts = append(c.contexts, ctx)
+}
+
+func TestBuildPrepareTimeoutDoesNotLeakToSubsequentStages(t *testing.T) {
+	mockExecutor := NewMockExecutor(t)
+	executor := &contextAwareMockExecutor{MockExecutor: mockExecutor}
+	provider := NewMockExecutorProvider(t)
+
+	provider.On("GetFeatures", mock.Anything).Return(nil).Once()
+	provider.On("Create").Return(executor).Once()
+
+	var prepareCtx context.Context
+	mockExecutor.On("Prepare", mock.Anything).Run(func(args mock.Arguments) {
+		options := args.Get(0).(ExecutorPrepareOptions)
+		prepareCtx = options.Context
+	}).Return(nil).Once()
+
+	mockExecutor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+	mockExecutor.On("Run", matchBuildStage(BuildStagePrepare)).Return(nil).Once()
+	mockExecutor.On("Run", matchBuildStage(BuildStageGetSources)).Return(func(cmd ExecutorCommand) error {
+		// Wait until prepareCtx has exceeded its deadline
+		<-prepareCtx.Done()
+		assert.ErrorIs(t, context.Cause(prepareCtx), ErrJobPrepareTimeout)
+		// Ensure cmd.Context is still valid (not cancelled)
+		assert.NoError(t, cmd.Context.Err())
+		// Ensure executor's latest context is still valid (not cancelled)
+		require.NotEmpty(t, executor.contexts)
+		latestCtx := executor.contexts[len(executor.contexts)-1]
+		assert.NoError(t, latestCtx.Err())
+		assert.NotEqual(t, prepareCtx, latestCtx)
+		return nil
+	}).Once()
+	mockExecutor.On("Run", mock.Anything).Return(nil)
+	mockExecutor.On("Finish", mock.Anything).Once()
+	mockExecutor.On("Cleanup").Once()
+
+	cfg := &RunnerConfig{
+		RunnerSettings: RunnerSettings{
+			Executor:       t.Name(),
+			PrepareTimeout: new(10 * time.Millisecond),
+		},
+	}
+
+	res, err := GetSuccessfulBuild()
+	require.NoError(t, err)
+	build, err := NewBuild(res, cfg, nil, nil, provider)
+	require.NoError(t, err)
+
+	err = build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
+	assert.NoError(t, err)
+
+	// Verify SetContext was called and the context passed was NOT the expired prepareCtx
+	require.NotEmpty(t, executor.contexts)
+	for _, ctx := range executor.contexts {
+		assert.NotEqual(t, prepareCtx, ctx)
+		assert.NotErrorIs(t, context.Cause(ctx), ErrJobPrepareTimeout)
+	}
+}
+
 func TestBuildPrepareErrorNotMistakenForTimeout(t *testing.T) {
 	PreparationRetryInterval = 0
 
@@ -768,35 +942,37 @@ func TestJobFailure(t *testing.T) {
 }
 
 func TestJobFailureOnExecutionTimeout(t *testing.T) {
-	executor, provider := setupMockExecutorAndProvider(t)
-	executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).
-		Return(nil).Once()
-	executor.On("Cleanup").Once()
+	synctest.Test(t, func(t *testing.T) {
+		executor, provider := setupMockExecutorAndProvider(t)
+		executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).
+			Return(nil).Once()
+		executor.On("Cleanup").Once()
 
-	// Succeed a build script
-	executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
-	executor.On("Run", matchBuildStage("step_script")).Run(func(mock.Arguments) {
-		time.Sleep(2 * time.Second)
-	}).Return(nil)
-	executor.On("Run", mock.Anything).Return(nil)
-	executor.On("Finish", mock.Anything).Once()
+		// Succeed a build script
+		executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+		executor.On("Run", matchBuildStage("step_script")).Run(func(mock.Arguments) {
+			time.Sleep(2 * time.Second)
+		}).Return(nil)
+		executor.On("Run", mock.Anything).Return(nil)
+		executor.On("Finish", mock.Anything).Once()
 
-	build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
-	build.Job.RunnerInfo.Timeout = 1
+		build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
+		build.Job.RunnerInfo.Timeout = 1
 
-	trace := NewMockLightJobTrace(t)
-	trace.On("IsStdout").Return(true)
-	trace.On("SetCancelFunc", mock.Anything).Twice()
-	trace.On("SetAbortFunc", mock.Anything).Once()
-	trace.On("SetSupportedFailureReasonMapper", mock.Anything).Once()
-	trace.On("Fail", mock.Anything, JobFailureData{Reason: JobExecutionTimeout, Mode: JobExecutionModeTraditional}).Run(func(arguments mock.Arguments) {
-		assert.Error(t, arguments.Get(0).(error))
-	}).Return(nil).Once()
+		trace := NewMockLightJobTrace(t)
+		trace.On("IsStdout").Return(true)
+		trace.On("SetCancelFunc", mock.Anything).Twice()
+		trace.On("SetAbortFunc", mock.Anything).Once()
+		trace.On("SetSupportedFailureReasonMapper", mock.Anything).Once()
+		trace.On("Fail", mock.Anything, JobFailureData{Reason: JobExecutionTimeout, Mode: JobExecutionModeTraditional}).Run(func(arguments mock.Arguments) {
+			assert.Error(t, arguments.Get(0).(error))
+		}).Return(nil).Once()
 
-	err := build.Run(t.Context(), &Config{}, trace)
+		err := build.Run(t.Context(), &Config{}, trace)
 
-	expectedErr := &BuildError{FailureReason: JobExecutionTimeout}
-	assert.ErrorIs(t, err, expectedErr)
+		expectedErr := &BuildError{FailureReason: JobExecutionTimeout}
+		assert.ErrorIs(t, err, expectedErr)
+	})
 }
 
 func TestRunFailureRunsAfterScriptAndArtifactsOnFailure(t *testing.T) {
@@ -834,29 +1010,31 @@ func TestRunFailureRunsAfterScriptAndArtifactsOnFailure(t *testing.T) {
 }
 
 func TestGetSourcesRunFailure(t *testing.T) {
-	executor, provider := setupMockExecutorAndProvider(t)
-	executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).
-		Return(nil).Once()
-	executor.On("Cleanup").Once()
+	synctest.Test(t, func(t *testing.T) {
+		executor, provider := setupMockExecutorAndProvider(t)
+		executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).
+			Return(nil).Once()
+		executor.On("Cleanup").Once()
 
-	// Fail a build script
-	executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
-	executor.On("Run", matchBuildStage(BuildStagePrepare)).Return(nil).Once()
-	for attempt := range 10 {
-		if attempt == 0 {
-			executor.On("Run", matchBuildStage(BuildStageClearWorktree)).Return(nil)
+		// Fail a build script
+		executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+		executor.On("Run", matchBuildStage(BuildStagePrepare)).Return(nil).Once()
+		for attempt := range 10 {
+			if attempt == 0 {
+				executor.On("Run", matchBuildStage(BuildStageClearWorktree)).Return(nil)
+			}
+			executor.On("Run", matchBuildStage(BuildStageGetSources)).Return(errors.New("build fail"))
 		}
-		executor.On("Run", matchBuildStage(BuildStageGetSources)).Return(errors.New("build fail"))
-	}
-	executor.On("Run", matchBuildStage(BuildStageArchiveOnFailureCache)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageUploadOnFailureArtifacts)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageCleanup)).Return(nil).Once()
-	executor.On("Finish", errors.New("build fail")).Once()
+		executor.On("Run", matchBuildStage(BuildStageArchiveOnFailureCache)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageUploadOnFailureArtifacts)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageCleanup)).Return(nil).Once()
+		executor.On("Finish", errors.New("build fail")).Once()
 
-	build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
-	build.Variables = append(build.Variables, spec.Variable{Key: "GET_SOURCES_ATTEMPTS", Value: "3"})
-	err := build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
-	assert.EqualError(t, err, "build fail")
+		build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
+		build.Variables = append(build.Variables, spec.Variable{Key: "GET_SOURCES_ATTEMPTS", Value: "3"})
+		err := build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
+		assert.EqualError(t, err, "build fail")
+	})
 }
 
 func TestExecutePrepareScripts_SkipsGetSourcesOnResume(t *testing.T) {
@@ -895,26 +1073,28 @@ func TestExecutePrepareScripts_SkipsGetSourcesOnResume(t *testing.T) {
 }
 
 func TestArtifactDownloadRunFailure(t *testing.T) {
-	executor, provider := setupMockExecutorAndProvider(t)
-	executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).
-		Return(nil).Once()
-	executor.On("Cleanup").Once()
+	synctest.Test(t, func(t *testing.T) {
+		executor, provider := setupMockExecutorAndProvider(t)
+		executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).
+			Return(nil).Once()
+		executor.On("Cleanup").Once()
 
-	// Fail a build script
-	executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
-	executor.On("Run", matchBuildStage(BuildStagePrepare)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageGetSources)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageRestoreCache)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageDownloadArtifacts)).Return(errors.New("build fail")).Times(3)
-	executor.On("Run", matchBuildStage(BuildStageArchiveOnFailureCache)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageUploadOnFailureArtifacts)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageCleanup)).Return(nil).Once()
-	executor.On("Finish", errors.New("build fail")).Once()
+		// Fail a build script
+		executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+		executor.On("Run", matchBuildStage(BuildStagePrepare)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageGetSources)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageRestoreCache)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageDownloadArtifacts)).Return(errors.New("build fail")).Times(3)
+		executor.On("Run", matchBuildStage(BuildStageArchiveOnFailureCache)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageUploadOnFailureArtifacts)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageCleanup)).Return(nil).Once()
+		executor.On("Finish", errors.New("build fail")).Once()
 
-	build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
-	build.Variables = append(build.Variables, spec.Variable{Key: "ARTIFACT_DOWNLOAD_ATTEMPTS", Value: "3"})
-	err := build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
-	assert.EqualError(t, err, "build fail")
+		build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
+		build.Variables = append(build.Variables, spec.Variable{Key: "ARTIFACT_DOWNLOAD_ATTEMPTS", Value: "3"})
+		err := build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
+		assert.EqualError(t, err, "build fail")
+	})
 }
 
 func TestArtifactUploadRunFailure(t *testing.T) {
@@ -998,25 +1178,27 @@ func TestUploadArtifactsOnArchiveCacheFailure(t *testing.T) {
 }
 
 func TestRestoreCacheRunFailure(t *testing.T) {
-	executor, provider := setupMockExecutorAndProvider(t)
-	executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).
-		Return(nil).Once()
-	executor.On("Cleanup").Once()
+	synctest.Test(t, func(t *testing.T) {
+		executor, provider := setupMockExecutorAndProvider(t)
+		executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).
+			Return(nil).Once()
+		executor.On("Cleanup").Once()
 
-	// Fail a build script
-	executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
-	executor.On("Run", matchBuildStage(BuildStagePrepare)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageGetSources)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageRestoreCache)).Return(errors.New("build fail")).Times(3)
-	executor.On("Run", matchBuildStage(BuildStageArchiveOnFailureCache)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageUploadOnFailureArtifacts)).Return(nil).Once()
-	executor.On("Run", matchBuildStage(BuildStageCleanup)).Return(nil).Once()
-	executor.On("Finish", errors.New("build fail")).Once()
+		// Fail a build script
+		executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+		executor.On("Run", matchBuildStage(BuildStagePrepare)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageGetSources)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageRestoreCache)).Return(errors.New("build fail")).Times(3)
+		executor.On("Run", matchBuildStage(BuildStageArchiveOnFailureCache)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageUploadOnFailureArtifacts)).Return(nil).Once()
+		executor.On("Run", matchBuildStage(BuildStageCleanup)).Return(nil).Once()
+		executor.On("Finish", errors.New("build fail")).Once()
 
-	build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
-	build.Variables = append(build.Variables, spec.Variable{Key: "RESTORE_CACHE_ATTEMPTS", Value: "3"})
-	err := build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
-	assert.EqualError(t, err, "build fail")
+		build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
+		build.Variables = append(build.Variables, spec.Variable{Key: "RESTORE_CACHE_ATTEMPTS", Value: "3"})
+		err := build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
+		assert.EqualError(t, err, "build fail")
+	})
 }
 
 func TestRunWrongAttempts(t *testing.T) {
@@ -1043,32 +1225,34 @@ func TestRunWrongAttempts(t *testing.T) {
 }
 
 func TestRunSuccessOnSecondAttempt(t *testing.T) {
-	executor, provider := setupMockExecutorAndProvider(t)
+	synctest.Test(t, func(t *testing.T) {
+		executor, provider := setupMockExecutorAndProvider(t)
 
-	// We run everything once
-	executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	executor.On("Finish", mock.Anything).Once()
-	executor.On("Cleanup").Once()
+		// We run everything once
+		executor.On("Prepare", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		executor.On("Finish", mock.Anything).Once()
+		executor.On("Cleanup").Once()
 
-	// Run script successfully
-	executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+		// Run script successfully
+		executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
 
-	var getSourcesRunAttempts int
-	executor.On("Run", mock.Anything).Return(func(cmd ExecutorCommand) error {
-		if cmd.Stage == BuildStageGetSources {
-			getSourcesRunAttempts++
-			if getSourcesRunAttempts == 1 {
-				return errors.New("build fail")
+		var getSourcesRunAttempts int
+		executor.On("Run", mock.Anything).Return(func(cmd ExecutorCommand) error {
+			if cmd.Stage == BuildStageGetSources {
+				getSourcesRunAttempts++
+				if getSourcesRunAttempts == 1 {
+					return errors.New("build fail")
+				}
 			}
-		}
-		return nil
-	})
+			return nil
+		})
 
-	build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
-	build.Variables = append(build.Variables, spec.Variable{Key: "GET_SOURCES_ATTEMPTS", Value: "3"})
-	err := build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
-	assert.NoError(t, err)
-	assert.Equal(t, 2, getSourcesRunAttempts)
+		build := registerExecutorWithSuccessfulBuild(t, provider, new(RunnerConfig))
+		build.Variables = append(build.Variables, spec.Variable{Key: "GET_SOURCES_ATTEMPTS", Value: "3"})
+		err := build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
+		assert.NoError(t, err)
+		assert.Equal(t, 2, getSourcesRunAttempts)
+	})
 }
 
 func TestDebugTrace(t *testing.T) {
@@ -1419,6 +1603,147 @@ func TestIsFeatureFlagOn(t *testing.T) {
 	}
 }
 
+func TestShouldCollapseBuildSection(t *testing.T) {
+	tests := map[string]struct {
+		flagOn bool
+		stage  BuildStage
+		want   bool
+	}{
+		"disabled flag preserves existing section state": {
+			stage: BuildStageGetSources,
+		},
+		"enabled flag collapses setup section": {
+			flagOn: true,
+			stage:  BuildStagePrepareExecutor,
+			want:   true,
+		},
+		"enabled flag collapses post-script cleanup section": {
+			flagOn: true,
+			stage:  BuildStageCleanup,
+			want:   true,
+		},
+		"enabled flag leaves main script section visible": {
+			flagOn: true,
+			stage:  BuildStage("step_script"),
+		},
+		"enabled flag leaves native user step visible": {
+			flagOn: true,
+			stage:  BuildStage("step_build"),
+		},
+		"enabled flag leaves concrete whole-job section visible": {
+			flagOn: true,
+			stage:  BuildStage("concrete"),
+		},
+		"enabled flag leaves after script visible": {
+			flagOn: true,
+			stage:  BuildStageAfterScript,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			featureFlags := make(map[string]bool)
+			if tc.flagOn {
+				featureFlags[featureflags.CollapseBuildSections] = true
+			}
+
+			build := &Build{
+				Runner: &RunnerConfig{
+					RunnerSettings: RunnerSettings{
+						FeatureFlags: featureFlags,
+					},
+				},
+			}
+
+			assert.Equal(t, tc.want, build.shouldCollapseBuildSection(tc.stage))
+		})
+	}
+}
+
+func TestBuildSectionCollapseTrace(t *testing.T) {
+	tests := map[string]struct {
+		stage     BuildStage
+		collapsed bool
+		native    bool
+		run       func(*testing.T, *Build, *Trace)
+	}{
+		"prepare executor": {
+			stage:     BuildStagePrepareExecutor,
+			collapsed: true,
+			run: func(t *testing.T, build *Build, _ *Trace) {
+				executor := NewMockExecutor(t)
+				executor.On("Prepare", mock.Anything).Return(nil).Once()
+				provider := NewMockExecutorProvider(t)
+				provider.On("Create").Return(executor).Once()
+				_, err := build.executeBuildSection(ExecutorPrepareOptions{Context: t.Context()}, provider)
+				require.NoError(t, err)
+			},
+		},
+		"resolve secrets": {
+			stage:     BuildStageResolveSecrets,
+			collapsed: true,
+			run: func(t *testing.T, build *Build, trace *Trace) {
+				resolver := NewMockSecretsResolver(t)
+				resolver.On("Resolve", build.Secrets).Return(nil, nil).Once()
+				build.secretsResolver = func(_ logger, _ SecretResolverRegistry, _ func(string) bool) (SecretsResolver, error) {
+					return resolver, nil
+				}
+				require.NoError(t, build.executeResolveSecretsStage(trace))
+			},
+		},
+		"get sources":   {stage: BuildStageGetSources, collapsed: true},
+		"cleanup":       {stage: BuildStageCleanup, collapsed: true},
+		"after script":  {stage: BuildStageAfterScript},
+		"step script":   {stage: BuildStage("step_script")},
+		"native setup":  {stage: BuildStagePrepare, collapsed: true, native: true},
+		"native script": {stage: BuildStage("step_build"), native: true},
+		"concrete":      {stage: BuildStage("concrete"), native: true},
+	}
+
+	for name, tc := range tests {
+		for _, flagOn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/flag=%t", name, flagOn), func(t *testing.T) {
+				var output bytes.Buffer
+				trace := &Trace{Writer: &output}
+				log, _ := test.NewNullLogger()
+				build := &Build{
+					Job: spec.Job{ID: 1, Features: spec.GitlabFeatures{TraceSections: true}},
+					Runner: &RunnerConfig{RunnerSettings: RunnerSettings{
+						FeatureFlags: map[string]bool{featureflags.CollapseBuildSections: flagOn},
+					}},
+					BuildDir:     t.TempDir(),
+					allVariables: spec.Variables{},
+					logger:       buildlogger.New(trace, logrus.NewEntry(log), buildlogger.Options{}),
+				}
+
+				switch {
+				case tc.run != nil:
+					tc.run(t, build, trace)
+				case tc.native:
+					server := stepstest.New(t)
+					err := build.executeStepStage(t.Context(), server.Connector(), tc.stage, []schema.Step{}, func(cancel context.CancelFunc) {
+						cancel()
+					})
+					require.ErrorIs(t, err, ErrJobCanceled)
+				default:
+					executor := NewMockExecutor(t)
+					executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"})
+					executor.On("Run", matchBuildStage(tc.stage)).Return(nil).Once()
+					require.NoError(t, build.executeStage(t.Context(), tc.stage, executor))
+				}
+				require.NoError(t, build.logger.Close())
+
+				suffix := ""
+				if flagOn && tc.collapsed {
+					suffix = `\[collapsed=true\]`
+				}
+				assert.Regexp(t, `section_start:[0-9]+:`+string(tc.stage)+suffix+"\r", output.String())
+				assert.Regexp(t, `section_end:[0-9]+:`+string(tc.stage)+"\r", output.String())
+			})
+		}
+	}
+}
+
 func TestIsFeatureFlagOn_SetWithRunnerVariables(t *testing.T) {
 	tests := map[string]struct {
 		variable      string
@@ -1572,6 +1897,218 @@ func TestGetAllVariables_FeatureFlagResolution(t *testing.T) {
 				assert.Equal(t, tc.runnerFeatureFlags[testFF], build.IsFeatureFlagOn(testFF),
 					"TOML settings should take precedence over job variables")
 			}
+		})
+	}
+}
+
+// variablesWithKey returns every variable in variables named key, in order.
+func variablesWithKey(variables spec.Variables, key string) spec.Variables {
+	var matching spec.Variables
+	for _, variable := range variables {
+		if variable.Key == key {
+			matching = append(matching, variable)
+		}
+	}
+
+	return matching
+}
+
+func TestGetAllVariables_RunnerEnvironment(t *testing.T) {
+	build := &Build{
+		Runner: &RunnerConfig{
+			RunnerSettings: RunnerSettings{
+				Environment: []string{
+					"RUNNER_ENV_VARIABLE=runner-value",
+					// Named like a feature flag, but no feature flag has this name.
+					"FF_NOT_A_FEATURE_FLAG=true",
+				},
+			},
+		},
+	}
+
+	allVars := build.GetAllVariables()
+
+	tests := map[string]string{
+		"RUNNER_ENV_VARIABLE":   "runner-value",
+		"FF_NOT_A_FEATURE_FLAG": "true",
+	}
+
+	for key, expectedValue := range tests {
+		t.Run(key, func(t *testing.T) {
+			matching := variablesWithKey(allVars, key)
+			require.Len(t, matching, 1, "the runner environment variable should reach the job once")
+			assert.Equal(t, expectedValue, matching[0].Value)
+			assert.True(t, matching[0].Internal)
+		})
+	}
+}
+
+func TestGetAllVariables_FeatureFlagFromRunnerEnvironment(t *testing.T) {
+	testFF := featureflags.NetworkPerBuild
+
+	tests := map[string]struct {
+		runnerFeatureFlags map[string]bool
+		environment        []string
+		jobVariables       spec.Variables
+		expectedFFValue    string
+	}{
+		"runner environment enables the flag": {
+			environment:     []string{testFF + "=true"},
+			expectedFFValue: "true",
+		},
+		"runner environment enables the flag with 1": {
+			environment:     []string{testFF + "=1"},
+			expectedFFValue: "true",
+		},
+		"TOML overrides the runner environment": {
+			runnerFeatureFlags: map[string]bool{testFF: true},
+			environment:        []string{testFF + "=false"},
+			expectedFFValue:    "true",
+		},
+		"job variable overrides the runner environment": {
+			environment:     []string{testFF + "=false"},
+			jobVariables:    spec.Variables{{Key: testFF, Value: "true"}},
+			expectedFFValue: "true",
+		},
+		"TOML disables the flag the runner environment enables": {
+			runnerFeatureFlags: map[string]bool{testFF: false},
+			environment:        []string{testFF + "=true"},
+			expectedFFValue:    "false",
+		},
+		"job variable disables the flag the runner environment enables": {
+			environment:     []string{testFF + "=true"},
+			jobVariables:    spec.Variables{{Key: testFF, Value: "false"}},
+			expectedFFValue: "false",
+		},
+		"runner environment value that is not a boolean": {
+			environment:     []string{testFF + "=yes"},
+			expectedFFValue: "false",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			build := &Build{
+				Runner: &RunnerConfig{
+					RunnerSettings: RunnerSettings{
+						FeatureFlags: tc.runnerFeatureFlags,
+						Environment:  tc.environment,
+					},
+				},
+				Job: spec.Job{
+					Variables: tc.jobVariables,
+				},
+			}
+
+			// The job environment carries the feature flag once, with its resolved value:
+			// a container spec does not define it twice, and the job sees the value
+			// IsFeatureFlagOn reports.
+			matching := variablesWithKey(build.GetAllVariables(), testFF)
+			require.Len(t, matching, 1, "the feature flag should be defined once")
+			assert.Equal(t, tc.expectedFFValue, matching[0].Value)
+			assert.Equal(t, strconv.FormatBool(build.IsFeatureFlagOn(testFF)), matching[0].Value,
+				"the job environment should match IsFeatureFlagOn")
+		})
+	}
+}
+
+func TestGetAllVariables_FeatureFlagNotABooleanUsesDefault(t *testing.T) {
+	testFF := featureflags.UseDirectDownload // defaults to true
+
+	build := &Build{
+		Runner: &RunnerConfig{
+			RunnerSettings: RunnerSettings{
+				Environment: []string{testFF + "=yes"},
+			},
+		},
+	}
+
+	matching := variablesWithKey(build.GetAllVariables(), testFF)
+	require.Len(t, matching, 1)
+	assert.Equal(t, "true", matching[0].Value)
+	assert.True(t, build.IsFeatureFlagOn(testFF))
+	assert.Contains(t, errors.Join(build.Settings().Errors...).Error(),
+		testFF+": could not parse feature flag, expected bool, using default value: true")
+}
+
+func TestGetAllVariables_FeatureFlagFromSecrets(t *testing.T) {
+	testFF := featureflags.NetworkPerBuild
+
+	tests := map[string]struct {
+		runnerFeatureFlags map[string]bool
+		expectedFFValue    string
+	}{
+		"secret enables the flag": {
+			expectedFFValue: "true",
+		},
+		"TOML disables the flag a secret enables": {
+			runnerFeatureFlags: map[string]bool{testFF: false},
+			expectedFFValue:    "false",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			build := &Build{
+				Runner: &RunnerConfig{
+					RunnerSettings: RunnerSettings{
+						FeatureFlags: tc.runnerFeatureFlags,
+					},
+				},
+				secretsVariables: spec.Variables{{Key: testFF, Value: "true"}},
+			}
+
+			// A secret named like a feature flag is not defined again after the
+			// resolved value, so the job sees the value IsFeatureFlagOn reports.
+			matching := variablesWithKey(build.GetAllVariables(), testFF)
+			require.Len(t, matching, 1, "the feature flag should be defined once")
+			assert.Equal(t, tc.expectedFFValue, matching[0].Value)
+			assert.Equal(t, strconv.FormatBool(build.IsFeatureFlagOn(testFF)), matching[0].Value,
+				"the job environment should match IsFeatureFlagOn")
+		})
+	}
+}
+
+func TestGetAllVariables_FeatureFlagFromSecretAndJobVariable(t *testing.T) {
+	testFF := featureflags.NetworkPerBuild
+
+	build := &Build{
+		Runner:           &RunnerConfig{},
+		Job:              spec.Job{Variables: spec.Variables{{Key: testFF, Value: "false"}}},
+		secretsVariables: spec.Variables{{Key: testFF, Value: "true"}},
+	}
+
+	// A secret takes precedence over a job variable with the same name.
+	matching := variablesWithKey(build.GetAllVariables(), testFF)
+	require.Len(t, matching, 1, "the feature flag should be defined once")
+	assert.Equal(t, "true", matching[0].Value)
+	assert.Equal(t, strconv.FormatBool(build.IsFeatureFlagOn(testFF)), matching[0].Value)
+}
+
+func TestSettings_FeatureFlagErrorOmitsMaskedValue(t *testing.T) {
+	testFF := featureflags.NetworkPerBuild
+	const value = "hunter2-secret"
+	masked := spec.Variables{{Key: testFF, Value: value, Masked: true}}
+
+	tests := map[string]*Build{
+		"masked secret": {
+			Runner:           &RunnerConfig{},
+			secretsVariables: masked,
+		},
+		"masked job variable": {
+			Runner: &RunnerConfig{},
+			Job:    spec.Job{Variables: masked},
+		},
+	}
+
+	for name, build := range tests {
+		t.Run(name, func(t *testing.T) {
+			// GetAllVariables leaves out a variable named like a feature flag, so
+			// its value is not masked in the job log, where these errors are printed.
+			output := errors.Join(build.Settings().Errors...).Error()
+			assert.Contains(t, output, testFF+": could not parse feature flag, expected bool")
+			assert.NotContains(t, output, value)
+			assert.False(t, build.IsFeatureFlagOn(testFF))
 		})
 	}
 }
@@ -2345,12 +2882,54 @@ func TestGitSubmoduleUpdateFlags(t *testing.T) {
 	}
 }
 
+func TestGitLFSPullFlags(t *testing.T) {
+	tests := map[string]struct {
+		value          string
+		expectedResult []string
+	}{
+		"empty lfs pull flags": {
+			value:          "",
+			expectedResult: nil,
+		},
+		"use custom lfs pull flags": {
+			value:          "--exclude=assets/**",
+			expectedResult: []string{"--exclude=assets/**"},
+		},
+		"use custom lfs pull flags with multiple arguments": {
+			value:          "--include=*.bin,*.png --exclude=large/**",
+			expectedResult: []string{"--include=*.bin,*.png", "--exclude=large/**"},
+		},
+		"disabled": {
+			value:          "none",
+			expectedResult: []string{},
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			build := &Build{
+				Runner: &RunnerConfig{},
+				Job: spec.Job{
+					Variables: spec.Variables{
+						{Key: "GIT_LFS_PULL_FLAGS", Value: test.value},
+					},
+				},
+			}
+
+			result := build.GetGitLFSPullFlags()
+			assert.Equal(t, test.expectedResult, result)
+		})
+	}
+}
+
 func TestDefaultVariables(t *testing.T) {
+	boolPtr := func(value bool) *bool { return &value }
 	tests := map[string]struct {
 		jobVariables  spec.Variables
 		rootDir       string
 		key           string
 		expectedValue string
+		allowHTTP2    *bool
 	}{
 		"get default CI_SERVER value": {
 			jobVariables:  spec.Variables{},
@@ -2398,6 +2977,36 @@ func TestDefaultVariables(t *testing.T) {
 			key:           "CI_BUILD_NETWORK_NAME",
 			expectedValue: "runner-1234-0-0-0",
 		},
+		"RUNNER_ALLOW_HTTP2 resolves to false when runner configuration is unset": {
+			rootDir:       "/builds",
+			key:           "RUNNER_ALLOW_HTTP2",
+			expectedValue: "false",
+		},
+		"RUNNER_ALLOW_HTTP2 false is exposed to helper processes": {
+			rootDir:       "/builds",
+			key:           "RUNNER_ALLOW_HTTP2",
+			expectedValue: "false",
+			allowHTTP2:    boolPtr(false),
+		},
+		"RUNNER_ALLOW_HTTP2 true is exposed to helper processes": {
+			rootDir:       "/builds",
+			key:           "RUNNER_ALLOW_HTTP2",
+			expectedValue: "true",
+			allowHTTP2:    boolPtr(true),
+		},
+		"job variable cannot override runner HTTP2 configuration": {
+			jobVariables:  spec.Variables{{Key: "RUNNER_ALLOW_HTTP2", Value: "true", Public: true}},
+			rootDir:       "/builds",
+			key:           "RUNNER_ALLOW_HTTP2",
+			expectedValue: "false",
+			allowHTTP2:    boolPtr(false),
+		},
+		"job variable cannot override unset runner HTTP2 configuration": {
+			jobVariables:  spec.Variables{{Key: "RUNNER_ALLOW_HTTP2", Value: "true", Public: true}},
+			rootDir:       "/builds",
+			key:           "RUNNER_ALLOW_HTTP2",
+			expectedValue: "false",
+		},
 	}
 
 	for name, test := range tests {
@@ -2411,7 +3020,8 @@ func TestDefaultVariables(t *testing.T) {
 				},
 				Runner: &RunnerConfig{
 					RunnerCredentials: RunnerCredentials{
-						Token: "1234",
+						Token:      "1234",
+						AllowHTTP2: test.allowHTTP2,
 					},
 				},
 			}
@@ -2760,6 +3370,11 @@ func TestWrapSecretResolvingError(t *testing.T) {
 			err:                   fmt.Errorf("resolving secrets: %w", helpers_secrets.NewResolvingExternalDependencyError(assert.AnError)),
 			expectedFailureReason: RunnerExternalDependencyFailure,
 		},
+		"configuration error wrapped with the secret name becomes ConfigurationError build error": {
+			err: fmt.Errorf("resolving secrets: %w",
+				fmt.Errorf("resolving secret %q: %w", "TEST_SECRET", helpers_secrets.NewResolvingConfigurationError(assert.AnError))),
+			expectedFailureReason: ConfigurationError,
+		},
 		"existing build error is preserved": {
 			err:                   &BuildError{FailureReason: JobCanceled, Inner: assert.AnError},
 			expectedFailureReason: JobCanceled,
@@ -2821,74 +3436,76 @@ func TestSecretsResolvingWithRetry(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logrusLogger := logrus.New()
-			hook := test.NewLocal(logrusLogger)
+			synctest.Test(t, func(t *testing.T) {
+				logrusLogger := logrus.New()
+				hook := test.NewLocal(logrusLogger)
 
-			// Create a mock executor provider
-			var p *MockExecutorProvider
-			if tt.expectedError {
-				p = NewMockExecutorProvider(t)
-			} else {
-				p = setupSuccessfulMockExecutor(t, func(options ExecutorPrepareOptions) error { return nil })
-			}
-
-			secretsResolverMock := NewMockSecretsResolver(t)
-
-			for _, shouldFail := range tt.resolverFailurePattern {
-				if shouldFail {
-					secretsResolverMock.On("Resolve", secrets).
-						Return(nil, errors.New("simulated resolver failure")).Once()
+				// Create a mock executor provider
+				var p *MockExecutorProvider
+				if tt.expectedError {
+					p = NewMockExecutorProvider(t)
 				} else {
-					secretsResolverMock.On("Resolve", secrets).
-						Return(spec.Variables{{Key: "TEST_SECRET", Value: "resolved"}}, nil).Once()
+					p = setupSuccessfulMockExecutor(t, func(options ExecutorPrepareOptions) error { return nil })
 				}
-			}
 
-			res, err := GetSuccessfulBuild()
-			require.NoError(t, err)
-			res.Secrets = secrets
+				secretsResolverMock := NewMockSecretsResolver(t)
 
-			rc := new(RunnerConfig)
-			rc.RunnerSettings.Executor = t.Name()
+				for _, shouldFail := range tt.resolverFailurePattern {
+					if shouldFail {
+						secretsResolverMock.On("Resolve", secrets).
+							Return(nil, errors.New("simulated resolver failure")).Once()
+					} else {
+						secretsResolverMock.On("Resolve", secrets).
+							Return(spec.Variables{{Key: "TEST_SECRET", Value: "resolved"}}, nil).Once()
+					}
+				}
 
-			build, err := NewBuild(res, rc, nil, nil, p)
-			assert.NoError(t, err)
+				res, err := GetSuccessfulBuild()
+				require.NoError(t, err)
+				res.Secrets = secrets
 
-			build.logger = buildlogger.New(nil, logrus.NewEntry(logrusLogger), buildlogger.Options{})
+				rc := new(RunnerConfig)
+				rc.RunnerSettings.Executor = t.Name()
 
-			build.Variables = append(build.Variables, spec.Variable{
-				Key:   "SECRETS_RETRIEVAL_ATTEMPTS",
-				Value: tt.attempts,
+				build, err := NewBuild(res, rc, nil, nil, p)
+				assert.NoError(t, err)
+
+				build.logger = buildlogger.New(nil, logrus.NewEntry(logrusLogger), buildlogger.Options{})
+
+				build.Variables = append(build.Variables, spec.Variable{
+					Key:   "SECRETS_RETRIEVAL_ATTEMPTS",
+					Value: tt.attempts,
+				})
+
+				build.secretsResolver = func(_ logger, _ SecretResolverRegistry, _ func(string) bool) (SecretsResolver, error) {
+					return secretsResolverMock, nil
+				}
+
+				build.initSettings()
+				build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = true
+
+				err = build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
+
+				if tt.expectedError {
+					assert.Error(t, err, "Expected error when final attempt fails")
+				} else {
+					assert.NoError(t, err, "Expected no error when an attempt succeeds")
+				}
+
+				// Count retry messages in the logs
+				retryMessageCount := 0
+				for _, entry := range hook.AllEntries() {
+					if strings.Contains(entry.Message, "Retrying...") {
+						retryMessageCount++
+					}
+				}
+
+				assert.Equal(t, tt.expectedRetryCount, retryMessageCount,
+					"Expected %d retry messages but found %d", tt.expectedRetryCount, retryMessageCount)
+
+				// Verify all expected calls were made
+				secretsResolverMock.AssertExpectations(t)
 			})
-
-			build.secretsResolver = func(_ logger, _ SecretResolverRegistry, _ func(string) bool) (SecretsResolver, error) {
-				return secretsResolverMock, nil
-			}
-
-			build.initSettings()
-			build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = true
-
-			err = build.Run(t.Context(), &Config{}, &Trace{Writer: os.Stdout})
-
-			if tt.expectedError {
-				assert.Error(t, err, "Expected error when final attempt fails")
-			} else {
-				assert.NoError(t, err, "Expected no error when an attempt succeeds")
-			}
-
-			// Count retry messages in the logs
-			retryMessageCount := 0
-			for _, entry := range hook.AllEntries() {
-				if strings.Contains(entry.Message, "Retrying...") {
-					retryMessageCount++
-				}
-			}
-
-			assert.Equal(t, tt.expectedRetryCount, retryMessageCount,
-				"Expected %d retry messages but found %d", tt.expectedRetryCount, retryMessageCount)
-
-			// Verify all expected calls were made
-			secretsResolverMock.AssertExpectations(t)
 		})
 	}
 }
@@ -3481,6 +4098,17 @@ func TestGetStageTimeoutContexts(t *testing.T) {
 				"RUNNER_AFTER_SCRIPT_TIMEOUT": 5 * time.Minute,
 			},
 			contains:   []string{"RUNNER_SCRIPT_TIMEOUT timeout: 60m is longer than job timeout."},
+			jobTimeout: 40 * time.Minute,
+		},
+		"after_script timeout longer than job timeout": {
+			variables: map[string]string{
+				"RUNNER_AFTER_SCRIPT_TIMEOUT": "60m",
+			},
+			expected: map[string]time.Duration{
+				"RUNNER_SCRIPT_TIMEOUT":       40 * time.Minute,
+				"RUNNER_AFTER_SCRIPT_TIMEOUT": 40 * time.Minute,
+			},
+			contains:   []string{"RUNNER_AFTER_SCRIPT_TIMEOUT timeout: 60m is longer than job timeout."},
 			jobTimeout: 40 * time.Minute,
 		},
 	}
@@ -4889,76 +5517,78 @@ func TestBuild_attemptExecuteStage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Set up logger with test hook to capture log messages
-			logger := logrus.New()
-			hook := test.NewLocal(logger)
+			synctest.Test(t, func(t *testing.T) {
+				// Set up logger with test hook to capture log messages
+				logger := logrus.New()
+				hook := test.NewLocal(logger)
 
-			// Create a mock executor
-			executor := NewMockExecutor(t)
-			executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"}).Maybe()
+				// Create a mock executor
+				executor := NewMockExecutor(t)
+				executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"}).Maybe()
 
-			// Set up the executor to fail or succeed based on the pattern
-			for _, shouldFail := range tt.executorFailurePattern {
-				if shouldFail {
-					executor.On("Run", mock.Anything).Return(errors.New("simulated failure")).Once()
-				} else {
-					executor.On("Run", mock.Anything).Return(nil).Once()
+				// Set up the executor to fail or succeed based on the pattern
+				for _, shouldFail := range tt.executorFailurePattern {
+					if shouldFail {
+						executor.On("Run", mock.Anything).Return(errors.New("simulated failure")).Once()
+					} else {
+						executor.On("Run", mock.Anything).Return(nil).Once()
+					}
 				}
-			}
 
-			// Create a build with the specified configuration
-			build := &Build{
-				Runner: &RunnerConfig{
-					RunnerCredentials: RunnerCredentials{
-						Logger: logger,
+				// Create a build with the specified configuration
+				build := &Build{
+					Runner: &RunnerConfig{
+						RunnerCredentials: RunnerCredentials{
+							Logger: logger,
+						},
 					},
-				},
-				Job: spec.Job{
-					Variables: spec.Variables{},
-				},
-				logger: buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{}),
-			}
-
-			// Initialize settings
-			build.initSettings()
-
-			// Set the feature flag
-			if tt.featureFlagEnabled {
-				build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = true
-			} else {
-				build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = false
-			}
-
-			// Call attemptExecuteStage
-			ctx := t.Context()
-			err := build.attemptExecuteStage(ctx, BuildStageGetSources, executor, tt.attempts, nil)
-
-			// Verify the error state
-			if tt.executorFailurePattern[len(tt.executorFailurePattern)-1] {
-				assert.Error(t, err, "Expected error when final attempt fails")
-			} else {
-				assert.NoError(t, err, "Expected no error when an attempt succeeds")
-			}
-
-			// Count retry messages in the logs
-			retryMessageCount := 0
-			for _, entry := range hook.AllEntries() {
-				if strings.Contains(entry.Message, "Retrying...") {
-					retryMessageCount++
+					Job: spec.Job{
+						Variables: spec.Variables{},
+					},
+					logger: buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{}),
 				}
-			}
 
-			// Verify retry message behavior
-			if tt.expectedRetryMessage {
-				assert.Equal(t, tt.expectedRetryCount, retryMessageCount,
-					"Expected %d retry messages but found %d", tt.expectedRetryCount, retryMessageCount)
-			} else {
-				assert.Equal(t, 0, retryMessageCount,
-					"Expected no retry messages but found %d", retryMessageCount)
-			}
+				// Initialize settings
+				build.initSettings()
 
-			// Verify all expected calls were made
-			executor.AssertExpectations(t)
+				// Set the feature flag
+				if tt.featureFlagEnabled {
+					build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = true
+				} else {
+					build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = false
+				}
+
+				// Call attemptExecuteStage
+				ctx := t.Context()
+				err := build.attemptExecuteStage(ctx, BuildStageGetSources, executor, tt.attempts, nil)
+
+				// Verify the error state
+				if tt.executorFailurePattern[len(tt.executorFailurePattern)-1] {
+					assert.Error(t, err, "Expected error when final attempt fails")
+				} else {
+					assert.NoError(t, err, "Expected no error when an attempt succeeds")
+				}
+
+				// Count retry messages in the logs
+				retryMessageCount := 0
+				for _, entry := range hook.AllEntries() {
+					if strings.Contains(entry.Message, "Retrying...") {
+						retryMessageCount++
+					}
+				}
+
+				// Verify retry message behavior
+				if tt.expectedRetryMessage {
+					assert.Equal(t, tt.expectedRetryCount, retryMessageCount,
+						"Expected %d retry messages but found %d", tt.expectedRetryCount, retryMessageCount)
+				} else {
+					assert.Equal(t, 0, retryMessageCount,
+						"Expected no retry messages but found %d", retryMessageCount)
+				}
+
+				// Verify all expected calls were made
+				executor.AssertExpectations(t)
+			})
 		})
 	}
 }
@@ -4986,123 +5616,123 @@ func TestBuild_attemptExecuteStageWithRetryCallback(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Set up logger with test hook
-			logger := logrus.New()
-			hook := test.NewLocal(logger)
+			synctest.Test(t, func(t *testing.T) {
+				// Set up logger with test hook
+				logger := logrus.New()
+				hook := test.NewLocal(logger)
 
-			// Create a mock executor
-			executor := NewMockExecutor(t)
-			executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"}).Maybe()
+				// Create a mock executor
+				executor := NewMockExecutor(t)
+				executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"}).Maybe()
 
-			// If callback succeeds, executor will be called for all attempts
-			// If callback fails, it only fails after attempt 0, so executor runs once
-			if !tt.retryCallbackError {
-				executor.On("Run", mock.Anything).Return(errors.New("simulated failure")).Times(tt.attempts)
-			} else {
-				executor.On("Run", mock.Anything).Return(errors.New("simulated failure")).Once()
-			}
+				// If callback succeeds, executor will be called for all attempts
+				// If callback fails, it only fails after attempt 0, so executor runs once
+				if !tt.retryCallbackError {
+					executor.On("Run", mock.Anything).Return(errors.New("simulated failure")).Times(tt.attempts)
+				} else {
+					executor.On("Run", mock.Anything).Return(errors.New("simulated failure")).Once()
+				}
 
-			// Create build
-			build := &Build{
-				Runner: &RunnerConfig{
-					RunnerCredentials: RunnerCredentials{
-						Logger: logger,
+				// Create build
+				build := &Build{
+					Runner: &RunnerConfig{
+						RunnerCredentials: RunnerCredentials{
+							Logger: logger,
+						},
 					},
-				},
-				Job: spec.Job{
-					Variables: spec.Variables{},
-				},
-				logger: buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{}),
-			}
-
-			build.initSettings()
-			build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = true
-
-			// Create retry callback
-			retryCallback := func(attempt int) error {
-				if tt.retryCallbackError && attempt > 0 {
-					return errors.New("retry callback error")
+					Job: spec.Job{
+						Variables: spec.Variables{},
+					},
+					logger: buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{}),
 				}
-				return nil
-			}
 
-			// Call attemptExecuteStage with retry callback
-			ctx := t.Context()
-			err := build.attemptExecuteStage(ctx, BuildStageGetSources, executor, tt.attempts, retryCallback)
+				build.initSettings()
+				build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = true
 
-			// Should always have an error since we're simulating failures
-			assert.Error(t, err)
-
-			// Count retry messages
-			retryMessageCount := 0
-			for _, entry := range hook.AllEntries() {
-				if strings.Contains(entry.Message, "Retrying...") {
-					retryMessageCount++
+				// Create retry callback
+				retryCallback := func(attempt int) error {
+					if tt.retryCallbackError && attempt > 0 {
+						return errors.New("retry callback error")
+					}
+					return nil
 				}
-			}
 
-			if tt.expectedRetryMessage {
-				assert.Greater(t, retryMessageCount, 0, "Expected at least one retry message")
-			} else {
-				assert.Equal(t, 0, retryMessageCount, "Expected no retry messages")
-			}
+				// Call attemptExecuteStage with retry callback
+				ctx := t.Context()
+				err := build.attemptExecuteStage(ctx, BuildStageGetSources, executor, tt.attempts, retryCallback)
 
-			executor.AssertExpectations(t)
+				// Should always have an error since we're simulating failures
+				assert.Error(t, err)
+
+				// Count retry messages
+				retryMessageCount := 0
+				for _, entry := range hook.AllEntries() {
+					if strings.Contains(entry.Message, "Retrying...") {
+						retryMessageCount++
+					}
+				}
+
+				if tt.expectedRetryMessage {
+					assert.Greater(t, retryMessageCount, 0, "Expected at least one retry message")
+				} else {
+					assert.Equal(t, 0, retryMessageCount, "Expected no retry messages")
+				}
+
+				executor.AssertExpectations(t)
+			})
 		})
 	}
 }
 
 func TestBuild_attemptExecuteStageExponentialBackoff(t *testing.T) {
-	// Skip this test in short mode as it tests actual timing
-	if testing.Short() {
-		t.Skip("Skipping timing test in short mode")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// This test verifies that the exponential backoff waits between retries.
+		// The synctest bubble makes the waits instant and the elapsed time exact.
+		logger := logrus.New()
+		hook := test.NewLocal(logger)
 
-	// This test verifies that the exponential backoff actually waits between retries
-	logger := logrus.New()
-	hook := test.NewLocal(logger)
+		executor := NewMockExecutor(t)
+		executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"}).Maybe()
+		executor.On("Run", mock.Anything).Return(errors.New("failure")).Times(3)
 
-	executor := NewMockExecutor(t)
-	executor.On("Shell").Return(&ShellScriptInfo{Shell: "script-shell"}).Maybe()
-	executor.On("Run", mock.Anything).Return(errors.New("failure")).Times(3)
-
-	build := &Build{
-		Runner: &RunnerConfig{
-			RunnerCredentials: RunnerCredentials{
-				Logger: logger,
+		build := &Build{
+			Runner: &RunnerConfig{
+				RunnerCredentials: RunnerCredentials{
+					Logger: logger,
+				},
 			},
-		},
-		Job: spec.Job{
-			Variables: spec.Variables{},
-		},
-		logger: buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{}),
-	}
-
-	build.initSettings()
-	build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = true
-
-	ctx := t.Context()
-	startTime := time.Now()
-	err := build.attemptExecuteStage(ctx, BuildStageGetSources, executor, 3, nil)
-	elapsed := time.Since(startTime)
-
-	require.Error(t, err)
-
-	// With 3 attempts, we should have 2 retries
-	// First retry: ~5s, Second retry: ~7.5s (5 * 1.5)
-	// Total should be at least 10s (allowing for some variance)
-	assert.Greater(t, elapsed, 10*time.Second, "Expected exponential backoff delays")
-
-	// Verify we got 2 retry messages
-	retryMessageCount := 0
-	for _, entry := range hook.AllEntries() {
-		if strings.Contains(entry.Message, "Retrying...") {
-			retryMessageCount++
+			Job: spec.Job{
+				Variables: spec.Variables{},
+			},
+			logger: buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{}),
 		}
-	}
-	assert.Equal(t, 2, retryMessageCount)
 
-	executor.AssertExpectations(t)
+		build.initSettings()
+		build.buildSettings.FeatureFlags[featureflags.UseExponentialBackoffStageRetry] = true
+
+		ctx := t.Context()
+		startTime := time.Now()
+		err := build.attemptExecuteStage(ctx, BuildStageGetSources, executor, 3, nil)
+		elapsed := time.Since(startTime)
+
+		require.Error(t, err)
+
+		// With 3 attempts, we should have 2 retries
+		// First retry: ~5s, Second retry: ~7.5s (5 * 1.5)
+		// Total should be at least 10s (allowing for some variance)
+		assert.Greater(t, elapsed, 10*time.Second, "Expected exponential backoff delays")
+
+		// Verify we got 2 retry messages
+		retryMessageCount := 0
+		for _, entry := range hook.AllEntries() {
+			if strings.Contains(entry.Message, "Retrying...") {
+				retryMessageCount++
+			}
+		}
+		assert.Equal(t, 2, retryMessageCount)
+
+		executor.AssertExpectations(t)
+	})
 }
 
 func TestBuild_attemptExecuteStageInvalidAttempts(t *testing.T) {
@@ -5381,6 +6011,38 @@ func Test_wrapStepStageErr(t *testing.T) {
 			err:            fmt.Errorf("executing steps request: %w", errors.New("something broke")),
 			expectedReason: "",
 		},
+		"connect error": {
+			err: &steps.ConnectError{
+				Err: fmt.Errorf("creating connect dialer: %w", errors.New("ensuring steps pod: pod is invalid")),
+			},
+			expectedReason: RunnerSystemFailure,
+		},
+		"connect error with classified BuildError": {
+			err: &steps.ConnectError{
+				Err: fmt.Errorf("creating connect dialer: %w", &BuildError{
+					Inner:         errors.New("OOMKilled"),
+					FailureReason: ConfigurationError,
+				}),
+			},
+			expectedReason: ConfigurationError,
+		},
+		"connect error with unclassified BuildError": {
+			err: &steps.ConnectError{
+				Err: fmt.Errorf("creating connect dialer: %w", &BuildError{
+					Inner: errors.New(`pod "runner-abc" status is "Unknown"`),
+				}),
+			},
+			expectedReason: RunnerSystemFailure,
+		},
+		"connect error with exit code BuildError": {
+			err: &steps.ConnectError{
+				Err: fmt.Errorf("creating connect dialer: %w", &BuildError{
+					Inner:    errors.New("exit code 1"),
+					ExitCode: 1,
+				}),
+			},
+			expectedReason: "",
+		},
 	}
 
 	for tn, tc := range tests {
@@ -5487,6 +6149,145 @@ func TestBuild_executeStepStage_NilRegisterCancel(t *testing.T) {
 	// panicking on the nil registerCancel.
 	_ = err
 	assert.Empty(t, server.Cancels(), "no Cancel RPC should fire when registerCancel is nil")
+}
+
+// TestBuild_executeStepStage_ConnectFailure covers failures returned by a
+// steps.Connector before step-runner is reachable. Unclassified ones are
+// runner-side and must report RunnerSystemFailure, as attach dispatch does;
+// a classification the executor already made must be kept.
+func TestBuild_executeStepStage_ConnectFailure(t *testing.T) {
+	tests := map[string]struct {
+		connectErr       error
+		expectedNil      bool
+		expectedReason   spec.JobFailureReason
+		expectedExitCode int
+	}{
+		"unclassified error is a system failure": {
+			connectErr: fmt.Errorf("streaming build container logs: %w",
+				errors.New(`Get "https://10.0.0.1:10250/containerLogs/ns/pod/build?follow=true": remote error: tls: internal error`)),
+			expectedReason: RunnerSystemFailure,
+		},
+		"executor failure reason is kept": {
+			connectErr: &BuildError{
+				Inner:         errors.New("image pull failed"),
+				FailureReason: ImagePullFailure,
+			},
+			expectedReason: ImagePullFailure,
+		},
+		"malformed ready line stays a script failure": {
+			connectErr: &BuildError{
+				Inner:         errors.New("step-runner ready message missing socket path"),
+				FailureReason: ScriptFailure,
+			},
+			expectedReason: ScriptFailure,
+		},
+		"container exit code stays a script failure": {
+			connectErr: &BuildError{
+				Inner:    errors.New("exit code 3"),
+				ExitCode: 3,
+			},
+			expectedReason:   "",
+			expectedExitCode: 3,
+		},
+		"no step runner but okay": {
+			connectErr:  steps.ErrNoStepRunnerButOkay,
+			expectedNil: true,
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			connector := steps.NewMockConnector(t)
+			connector.EXPECT().Connect(mock.Anything).Return(nil, tc.connectErr).Once()
+
+			logger, _ := test.NewNullLogger()
+			build := &Build{
+				Job:          spec.Job{ID: 1},
+				Runner:       &RunnerConfig{},
+				allVariables: spec.Variables{},
+				BuildDir:     t.TempDir(),
+				logger:       buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{}),
+			}
+
+			err := build.executeStepStage(t.Context(), connector, "concrete", []schema.Step{}, nil)
+
+			if tc.expectedNil {
+				assert.NoError(t, err)
+				return
+			}
+
+			var berr *BuildError
+			require.ErrorAs(t, err, &berr)
+			assert.Equal(t, tc.expectedReason, berr.FailureReason)
+			assert.Equal(t, tc.expectedExitCode, berr.ExitCode)
+		})
+	}
+}
+
+type mockConnectorExecutor struct {
+	*MockExecutor
+	*steps.MockConnector
+}
+
+// A Connect() cut short by the job timeout or a cancel must still be reported
+// as a timeout or a cancel, not as the runner system failure that
+// wrapStepStageErr gives an unclassified Connect() failure.
+func TestBuild_Run_ConcreteConnectInterrupted(t *testing.T) {
+	tests := map[string]struct {
+		cancel         bool
+		expectedReason spec.JobFailureReason
+	}{
+		"job timeout": {
+			expectedReason: JobExecutionTimeout,
+		},
+		"cancel": {
+			cancel:         true,
+			expectedReason: JobCanceled,
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				executor := &mockConnectorExecutor{
+					MockExecutor:  NewMockExecutor(t),
+					MockConnector: steps.NewMockConnector(t),
+				}
+				provider := NewMockExecutorProvider(t)
+				provider.On("GetFeatures", mock.Anything).Return(nil).Once()
+				provider.On("Create").Return(executor).Once()
+
+				build := registerExecutorWithSuccessfulBuild(t, provider, &RunnerConfig{
+					RunnerSettings: RunnerSettings{
+						FeatureFlags: map[string]bool{featureflags.UseConcrete: true},
+					},
+				})
+				build.Job.RunnerInfo.Timeout = 1
+
+				trace := &Trace{Writer: io.Discard}
+
+				executor.MockExecutor.On("Prepare", mock.Anything).Return(nil).Once()
+				executor.MockExecutor.On("Shell").Return(&ShellScriptInfo{Shell: "bash", Build: build, Type: NormalShell})
+				executor.MockExecutor.On("Run", mock.Anything).Return(nil).Maybe()
+				executor.MockExecutor.On("Finish", mock.Anything).Once()
+				executor.MockExecutor.On("Cleanup").Once()
+				executor.MockConnector.EXPECT().Connect(mock.Anything).
+					RunAndReturn(func(ctx context.Context) (func() (io.ReadWriteCloser, error), error) {
+						if tc.cancel {
+							trace.Cancel()
+						}
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}).Once()
+
+				err := build.Run(t.Context(), &Config{}, trace)
+
+				var berr *BuildError
+				require.ErrorAs(t, err, &berr)
+				assert.Equal(t, tc.expectedReason, berr.FailureReason)
+			})
+		})
+	}
 }
 
 func TestRun_ShouldSuspend_TriggersExecutorSuspendAndLogs(t *testing.T) {
@@ -6016,4 +6817,132 @@ func TestGetServiceVariablesDoesNotExposeNonPublicViaChain(t *testing.T) {
 		"a secret must not reach the service container through a public variable the user did not opt into")
 	assert.Equal(t, build.GetAllVariables().Get("CONN"), variables.Get("CONN"),
 		"job variables must reach the service container with the same value the build container gets")
+}
+
+func TestExecuteUploadReferees_UsesManagerCredentials(t *testing.T) {
+	allowHTTP2 := false
+	referee := referees.NewMockReferee(t)
+	referee.On("Execute", mock.Anything, mock.Anything, mock.Anything).Return(bytes.NewReader([]byte("metrics")), nil)
+	referee.On("ArtifactBaseName").Return("metrics.json")
+	referee.On("ArtifactType").Return("metrics_referee")
+	referee.On("ArtifactFormat").Return("gzip")
+
+	var uploaded JobCredentials
+	build := &Build{
+		Job: spec.Job{
+			ID:      42,
+			Token:   "job-token",
+			GitInfo: spec.GitInfo{RepoURL: "https://gitlab.example.com/group/project.git"},
+		},
+		Runner: &RunnerConfig{
+			RunnerCredentials: RunnerCredentials{
+				URL:         "https://gitlab.example.com",
+				APIURL:      "https://api.internal.example.com",
+				TLSCAFile:   "/etc/ca.pem",
+				TLSCertFile: "/etc/cert.pem",
+				TLSKeyFile:  "/etc/key.pem",
+				AllowHTTP2:  &allowHTTP2,
+			},
+		},
+		Referees: []referees.Referee{referee},
+		ArtifactUploader: func(config JobCredentials, _ ContentProvider, _ ArtifactsOptions) (UploadState, string, error) {
+			uploaded = config
+			return UploadSucceeded, "", nil
+		},
+	}
+
+	build.executeUploadReferees(t.Context(), time.Now(), time.Now())
+
+	assert.Equal(t, JobCredentials{
+		ID:          42,
+		JobURL:      "https://gitlab.example.com/group/project/-/jobs/42",
+		Token:       "job-token",
+		URL:         "https://api.internal.example.com",
+		TLSCAFile:   "/etc/ca.pem",
+		TLSCertFile: "/etc/cert.pem",
+		TLSKeyFile:  "/etc/key.pem",
+		AllowHTTP2:  &allowHTTP2,
+	}, uploaded)
+}
+
+func TestBuild_LogFields(t *testing.T) {
+	protected := true
+	scopedUserID := int64(7)
+
+	tests := map[string]struct {
+		prepare        func(b *Build)
+		expectedFields map[string]any
+		absentFields   []string
+	}{
+		"job identity fields": {
+			prepare: func(_ *Build) {},
+			expectedFields: map[string]any{
+				"job":     int64(42),
+				"job_url": "https://gitlab.example.com/group/project/-/jobs/42",
+			},
+			absentFields: []string{"ref_protected", "gitlab_scoped_user_id"},
+		},
+		"no repo url": {
+			prepare: func(b *Build) {
+				b.GitInfo.RepoURL = ""
+			},
+			expectedFields: map[string]any{
+				"job": int64(42),
+			},
+			absentFields: []string{"job_url"},
+		},
+		"optional fields set": {
+			prepare: func(b *Build) {
+				b.GitInfo.Protected = &protected
+				b.JobInfo.ScopedUserID = &scopedUserID
+			},
+			expectedFields: map[string]any{
+				"ref_protected":         true,
+				"gitlab_scoped_user_id": int64(7),
+			},
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			build := &Build{
+				Job: spec.Job{
+					ID:      42,
+					GitInfo: spec.GitInfo{RepoURL: "https://user:pass@gitlab.example.com/group/project.git"},
+				},
+				Runner: &RunnerConfig{},
+			}
+			tc.prepare(build)
+
+			fields := build.LogFields()
+			for k, v := range tc.expectedFields {
+				assert.Equal(t, v, fields[k], k)
+			}
+			for _, k := range tc.absentFields {
+				assert.NotContains(t, fields, k)
+			}
+
+			logged := build.Log().Data
+			assert.Equal(t, fields["job"], logged["job"])
+			assert.Equal(t, fields["job_url"], logged["job_url"])
+			for _, k := range tc.absentFields {
+				assert.NotContains(t, logged, k)
+			}
+		})
+	}
+}
+
+func TestBuild_Log_JobURLAlongsideJob(t *testing.T) {
+	build := &Build{
+		Job: spec.Job{
+			ID:      42,
+			GitInfo: spec.GitInfo{RepoURL: "https://gitlab.example.com/group/project.git"},
+		},
+		Runner:   &RunnerConfig{},
+		Hostname: "build-host",
+	}
+
+	data := build.Log().Data
+	assert.Equal(t, "https://gitlab.example.com/group/project/-/jobs/42", data["job_url"])
+	assert.Equal(t, "build-host", data["name"])
 }

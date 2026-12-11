@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Docker Autoscaler executor
 ---
 
@@ -60,6 +60,32 @@ provider's autoscaling resource. When multiple systems attempt to manage the sam
 resource, they might issue conflicting scaling commands, resulting in unpredictable behavior, job
 failures, and potentially higher costs.
 
+### Configure an AWS Auto Scaling group
+
+The Docker Autoscaler manages all scaling for an AWS Auto Scaling group.
+Configure the group with these settings:
+
+| Setting | Value | Reason |
+|---------|-------|-------------|
+| Desired capacity and minimum capacity | `0` | The runner sets the desired capacity. A minimum above `0` keeps instances running that the runner can't remove. |
+| Maximum capacity | `max_instances` in `[runners.autoscaler]`, or higher | The group must allow as many instances as the runner can request. |
+| Scaling policy | None | A scaling policy changes the desired capacity that the runner sets. When this happens, the AWS fleeting plugin logs an `out-of-sync capacity` error. |
+| Instance scale-in protection | Turned on | Without scale-in protection, AWS can terminate any instance when the desired capacity is lowered, including an instance that is running a job. The job then fails with an [`ssh tunnel: EOF` error](#error-error-during-connect-ssh-tunnel-eof-). |
+| `AZRebalance` process | Suspended | AWS can terminate instances to even out the number of instances across Availability Zones. The runner does not request these terminations, and jobs can fail with an [`unable to acquire instance: context deadline exceeded` error](#error-preparation-failed-unable-to-acquire-instance-context-deadline-exceeded). |
+
+If scale-in protection is turned off, the AWS fleeting plugin logs the error
+`new instances are not protected from scale in and should be` when it starts.
+
+The runner manager also needs an IAM policy with the
+[recommended permissions](https://gitlab.com/gitlab-org/fleeting/plugins/aws#recommended-iam-policy).
+When `use_static_credentials` in `[runners.autoscaler.connector_config]` is `false`, which is the default:
+
+- For Linux and macOS instances, the plugin uses `ec2-instance-connect:SendSSHPublicKey`
+  to send an SSH public key to each instance through EC2 Instance Connect.
+- For Windows instances, the plugin uses `ec2:GetPasswordData` to get the password that AWS provisions.
+  You must also set `key_path` in `[runners.autoscaler.connector_config]` to the RSA private key
+  of the EC2 key pair that the instances use. The plugin uses this key to decrypt the password.
+
 ### Example: AWS autoscaling for 1 job per instance
 
 Prerequisites:
@@ -69,21 +95,21 @@ Prerequisites:
   > [!note]
   > The AMI does not require GitLab Runner to be installed. The instances launched using the AMI must not register themselves as runners in GitLab.
 
-- An AWS autoscaling group. The runner directly manages all scaling behavior. For the scaling policy, use `none` and turn on instance scale-in protection. If you have configured multiple availability zones, turn off the `AZRebalance` process.
+- An AWS Auto Scaling group. For the required settings, see [configure an AWS Auto Scaling group](#configure-an-aws-auto-scaling-group).
 - An IAM policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/aws#recommended-iam-policy).
 
 This configuration supports:
 
 - A capacity per instance of 1
 - A use count of 1
-- An idle scale of 5
+- An idle count of 5
 - An idle time of 20 minutes
 - A maximum instance count of 10
 
 By setting the capacity and use count to both 1, each job is given a secure ephemeral instance that cannot be
 affected by other jobs. As soon the job is complete the instance it was executed on is immediately deleted.
 
-With an idle scale of 5, the runner tries to keep 5 whole instances (because the capacity per instance is 1)
+With an idle count of 5, the runner tries to keep 5 whole instances (because the capacity per instance is 1)
 available for future demand. These instances stay for at least 20 minutes.
 
 The runner `concurrent` field is set to 10 (maximum number instances * capacity per instance).
@@ -108,10 +134,7 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "aws" # in GitLab 16.11 and later, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
-
-    # in GitLab 16.10 and earlier, manually install the plugin and use:
-    # plugin = "fleeting-plugin-aws"
+    plugin = "aws" # run `gitlab-runner fleeting install` to install the plugin
 
     capacity_per_instance = 1
     max_use_count = 1
@@ -158,14 +181,14 @@ This configuration supports:
 
 - A capacity per instance of 1
 - A use count of 1
-- An idle scale of 5
+- An idle count of 5
 - An idle time of 20 minutes
 - A maximum instance count of 10
 
 By setting the capacity and use count to both 1, each job is given a secure ephemeral instance that cannot be
 affected by other jobs. As soon the job is complete the instance it was executed on is immediately deleted.
 
-With an idle scale of 5, the runner tries to keep 5 whole instances (because the capacity per instance is 1)
+With an idle count of 5, the runner tries to keep 5 whole instances (because the capacity per instance is 1)
 available for future demand. These instances stay for at least 20 minutes.
 
 The runner `concurrent` field is set to 10 (maximum number instances * capacity per instance).
@@ -190,10 +213,7 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "googlecloud" # for >= 16.11, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
-
-    # for versions < 17.0, manually install the plugin and use:
-    # plugin = "fleeting-plugin-googlecompute"
+    plugin = "googlecloud" # run `gitlab-runner fleeting install` to install the plugin
 
     capacity_per_instance = 1
     max_use_count = 1
@@ -202,7 +222,7 @@ concurrent = 10
     [runners.autoscaler.plugin_config] # plugin specific configuration (see plugin documentation)
       name             = "my-docker-instance-group" # Google Cloud Instance Group name
       project          = "my-gcp-project"
-      zone             = "europe-west1"
+      zone             = "europe-west1-c"
       credentials_file = "/home/user/.config/gcloud/application_default_credentials.json" # optional, default is '~/.config/gcloud/application_default_credentials.json'
 
     [runners.autoscaler.connector_config]
@@ -229,14 +249,14 @@ This configuration supports:
 
 - A capacity per instance of 1
 - A use count of 1
-- An idle scale of 5
+- An idle count of 5
 - An idle time of 20 minutes
 - A maximum instance count of 10
 
 When the capacity and use count are both set to `1`, each job is given a secure ephemeral instance that cannot be
 affected by other jobs. When the job completes, the instance it was executed on is immediately deleted.
 
-When the idle scale is set to `5`, the runner keeps 5 instances available for future demand (because the capacity per instance is 1).
+When the idle count is set to `5`, the runner keeps 5 instances available for future demand (because the capacity per instance is 1).
 These instances stay for at least 20 minutes.
 
 The runner `concurrent` field is set to 10 (maximum number instances * capacity per instance).
@@ -261,10 +281,7 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "azure" # for >= 16.11, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
-
-    # for versions < 17.0, manually install the plugin and use:
-    # plugin = "fleeting-plugin-azure"
+    plugin = "azure" # run `gitlab-runner fleeting install` to install the plugin
 
     capacity_per_instance = 1
     max_use_count = 1
@@ -286,6 +303,92 @@ concurrent = 10
       idle_count = 5
       idle_time = "20m0s"
 ```
+
+## Suspend and resume job environments
+
+{{< details >}}
+
+- Status: Experiment
+
+{{< /details >}}
+
+{{< history >}}
+
+- Introduced in GitLab Runner 19.4
+  as an [experiment](https://docs.gitlab.com/policy/development_stages_support/#experiment)
+  with a flag named `FF_SUSPENDABLE_ENVIRONMENTS`.
+- Expiry of suspended environments [introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39468) in GitLab Runner 19.6.
+
+{{< /history >}}
+
+> [!flag]
+> The availability of this feature is controlled by a feature flag.
+> For more information, see the history.
+> This feature is available for testing, but not ready for production use.
+
+With the `FF_SUSPENDABLE_ENVIRONMENTS` [feature flag](../configuration/feature-flags.md),
+a job can suspend its environment instead of releasing it, and a later job can resume it.
+When a job suspends, the runner keeps the job containers, networks, and volumes on the instance.
+A resumed job reuses them.
+
+A job that asks to suspend fails at job start with a configuration error unless:
+
+- `FF_SUSPENDABLE_ENVIRONMENTS` is enabled in the runner configuration, not only as a CI/CD variable.
+- The `[[runners]]` entry in `config.toml` has `id` set. `gitlab-runner register` sets `id` automatically.
+- [`[runners.autoscaler.state_storage]`](../configuration/advanced-configuration.md#the-runnersautoscalerstate_storage-section) is enabled.
+- `vm_isolation` is disabled.
+- `FF_USE_DOCKER_AUTOSCALER_DIAL_STDIO`, if used, is set in the runner configuration, not as a CI/CD variable.
+
+The following example shows only the settings for suspend and resume:
+
+```toml
+[[runners]]
+  id = <your_runner_id>
+  executor = "docker-autoscaler"
+  [runners.feature_flags]
+    FF_SUSPENDABLE_ENVIRONMENTS = true
+  [runners.autoscaler.state_storage]
+    enabled = true
+```
+
+A suspended environment expires after [`runtime_environment_ttl`](../configuration/advanced-configuration.md#the-runners-section).
+A job that tries to resume an expired environment fails with `runtime_environment_unavailable`.
+Shortly after the TTL, the runner removes the job containers, networks, and volumes. Cache volumes are kept.
+
+Environments suspended by an earlier runner version have no expiry, and the runner cannot resume them.
+The runner does not remove them after the TTL.
+
+For the same feature on other executors, see the [instance executor](instance.md#suspend-and-resume-job-environments)
+and the [Kubernetes executor](kubernetes/_index.md#suspend-and-resume-job-environments).
+
+## Persistent storage for each slot
+
+{{< history >}}
+
+- [Changed](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8011) in GitLab Runner 19.7
+  to name volumes and the builds directory after the instance slot.
+
+{{< /history >}}
+
+Each instance has one slot for each job it can run at the same time.
+[`capacity_per_instance`](../configuration/advanced-configuration.md#the-runnersautoscaler-section)
+sets the number of slots on each instance. Slots start at 0.
+[Slot-based cgroups](../configuration/slot_based_cgroups.md) use the same slots.
+
+The Docker Autoscaler executor uses the slot number as the concurrent ID. The concurrent ID is part
+of the names of [cache volumes](docker.md#persistent-storage) and of the
+[builds directory](docker.md#persistent-storage-for-builds). The `CI_CONCURRENT_PROJECT_ID`
+variable keeps its value. Its value is unique among the jobs of one project that run at the same
+time on the runner, so it can differ from the slot number.
+
+A job reuses the cache volumes of the previous job for the same project that ran in the same slot
+on the same instance. Jobs that run at the same time on one instance use different slots, so they
+do not share a volume. When `capacity_per_instance` is greater than 1, a job reuses only the
+volumes of its own slot. A job that runs in a different slot than the previous job of the project
+does not reuse that job's cache.
+
+Volumes that earlier versions of GitLab Runner created stay on the instance until the autoscaler
+removes the instance.
 
 ## Slot-based cgroup support
 
@@ -321,7 +424,7 @@ jobs fail with the following error:
 ERROR: Job failed (system failure): error during connect: Post "http://internal.tunnel.invalid/v1.43/containers/xyz/wait?condition=not-running": ssh tunnel: EOF ()
 ```
 
-And the GitLab Runner logs show an `instance unexpectedly removed` error
+The GitLab Runner logs also show an `instance unexpectedly removed` error
 for the instance ID assigned to the job:
 
 ```plaintext
@@ -331,6 +434,9 @@ ERROR: instance unexpectedly removed    instance=<instance_id> max-use-count=999
 To resolve this error, check the events related to the instance
 on your cloud provider platform. For example, on AWS, check the
 CloudTrail event history for the event source `ec2.amazonaws.com`.
+If the instance was terminated by a scale-in event, turn on
+[instance scale-in protection](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-instance-protection.html)
+for the Auto Scaling group.
 
 ### `ERROR: Preparation failed: unable to acquire instance: context deadline exceeded`
 

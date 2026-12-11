@@ -121,10 +121,10 @@ func TestBuildConcreteKitchenSink(t *testing.T) {
   ],
   "cache_archive": [
     {
-      "alternate_key": "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
+      "alternate_key": "foobar",
       "compression_level": "default",
       "descriptor": {},
-      "key": "foobar",
+      "key": "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
       "name": "foobar",
       "on_failure": true,
       "on_success": true,
@@ -139,9 +139,9 @@ func TestBuildConcreteKitchenSink(t *testing.T) {
       "sources": [
         {
           "alternate_descriptor": {},
-          "alternate_key": "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
+          "alternate_key": "foobar",
           "descriptor": {},
-          "key": "foobar",
+          "key": "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2",
           "name": "foobar"
         }
       ],
@@ -338,6 +338,47 @@ func TestGitalyCorrelationID_GatedOnFeatureFlag(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal([]byte(schema[0].Inputs["config"].(string)), &cfg))
 			require.Equal(t, tc.wantCorrID, cfg.GetSources.GitalyCorrelationID)
+		})
+	}
+}
+
+// TestUseGitPackfileURIs_FromRunnerConfig verifies that the
+// use_git_packfile_uris runner setting reaches the get_sources stage, and
+// that it is off when unset.
+func TestUseGitPackfileURIs_FromRunnerConfig(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+
+	cases := []struct {
+		name    string
+		setting *bool
+		want    bool
+	}{
+		{"unset -> off", nil, false},
+		{"false -> off", boolPtr(false), false},
+		{"true -> on", boolPtr(true), true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			build := buildForCleanGitConfig(t, "docker", GitFetch, nil)
+			build.Runner.UseGitPackfileURIs = tc.setting
+
+			executor := NewMockExecutor(t)
+			executor.EXPECT().Shell().RunAndReturn(func() *ShellScriptInfo {
+				return &ShellScriptInfo{Shell: "bash", Build: build, Type: NormalShell}
+			})
+
+			schema, err := stagesToConcreteStep(t.Context(), executor)
+			require.NoError(t, err)
+			require.Len(t, schema, 1)
+
+			var cfg struct {
+				GetSources struct {
+					UsePackfileURIs bool `json:"use_packfile_uris"`
+				} `json:"get_sources"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(schema[0].Inputs["config"].(string)), &cfg))
+			require.Equal(t, tc.want, cfg.GetSources.UsePackfileURIs)
 		})
 	}
 }

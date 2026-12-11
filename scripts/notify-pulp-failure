@@ -1,0 +1,95 @@
+#!/bin/sh
+# Sends one Slack message when a pulp release job failed. It names the failed pulp jobs, says how many
+# pulp tasks each job finished, and adds one button per job that opens the job, where it can be
+# retried. If the jobs API does not answer, it links the pipeline failures page instead.
+set -eu
+
+if [ -z "${PULP_ALERT_SLACK_WEBHOOK_URL:-}" ]; then
+  echo "PULP_ALERT_SLACK_WEBHOOK_URL is not set, cannot send the notification" >&2
+  exit 1
+fi
+
+api="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# The failures page also lists unrelated failed jobs, for example allowed-to-fail lint jobs.
+jobs_url="${api}/pipelines/${CI_PIPELINE_ID}/jobs?scope[]=failed&per_page=100"
+jobs_json=$(curl --fail --silent --show-error --globoff --max-time 30 --retry 3 \
+  --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "$jobs_url") || {
+  echo "Could not list the failed jobs, linking the failures page instead" >&2
+  jobs_json="[]"
+}
+printf '%s' "$jobs_json" |
+  jq -c '.[] | select(.name | test("^(unstable|stable) pulp")) | {id, name, web_url}' \
+    > "$tmp/pulp_jobs" || : > "$tmp/pulp_jobs"
+
+# The job token cannot read job logs, so the counts need PULP_ALERT_GITLAB_TOKEN, a project access
+# token with the read_api scope. Without it the counts are left out.
+#
+# The pulp CLI prints "Started background task" when it creates a task and "Done." when the task
+# finishes. A task that fails prints "Task ... failed" instead of "Done.". A retried command starts
+# a new task, so it counts as one more started task and one failed. When a push fails, its error
+# line repeats the CLI output of the last attempt, so only the log before the first such line is
+# read. The line starts with "execution of command", the error text in retryCommand.run in
+# magefiles/pulp/push.go. After one upload fails for good, runUnlessAborted in the same file logs
+# "skipping, an earlier upload failed for good" for each upload it does not start. Those uploads
+# never start a task, so they are counted separately. Prints nothing when the job log cannot be read.
+task_counts() {
+  [ -n "${PULP_ALERT_GITLAB_TOKEN:-}" ] || return 0
+  status=$(curl --silent --show-error --max-time 20 --retry 1 --output "$tmp/trace" \
+    --write-out '%{http_code}' \
+    --header "PRIVATE-TOKEN: ${PULP_ALERT_GITLAB_TOKEN}" "${api}/jobs/$1/trace") || status=""
+  if [ "$status" != 200 ]; then
+    echo "Could not read the log of job $1 (HTTP ${status:-no response}), leaving out its counts" >&2
+    case "$status" in 401 | 403) : > "$tmp/token_refused" ;; esac
+    return 0
+  fi
+  sed -n '/execution of command/q;p' "$tmp/trace" > "$tmp/live"
+  started=$(grep -o 'Started background task' "$tmp/live" | wc -l | tr -d ' ')
+  finished=$(grep -o 'Done\.' "$tmp/live" | wc -l | tr -d ' ')
+  failed=$(grep -o 'Task [^ ]* failed' "$tmp/live" | wc -l | tr -d ' ')
+  skipped=$(grep -o 'skipping, an earlier upload failed for good' "$tmp/live" | wc -l | tr -d ' ')
+  [ "$started" -gt 0 ] || return 0
+  summary="${finished}/${started} pulp tasks finished"
+  [ "$failed" -eq 0 ] || summary="${summary}, ${failed} failed"
+  [ "$skipped" -eq 0 ] || summary="${summary}, ${skipped} skipped"
+  echo "$summary"
+}
+
+# The message must go out even when the log server is slow, so counts stop after this deadline.
+counts_deadline=$(($(date +%s) + ${PULP_ALERT_COUNTS_SECONDS:-120}))
+
+: > "$tmp/enriched"
+while IFS= read -r job; do
+  counts=""
+  if [ "$(date +%s)" -lt "$counts_deadline" ]; then
+    counts=$(task_counts "$(printf '%s' "$job" | jq -r .id)")
+  fi
+  printf '%s' "$job" | jq -c --arg counts "$counts" '. + {counts: $counts}' >> "$tmp/enriched"
+done < "$tmp/pulp_jobs"
+
+prefix=":warning: A pulp release job failed on \`${CI_COMMIT_REF_NAME}\`. Runner packages are not being published."
+if [ -s "$tmp/enriched" ]; then
+  failed_pulp_jobs=$(jq -rs '.[] |
+    "- <\(.web_url)|\(.name)>" + (if .counts != "" then ": \(.counts)" else "" end)' \
+    "$tmp/enriched")
+  text="${prefix} Failed pulp jobs:
+${failed_pulp_jobs}"
+else
+  text="${prefix} Failed jobs: ${CI_PIPELINE_URL}/failures"
+fi
+if [ -e "$tmp/token_refused" ]; then
+  text="${text}
+Task counts are missing: GitLab refused PULP_ALERT_GITLAB_TOKEN. The token may have expired."
+fi
+
+# Slack allows at most five elements in one actions block. A link button needs no Slack app.
+jq -n --arg text "$text" --slurpfile jobs "$tmp/enriched" '
+  {text: $text,
+   blocks: ([{type: "section", text: {type: "mrkdwn", text: $text}}] +
+     ([range(0; $jobs | length; 5) as $i | $jobs[$i:$i+5]] | map({type: "actions", elements: map(
+       {type: "button", text: {type: "plain_text", text: ("Open " + .name + " to retry")[0:75]}, url: .web_url})})))}' |
+  curl --fail --silent --show-error --max-time 30 --retry 3 \
+    --header "Content-Type: application/json" \
+    --data @- "$PULP_ALERT_SLACK_WEBHOOK_URL"

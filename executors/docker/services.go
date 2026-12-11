@@ -103,12 +103,10 @@ func (e *executor) getServicesDefinitions() (spec.Services, error) {
 	return serviceDefinitions, nil
 }
 
-func (e *executor) resumeServices(serviceIDs []string) error {
-	for _, svcID := range serviceIDs {
-		svcInspect, err := e.dockerConn.ContainerInspect(e.Context, svcID)
-		if err != nil {
-			return fmt.Errorf("service container %s not found: %w", svcID, err)
-		}
+// resumeServices starts the service containers verified by
+// inspectServiceContainers and records them for cleanup.
+func (e *executor) resumeServices(inspects []container.InspectResponse) error {
+	for _, svcInspect := range inspects {
 		if err := e.dockerConn.ContainerStart(e.Context, svcInspect.ID, client.ContainerStartOptions{}); err != nil {
 			return fmt.Errorf("service container %s failed to start: %w", svcInspect.ID, err)
 		}
@@ -124,7 +122,7 @@ func (e *executor) resumeServices(serviceIDs []string) error {
 		})
 	}
 
-	if len(serviceIDs) > 0 {
+	if len(inspects) > 0 {
 		e.waitForServices()
 	}
 
@@ -242,7 +240,15 @@ func (e *executor) runServiceHealthCheckContainer(service *serviceInfo, timeout 
 	if err != nil {
 		return fmt.Errorf("create service container: %w", err)
 	}
-	defer func() { _ = e.removeContainer(e.Context, resp.ID) }()
+	// Remove the health check container with a context that outlives the job. When the
+	// job is cancelled or times out, e.Context is already done: removing with it fails,
+	// and as the health check container is not tracked in e.temporary, Cleanup() would
+	// not remove it either, leaking it (possibly still running) on the host.
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(e.Context), dockerCleanupTimeout)
+		defer cancel()
+		_ = e.removeContainer(ctx, resp.ID)
+	}()
 
 	e.BuildLogger.Debugln(fmt.Sprintf("Starting service healthcheck container %s (%s)...", containerName, resp.ID))
 	err = e.dockerConn.ContainerStart(e.Context, resp.ID, client.ContainerStartOptions{})

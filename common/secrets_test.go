@@ -60,6 +60,7 @@ func TestDefaultResolver_Resolve(t *testing.T) {
 		expectedResolverCreationError error
 		expectedVariables             spec.Variables
 		expectedError                 error
+		expectedErrorMessage          string
 	}{
 		"resolver creation error": {
 			getLogger: func(t *testing.T) logger {
@@ -81,6 +82,7 @@ func TestDefaultResolver_Resolve(t *testing.T) {
 			errorOnSecretResolving:   assert.AnError,
 			expectedVariables:        nil,
 			expectedError:            assert.AnError,
+			expectedErrorMessage:     `resolving secret "TEST_VARIABLE": ` + assert.AnError.Error(),
 		},
 		"secret resolved properly - file not defined": {
 			getLogger:                getLogger,
@@ -148,6 +150,7 @@ func TestDefaultResolver_Resolve(t *testing.T) {
 			errorOnSecretResolving:   ErrSecretNotFound,
 			expectedVariables:        nil,
 			expectedError:            ErrSecretNotFound,
+			expectedErrorMessage:     `resolving secret "TEST_VARIABLE": secret not found`,
 		},
 		"secret not found - succeed if missing": {
 			getLogger:                getLogger,
@@ -211,7 +214,8 @@ func TestDefaultResolver_Resolve(t *testing.T) {
 			variables, err := r.Resolve(tt.secrets)
 
 			if tt.expectedError != nil {
-				assert.ErrorAs(t, err, &tt.expectedError)
+				assert.ErrorIs(t, err, tt.expectedError)
+				assert.EqualError(t, err, tt.expectedErrorMessage)
 				return
 			}
 

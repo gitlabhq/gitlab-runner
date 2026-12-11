@@ -28,7 +28,7 @@ type IndexMap map[string]*ImageIndex
 // See: https://gitlab.com/gitlab-org/gitlab-runner/-/work_items/39597.
 var (
 	knownArchs         = []string{"arm", "arm64", "ppc64le", "riscv64", "s390x", "x86_64"}
-	knownLinuxFlavors  = []string{"alpine-edge", "alpine-latest", "alpine3.21", "concrete", "ubi-fips", "ubuntu"}
+	knownLinuxFlavors  = []string{"alpine-edge", "alpine-latest", "concrete", "ubi-fips", "ubuntu"}
 	knownLinuxSuffixes = []string{"pwsh"}
 	knownWinFlavors    = []string{"servercore", "nanoserver"}
 	knownWinVersions   = []string{"24H2", "21H2", "1809"} // Newest first; latestOsVersion takes the head.
@@ -100,7 +100,7 @@ func (r *CrossOsRules) tagFor(componentName string, compTagTemplates []string) s
 // Examples:
 //
 //	"x86_64-%" -> "%"
-//	"alpine3.21-x86_64-%" -> "alpine3.21-%"
+//	"alpine-latest-x86_64-%" -> "alpine-latest-%"
 //	"x86_64-%-pwsh" -> "%-pwsh"
 //	"x86_64-%-servercore1809" -> "%-servercore1809"
 func stripTag(tag string) (string, error) {

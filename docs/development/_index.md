@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Contribute to GitLab Runner development
 ---
 
@@ -74,7 +74,7 @@ mise install
 
 ```shell
 sudo apt-get install -y mercurial git-core wget make build-essential
-wget https://storage.googleapis.com/golang/go1.26.5.linux-amd64.tar.gz
+wget https://go.dev/dl/go1.26.11.linux-amd64.tar.gz
 sudo tar -C /usr/local -xzf go*-*.tar.gz
 export PATH="$(go env GOBIN):$PATH"
 YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
@@ -89,7 +89,7 @@ sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 ```shell
 sudo yum install mercurial wget make
 sudo yum groupinstall 'Development Tools'
-wget https://storage.googleapis.com/golang/go1.26.5.linux-amd64.tar.gz
+wget https://go.dev/dl/go1.26.11.linux-amd64.tar.gz
 sudo tar -C /usr/local -xzf go*-*.tar.gz
 export PATH="$(go env GOBIN):$PATH"
 YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
@@ -104,7 +104,7 @@ sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 Using binary package:
 
 ```shell
-wget https://storage.googleapis.com/golang/go1.26.5.darwin-amd64.tar.gz
+wget https://go.dev/dl/go1.26.11.darwin-amd64.tar.gz
 sudo tar -C /usr/local -xzf go*-*.tar.gz
 export PATH="$(go env GOBIN):$PATH"
 YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
@@ -115,7 +115,7 @@ sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 Using installation package:
 
 ```shell
-wget https://storage.googleapis.com/golang/go1.26.5.darwin-amd64.pkg
+wget https://go.dev/dl/go1.26.11.darwin-amd64.pkg
 open go*-*.pkg
 export PATH="$(go env GOBIN):$PATH"
 YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
@@ -128,7 +128,7 @@ sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 {{< tab title="FreeBSD" >}}
 
 ```shell
-pkg install go-1.26.5 gmake git mercurial
+pkg install go-1.26.11 gmake git mercurial
 export PATH="$(go env GOBIN):$PATH"
 YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
 wget https://github.com/mikefarah/yq/releases/download/latest/${YQ_BINARY}.tar.gz
@@ -249,7 +249,7 @@ When a job is picked up the configured instance runner, it will consume a runnin
     max_instances = 20
     plugin = "fleeting-plugin-aws"                                 # Fleeting plugin name as built above [1].
     [runners.autoscaler.plugin_config]
-      credentials_file = "/Users/josephburnett/.aws/credentials".  # Credentials which can scale an Autoscaling Group (ASG) [2].
+      credentials_file = "/Users/josephburnett/.aws/credentials"   # Credentials which can scale an Autoscaling Group (ASG) [2].
       name = "jburnett-taskrunner-asg"                             # ASG name.
       project = "jburnett-ad8e5d54"                                # ASG project.
       region = "us-east-2"                                         # ASG region.
@@ -293,6 +293,31 @@ To execute the tests run:
 ```shell
 make test
 ```
+
+### Fixture repositories
+
+Tests that run jobs clone fixture repositories from GitLab.com. To serve them
+locally instead, run the `git-server` image from
+[`base-images`](https://gitlab.com/gitlab-org/ci-cd/runner-tools/base-images)
+and point the tests at it:
+
+```shell
+docker run --detach --publish 8080:8080 --name runner-test-git-server \
+  registry.gitlab.com/gitlab-org/ci-cd/runner-tools/base-images/git-server:development
+export RUNNER_TEST_GIT_SERVER_URL=http://localhost:8080
+```
+
+Tests that run jobs in containers, such as the Docker executor tests, must
+reach the server at an address the containers can use. On Linux and
+Docker Desktop that is `http://172.17.0.1:8080`.
+
+Without a server, tests that use the local fixture clone the repository that
+`make development_setup` places under `tmp/gitlab-test`, and clone from
+GitLab.com when that is missing too.
+
+`RUNNER_IMAGES_VERSION` selects the version of the test images, such as
+`git-server` and `liveness`, and defaults to the `development` tag.
+CI pins it in `.gitlab/ci/_common.gitlab-ci.yml`.
 
 ### Kubernetes Integration tests
 

@@ -4,6 +4,7 @@ package docker
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/pull"
+	"gitlab.com/gitlab-org/gitlab-runner/executors/docker/internal/wait"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/helperimage"
 	service_test "gitlab.com/gitlab-org/gitlab-runner/helpers/container/services/test"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
@@ -217,6 +219,39 @@ func testDockerConfigurationWithServiceContainer(
 		nil,
 	)
 	assert.NoError(t, err, "Should create service container without errors")
+}
+
+func TestDockerServiceDoesNotUseMacAddress(t *testing.T) {
+	dockerConfig := &common.DockerConfig{MacAddress: "92:d0:c6:0a:29:33"}
+	cce := func(t *testing.T, _ *container.Config, _ *container.HostConfig, netConfig *network.NetworkingConfig) {
+		require.NotEmpty(t, netConfig.EndpointsConfig)
+		for _, endpoint := range netConfig.EndpointsConfig {
+			assert.Empty(t, endpoint.MacAddress)
+		}
+	}
+
+	c, e := prepareTestDockerConfiguration(t, dockerConfig, cce, "alpine:latest", "alpine:latest")
+	e.serverAPIVersion = version.Must(version.NewVersion("1.44"))
+	c.On("ContainerStart", mock.Anything, "abc", mock.Anything).Return(nil).Once()
+	c.On("ContainerInspect", e.Context, "abc").Return(container.InspectResponse{
+		NetworkSettings: &container.NetworkSettings{},
+		Config:          &container.Config{},
+		ID:              "abc",
+		State:           &container.State{Status: container.StateRunning},
+	}, nil)
+
+	require.NoError(t, e.createVolumesManager())
+	require.NoError(t, e.createPullManager())
+
+	_, err := e.createService(
+		0,
+		"alpine",
+		"latest",
+		"alpine:latest",
+		spec.Image{Name: "alpine", Command: []string{"/bin/sh"}},
+		nil,
+	)
+	require.NoError(t, err)
 }
 
 func TestDockerServicesTmpfsSetting(t *testing.T) {
@@ -933,6 +968,36 @@ func TestAddServiceHealthCheck(t *testing.T) {
 	}
 }
 
+func TestCreateHostConfigForServiceHealthCheck(t *testing.T) {
+	tests := map[string]struct {
+		service  *serviceInfo
+		expected []string
+	}{
+		"no addresses": {
+			service:  &serviceInfo{ID: "abcdef123456789012"},
+			expected: nil,
+		},
+		"single ipv4 address": {
+			service:  &serviceInfo{ID: "abcdef123456789012", IP: []string{"172.21.0.2"}},
+			expected: []string{"abcdef123456:172.21.0.2"},
+		},
+		"ipv4 and ipv6 addresses are both preserved": {
+			service:  &serviceInfo{ID: "abcdef123456789012", IP: []string{"172.21.0.2", "fd00:3993:9::2"}},
+			expected: []string{"abcdef123456:172.21.0.2", "abcdef123456:fd00:3993:9::2"},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			e := &executor{}
+
+			hostConfig := e.createHostConfigForServiceHealthCheck(tt.service)
+
+			assert.Equal(t, tt.expected, hostConfig.ExtraHosts)
+		})
+	}
+}
+
 func Test_Executor_captureContainerLogs(t *testing.T) {
 	const (
 		cID   = "some container"
@@ -1075,6 +1140,56 @@ func TestCreateService(t *testing.T) {
 	assert.Equal(t, freshID, info.ID)
 }
 
+func TestRunServiceHealthCheckContainer_RemovesContainerWhenJobIsCancelled(t *testing.T) {
+	c := docker.NewMockClient(t)
+	e := newTestExecutor(t, c)
+
+	jobCtx, cancelJob := context.WithCancel(t.Context())
+	e.Context = jobCtx
+
+	waiter := wait.NewMockKillWaiter(t)
+	e.waiter = waiter
+
+	const healthCheckID = "health-check-container-id"
+	service := &serviceInfo{
+		ID:    "0000000000000000000000000000000000000000000000000000000000000000",
+		Name:  "service",
+		IP:    []string{"172.17.0.4"},
+		Ports: []int{80},
+	}
+
+	c.On("ImageInspectWithRaw", mock.Anything, mock.Anything, mock.Anything).
+		Return(image.InspectResponse{ID: "helper-image-id"}, []byte{}, nil).Once()
+	c.On("ContainerCreate", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(container.CreateResponse{ID: healthCheckID}, nil).Once()
+	c.On("ContainerStart", mock.Anything, healthCheckID, client.ContainerStartOptions{}).
+		Return(nil).Once()
+
+	// The job is cancelled while the runner waits for the service.
+	waiter.EXPECT().Wait(mock.Anything, healthCheckID).
+		RunAndReturn(func(context.Context, string) error {
+			cancelJob()
+			return context.Canceled
+		}).Once()
+
+	c.On("ContainerLogs", mock.Anything, healthCheckID, mock.Anything).
+		Return(nil, context.Canceled).Once()
+
+	// Removal must not use the cancelled job context, or it fails and the
+	// health check container is leaked.
+	notCancelled := mock.MatchedBy(func(ctx context.Context) bool { return ctx.Err() == nil })
+	c.On("NetworkList", notCancelled, mock.Anything).
+		Return([]network.Summary{}, nil).Once()
+	c.On("ContainerRemove", notCancelled, healthCheckID, mock.Anything).
+		Return(nil).Once()
+
+	err := e.runServiceHealthCheckContainer(service, time.Minute)
+
+	var healthCheckErr *serviceHealthCheckError
+	require.ErrorAs(t, err, &healthCheckErr)
+	assert.ErrorIs(t, healthCheckErr.Inner, context.Canceled)
+}
+
 func TestResumeServices(t *testing.T) {
 	c := docker.NewMockClient(t)
 	e := newTestExecutor(t, c)
@@ -1097,7 +1212,7 @@ func TestResumeServices(t *testing.T) {
 	c.On("ContainerInspect", mock.Anything, "svc-a").Return(svcInspect, nil)
 	c.On("ContainerStart", mock.Anything, "svc-a", client.ContainerStartOptions{}).Return(nil).Once()
 
-	require.NoError(t, e.resumeServices([]string{"svc-a"}))
+	require.NoError(t, e.resumeServices([]container.InspectResponse{svcInspect}))
 
 	require.Len(t, e.services, 1)
 	assert.Equal(t, "svc-a", e.services[0].ID)
@@ -1107,29 +1222,14 @@ func TestResumeServices(t *testing.T) {
 	assert.Contains(t, e.temporary, "svc-a")
 }
 
-func TestResumeServices_serviceNotFound(t *testing.T) {
-	c := docker.NewMockClient(t)
-	e := newTestExecutor(t, c)
-
-	c.On("ContainerInspect", mock.Anything, "missing-svc").
-		Return(container.InspectResponse{}, errors.New("not found")).Once()
-
-	err := e.resumeServices([]string{"missing-svc"})
-	require.EqualError(t, err, "service container missing-svc not found: not found")
-}
-
 func TestResumeServices_startFails(t *testing.T) {
 	c := docker.NewMockClient(t)
 	e := newTestExecutor(t, c)
 
-	c.On("ContainerInspect", mock.Anything, "svc-broken").
-		Return(container.InspectResponse{
-			ID: "svc-broken",
-		}, nil).Once()
 	c.On("ContainerStart", mock.Anything, "svc-broken", client.ContainerStartOptions{}).
 		Return(errors.New("daemon error")).Once()
 
-	err := e.resumeServices([]string{"svc-broken"})
+	err := e.resumeServices([]container.InspectResponse{{ID: "svc-broken"}})
 	require.EqualError(t, err, "service container svc-broken failed to start: daemon error")
 }
 

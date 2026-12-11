@@ -5,12 +5,15 @@ package common
 import (
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -20,6 +23,7 @@ import (
 
 	"gitlab.com/gitlab-org/gitlab-runner/cache/cacheconfig"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/process"
 )
@@ -153,6 +157,30 @@ func TestConfigParse(t *testing.T) {
 
 				assert.Equal(t, "internal-registry.example.com/pause:latest", autoscaler.PausePodImage)
 				assert.Equal(t, []string{"internal-registry-secret"}, autoscaler.PausePodImagePullSecrets)
+			},
+		},
+		"parse pause pod labels and annotations": {
+			config: `
+						[[runners]]
+							executor = "kubernetes"
+								[runners.kubernetes]
+									[runners.kubernetes.autoscaler]
+										[runners.kubernetes.autoscaler.pause_pod_labels]
+											"team" = "platform-ci"
+											"tags.datadoghq.com/env" = "prd"
+										[runners.kubernetes.autoscaler.pause_pod_annotations]
+											"arm/include" = "true"
+					`,
+			validateConfig: func(t *testing.T, config *Config) {
+				require.Equal(t, 1, len(config.Runners))
+
+				autoscaler := config.Runners[0].Kubernetes.Autoscaler
+
+				assert.Equal(t, map[string]string{
+					"team":                   "platform-ci",
+					"tags.datadoghq.com/env": "prd",
+				}, autoscaler.PausePodLabels)
+				assert.Equal(t, map[string]string{"arm/include": "true"}, autoscaler.PausePodAnnotations)
 			},
 		},
 		"parse Docker Container Labels with string key and value": {
@@ -1096,6 +1124,54 @@ func TestDockerMachine(t *testing.T) {
 	}
 }
 
+func TestDockerMachine_Warmup(t *testing.T) {
+	t.Run("disabled by default", func(t *testing.T) {
+		config := &DockerMachine{IdleCount: 200}
+		assert.False(t, config.WarmupEnabled())
+		assert.Equal(t, 0, config.GetWarmupIdleTarget())
+		assert.Equal(t, 0, config.GetWarmupReadyMachines())
+	})
+
+	t.Run("defaults", func(t *testing.T) {
+		config := &DockerMachine{IdleCount: 200, WarmupIdleFraction: 0.75}
+		assert.True(t, config.WarmupEnabled())
+		assert.Equal(t, 150, config.GetWarmupIdleTarget())
+		assert.Equal(t, 120, config.GetWarmupReadyMachines())
+		assert.Equal(t, 10*time.Minute, config.GetWarmupDuration())
+	})
+
+	t.Run("explicit values", func(t *testing.T) {
+		config := &DockerMachine{IdleCount: 10, WarmupIdleFraction: 0.5, WarmupReadyFraction: 0.5, WarmupDuration: time.Minute}
+		assert.Equal(t, 5, config.GetWarmupIdleTarget())
+		assert.Equal(t, 3, config.GetWarmupReadyMachines())
+		assert.Equal(t, time.Minute, config.GetWarmupDuration())
+	})
+
+	t.Run("target never exceeds IdleCount", func(t *testing.T) {
+		config := &DockerMachine{IdleCount: 10, WarmupIdleFraction: 2}
+		assert.Equal(t, 10, config.GetWarmupIdleTarget())
+	})
+
+	t.Run("target rounds to nearest", func(t *testing.T) {
+		assert.Equal(t, 63, (&DockerMachine{IdleCount: 90, WarmupIdleFraction: 0.7}).GetWarmupIdleTarget())
+		assert.Equal(t, 29, (&DockerMachine{IdleCount: 100, WarmupIdleFraction: 0.29}).GetWarmupIdleTarget())
+		assert.Equal(t, 3, (&DockerMachine{IdleCount: 5, WarmupIdleFraction: 0.5}).GetWarmupIdleTarget())
+	})
+
+	t.Run("follows the active autoscaling period", func(t *testing.T) {
+		config := &DockerMachine{
+			IdleCount:          200,
+			WarmupIdleFraction: 0.5,
+			AutoscalingConfigs: []*DockerMachineAutoscaling{{
+				Periods:   []string{"* * * * * * *"},
+				IdleCount: 40,
+			}},
+		}
+		require.NoError(t, config.CompilePeriods())
+		assert.Equal(t, 20, config.GetWarmupIdleTarget())
+	})
+}
+
 func TestRunnerSettings_GetGracefulKillTimeout_GetForceKillTimeout(t *testing.T) {
 	tests := map[string]struct {
 		config                      RunnerSettings
@@ -1457,6 +1533,36 @@ func TestStringOrArray_UnmarshalFlag(t *testing.T) {
 			var s StringOrArray
 			err := s.UnmarshalFlag(tt.value)
 			assert.NoError(t, err)
+			assert.Equal(t, tt.expectedResult, s)
+		})
+	}
+}
+
+func TestStringOrArray_UnmarshalFlag_Repeated(t *testing.T) {
+	tests := map[string]struct {
+		values         []string
+		expectedResult StringOrArray
+	}{
+		"repeated values accumulate": {
+			values:         []string{"always", "if-not-present"},
+			expectedResult: StringOrArray{"always", "if-not-present"},
+		},
+		"repeated comma separated values accumulate": {
+			values:         []string{"always,if-not-present", "never"},
+			expectedResult: StringOrArray{"always", "if-not-present", "never"},
+		},
+		"empty string clears accumulated values": {
+			values:         []string{"always", ""},
+			expectedResult: StringOrArray{},
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			var s StringOrArray
+			for _, value := range tt.values {
+				require.NoError(t, s.UnmarshalFlag(value))
+			}
 			assert.Equal(t, tt.expectedResult, s)
 		})
 	}
@@ -3056,13 +3162,29 @@ concurrent = 1
   [runners.allowed_docker_credential_helpers]
     "ecr-login" = ["*.dkr.ecr.*.amazonaws.com"]
     '%s' = ["europe-docker.pkg.dev/**"]
+    # An IPv6 pattern needs escaped brackets, which a TOML basic string rejects.
+    "ipv6-helper" = ['\[2001:db8::1\]:5000']
 `, pinnedGcloud),
 			validateConfig: func(t *testing.T, config *Config) {
 				require.Len(t, config.Runners, 1)
 				assert.Equal(t, map[string][]string{
-					"ecr-login":  {"*.dkr.ecr.*.amazonaws.com"},
-					pinnedGcloud: {"europe-docker.pkg.dev/**"},
+					"ecr-login":   {"*.dkr.ecr.*.amazonaws.com"},
+					pinnedGcloud:  {"europe-docker.pkg.dev/**"},
+					"ipv6-helper": {`\[2001:db8::1\]:5000`},
 				}, config.Runners[0].AllowedDockerCredentialHelpers)
+			},
+		},
+		"IPv6 credential helper pattern in a TOML basic string": {
+			config: `
+[[runners]]
+  name = "cred-helpers-basic-string"
+  [runners.allowed_docker_credential_helpers]
+    "ipv6-helper" = ["\[2001:db8::1\]:5000"]
+`,
+			assertError: func(t *testing.T, err error) {
+				// A basic string has no "\[" escape, so the brackets an IPv6
+				// pattern needs are only expressible in a literal string.
+				assert.ErrorContains(t, err, "invalid escape in string")
 			},
 		},
 	}
@@ -3093,10 +3215,323 @@ concurrent = 1
 	}
 }
 
+func TestLoadConfig_StepRunnerImageDeprecation(t *testing.T) {
+	const image = "example.invalid/step-runner:custom"
+	const warning = "The step_runner_image setting is deprecated and has no effect. Remove it from your runner configuration."
+
+	tests := map[string]struct {
+		setting          string
+		extraRunner      bool
+		expectedImage    string
+		expectedWarnings int
+	}{
+		"omitted": {},
+		"empty": {
+			setting: `step_runner_image = ""`,
+		},
+		"configured": {
+			setting:          fmt.Sprintf("step_runner_image = %q", image),
+			expectedImage:    image,
+			expectedWarnings: 1,
+		},
+		"mixed runners": {
+			setting:          fmt.Sprintf("step_runner_image = %q", image),
+			extraRunner:      true,
+			expectedImage:    image,
+			expectedWarnings: 1,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			logger := logrus.StandardLogger()
+			previousHooks := logger.ReplaceHooks(make(logrus.LevelHooks))
+			t.Cleanup(func() { logger.ReplaceHooks(previousHooks) })
+			hook := logrustest.NewGlobal()
+
+			config := "[[runners]]\nname = \"configured-runner\"\n" + tc.setting + "\n"
+			if tc.extraRunner {
+				config += "[[runners]]\nname = \"unconfigured-runner\"\n"
+			}
+			configFile := filepath.Join(t.TempDir(), "config.toml")
+			require.NoError(t, os.WriteFile(configFile, []byte(config), 0o600))
+
+			cfg := NewConfig()
+			for range 2 {
+				hook.Reset()
+				require.NoError(t, cfg.LoadConfig(configFile))
+				require.NotEmpty(t, cfg.Runners)
+				assert.Equal(t, tc.expectedImage, cfg.Runners[0].StepRunnerImage)
+
+				var warnings []*logrus.Entry
+				for _, entry := range hook.AllEntries() {
+					assert.NotContains(t, entry.Message, image)
+					if entry.Level == logrus.WarnLevel && entry.Message == warning {
+						warnings = append(warnings, entry)
+						assert.Equal(t, "configured-runner", entry.Data["runner_name"])
+					}
+				}
+				assert.Len(t, warnings, tc.expectedWarnings)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_ConcurrencyAlias(t *testing.T) {
+	tests := map[string]struct {
+		configContent      string
+		expectedConcurrent int
+		expectedLimit      int
+		expectedWarnings   []string
+	}{
+		"global concurrency alias mapped to Concurrent": {
+			configContent: `
+concurrency = 2
+[[runners]]
+  name = "runner-1"
+  url = "https://gitlab.example.com"
+  token = "token-1"
+`,
+			expectedConcurrent: 2,
+			expectedLimit:      0,
+		},
+		"runner concurrency alias mapped to Limit": {
+			configContent: `
+concurrent = 4
+[[runners]]
+  name = "runner-1"
+  url = "https://gitlab.example.com"
+  token = "token-1"
+  concurrency = 1
+`,
+			expectedConcurrent: 4,
+			expectedLimit:      1,
+		},
+		"both global and runner concurrency aliases mapped": {
+			configContent: `
+concurrency = 3
+[[runners]]
+  name = "runner-1"
+  url = "https://gitlab.example.com"
+  token = "token-1"
+  concurrency = 1
+`,
+			expectedConcurrent: 3,
+			expectedLimit:      1,
+		},
+		"canonical concurrent and limit take precedence": {
+			configContent: `
+concurrent = 5
+concurrency = 2
+[[runners]]
+  name = "runner-1"
+  url = "https://gitlab.example.com"
+  token = "${TEST_RUNNER_TOKEN}"
+  limit = 3
+  concurrency = 1
+`,
+			expectedConcurrent: 5,
+			expectedLimit:      3,
+			expectedWarnings: []string{
+				"Both 'concurrent' and 'concurrency' are defined in config.toml; 'concurrent' takes precedence",
+				"Both 'limit' and 'concurrency' are defined for runner; 'limit' takes precedence",
+			},
+		},
+		"explicit limit = 0 takes precedence over concurrency alias": {
+			configContent: `
+concurrent = 5
+[[runners]]
+  name = "runner-1"
+  url = "https://gitlab.example.com"
+  token = "${TEST_RUNNER_TOKEN}"
+  limit = 0
+  concurrency = 3
+`,
+			expectedConcurrent: 5,
+			expectedLimit:      0,
+			expectedWarnings: []string{
+				"Both 'limit' and 'concurrency' are defined for runner; 'limit' takes precedence",
+			},
+		},
+		"runner concurrency alias set to 0": {
+			configContent: `
+concurrent = 5
+[[runners]]
+  name = "runner-1"
+  url = "https://gitlab.example.com"
+  token = "${TEST_RUNNER_TOKEN}"
+  concurrency = 0
+`,
+			expectedConcurrent: 5,
+			expectedLimit:      0,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("TEST_RUNNER_TOKEN", "glrt-real-token-123456")
+			hook := logrustest.NewGlobal()
+			t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+
+			tempFile, err := os.CreateTemp(t.TempDir(), "test_config_*.toml")
+			require.NoError(t, err)
+			defer tempFile.Close()
+
+			_, err = tempFile.WriteString(tc.configContent)
+			require.NoError(t, err)
+
+			cfg := NewConfig()
+			err = cfg.LoadConfig(tempFile.Name())
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.expectedConcurrent, cfg.Concurrent)
+			require.Len(t, cfg.Runners, 1)
+			assert.Equal(t, tc.expectedLimit, cfg.Runners[0].Limit)
+
+			var msgs []string
+			for _, entry := range hook.AllEntries() {
+				if entry.Level == logrus.WarnLevel {
+					msgs = append(msgs, entry.Message)
+					if entry.Message == "Both 'limit' and 'concurrency' are defined for runner; 'limit' takes precedence" {
+						assert.Equal(t, helpers.ShortenToken("glrt-real-token-123456"), entry.Data["runner"])
+					}
+				}
+			}
+			assert.Equal(t, tc.expectedWarnings, msgs)
+		})
+	}
+}
+
+func TestLoadConfig_ConcurrencyAlias_InlineRunners(t *testing.T) {
+	configContent := `
+concurrent = 4
+runners = [
+  {name = "runner-a", url = "https://gitlab.example.com", token = "token-1", concurrency = 3},
+  {name = "runner-b", url = "https://gitlab.example.com", token = "token-2", limit = 0}
+]
+`
+	hook := logrustest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+
+	tempFile, err := os.CreateTemp(t.TempDir(), "test_config_*.toml")
+	require.NoError(t, err)
+	defer tempFile.Close()
+
+	_, err = tempFile.WriteString(configContent)
+	require.NoError(t, err)
+
+	cfg := NewConfig()
+	err = cfg.LoadConfig(tempFile.Name())
+	require.NoError(t, err)
+
+	assert.Equal(t, 4, cfg.Concurrent)
+	require.Len(t, cfg.Runners, 2)
+	assert.Equal(t, 3, cfg.Runners[0].Limit)
+	assert.Equal(t, 0, cfg.Runners[1].Limit)
+
+	var msgs []string
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == logrus.WarnLevel {
+			msgs = append(msgs, entry.Message)
+		}
+	}
+	assert.Empty(t, msgs)
+}
+
+func TestLoadConfig_ConcurrencyAlias_InlineRunnersExplicitLimitZero(t *testing.T) {
+	configContent := `
+concurrent = 4
+runners = [
+  {name = "runner-a", url = "https://gitlab.example.com", token = "token-1"},
+  {name = "runner-b", url = "https://gitlab.example.com", token = "token-2", limit = 0, concurrency = 3}
+]
+`
+
+	tempFile := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(tempFile, []byte(configContent), 0o600))
+
+	cfg := NewConfig()
+	require.NoError(t, cfg.LoadConfig(tempFile))
+
+	require.Len(t, cfg.Runners, 2)
+	assert.Equal(t, 0, cfg.Runners[0].Limit)
+	assert.Equal(t, 0, cfg.Runners[1].Limit)
+}
+
+func TestLoadRunners_ConcurrencyAliasWithoutMeta(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Runners = []*RunnerConfig{
+		{Name: "alias-only", RunnerSettings: RunnerSettings{Executor: "shell"}, Concurrency: 2},
+		{Name: "both", RunnerSettings: RunnerSettings{Executor: "shell"}, Limit: 4, Concurrency: 2},
+	}
+
+	require.NoError(t, cfg.loadRunners(nil))
+
+	assert.Equal(t, 2, cfg.Runners[0].Limit)
+	assert.Equal(t, 4, cfg.Runners[1].Limit)
+	assert.Zero(t, cfg.Runners[0].Concurrency)
+	assert.Zero(t, cfg.Runners[1].Concurrency)
+}
+
+func TestSaveConfig_NoConcurrencyKey(t *testing.T) {
+	hook := logrustest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+
+	tempFile, err := os.CreateTemp(t.TempDir(), "test_config_*.toml")
+	require.NoError(t, err)
+	defer tempFile.Close()
+
+	initialConfig := `
+concurrency = 3
+[[runners]]
+  name = "runner-1"
+  url = "https://gitlab.example.com"
+  token = "token-1"
+  concurrency = 2
+  [runners.docker]
+    image = "alpine"
+[[runners]]
+  name = "runner-2"
+  url = "https://gitlab.example.com"
+  token = "token-2"
+  limit = 4
+`
+	_, err = tempFile.WriteString(initialConfig)
+	require.NoError(t, err)
+
+	cfg := NewConfig()
+	err = cfg.LoadConfig(tempFile.Name())
+	require.NoError(t, err)
+
+	err = cfg.SaveConfig(tempFile.Name())
+	require.NoError(t, err)
+
+	savedBytes, err := os.ReadFile(tempFile.Name())
+	require.NoError(t, err)
+	assert.NotContains(t, string(savedBytes), "concurrency")
+
+	reloadedCfg := NewConfig()
+	err = reloadedCfg.LoadConfig(tempFile.Name())
+	require.NoError(t, err)
+	assert.Equal(t, 3, reloadedCfg.Concurrent)
+	require.Len(t, reloadedCfg.Runners, 2)
+	assert.Equal(t, 2, reloadedCfg.Runners[0].Limit)
+	assert.Equal(t, 4, reloadedCfg.Runners[1].Limit)
+
+	var msgs []string
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == logrus.WarnLevel {
+			msgs = append(msgs, entry.Message)
+		}
+	}
+	assert.Empty(t, msgs)
+}
+
 func TestLoadConfig_ExpandsEnvironmentVariables(t *testing.T) {
 	t.Setenv("TEST_RUNNER_URL", "https://gitlab.example.com")
 	t.Setenv("TEST_RUNNER_TOKEN_1", "glrt-token-one")
 	t.Setenv("TEST_RUNNER_TOKEN_2", "glrt-token-two")
+	t.Setenv("TEST_RUNNER_API_URL", "https://api.internal.example.com")
 
 	configContent := `
 [[runners]]
@@ -3113,6 +3548,12 @@ func TestLoadConfig_ExpandsEnvironmentVariables(t *testing.T) {
   name = "runner-literal"
   url = "https://literal.example.com"
   token = "glrt-literal-token"
+
+[[runners]]
+  name = "runner-api-url"
+  url = "https://literal.example.com"
+  api_url = "${TEST_RUNNER_API_URL}"
+  token = "glrt-literal-token"
 `
 
 	tempFile, err := os.CreateTemp(t.TempDir(), "test_config")
@@ -3126,7 +3567,7 @@ func TestLoadConfig_ExpandsEnvironmentVariables(t *testing.T) {
 	err = cfg.LoadConfig(tempFile.Name())
 	require.NoError(t, err)
 
-	require.Len(t, cfg.Runners, 3)
+	require.Len(t, cfg.Runners, 4)
 
 	// runner-1: both $VAR and ${VAR} syntax should work
 	assert.Equal(t, "https://gitlab.example.com", cfg.Runners[0].URL)
@@ -3139,6 +3580,136 @@ func TestLoadConfig_ExpandsEnvironmentVariables(t *testing.T) {
 	// runner-literal: literal values should remain unchanged
 	assert.Equal(t, "https://literal.example.com", cfg.Runners[2].URL)
 	assert.Equal(t, "glrt-literal-token", cfg.Runners[2].Token)
+
+	assert.Equal(t, "https://api.internal.example.com", cfg.Runners[3].APIURL)
+	assert.Equal(t, "https://api.internal.example.com", cfg.Runners[3].GetAPIURL())
+	assert.Equal(t, "https://literal.example.com", cfg.Runners[3].GetURL())
+}
+
+func TestLoadConfig_APIURLExpandsToEmpty(t *testing.T) {
+	t.Setenv("TEST_RUNNER_UNSET_API_URL", "")
+
+	tempFile, err := os.CreateTemp(t.TempDir(), "test_config")
+	require.NoError(t, err)
+	defer tempFile.Close()
+
+	_, err = tempFile.WriteString(`
+[[runners]]
+  name = "runner"
+  url = "https://gitlab.example.com"
+  api_url = "${TEST_RUNNER_UNSET_API_URL}"
+  token = "glrt-token"
+`)
+	require.NoError(t, err)
+
+	hook := logrustest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+
+	cfg := NewConfig()
+	require.NoError(t, cfg.LoadConfig(tempFile.Name()))
+
+	require.Len(t, cfg.Runners, 1)
+	assert.Equal(t, "", cfg.Runners[0].APIURL)
+	assert.Equal(t, "https://gitlab.example.com", cfg.Runners[0].GetAPIURL())
+
+	var warnings []string
+	for _, e := range hook.AllEntries() {
+		if e.Level == logrus.WarnLevel {
+			warnings = append(warnings, e.Message)
+		}
+	}
+	assert.Contains(t, warnings, "api_url expanded to an empty string; falling back to url for API requests")
+}
+
+func TestLoadConfig_JobRouterURL(t *testing.T) {
+	writeConfig := func(t *testing.T, content string) string {
+		tempFile, err := os.CreateTemp(t.TempDir(), "test_config")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = tempFile.Close() })
+		_, err = tempFile.WriteString(content)
+		require.NoError(t, err)
+		return tempFile.Name()
+	}
+
+	t.Run("is read, expands environment variables and is logged", func(t *testing.T) {
+		t.Setenv("TEST_RUNNER_JOB_ROUTER_HOST", "kas-internal.example.com")
+		hook := logrustest.NewGlobal()
+		t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+
+		cfg := NewConfig()
+		require.NoError(t, cfg.LoadConfig(writeConfig(t, `
+[[runners]]
+  name = "runner"
+  url = "https://gitlab.example.com"
+  job_router_url = "grpcs://${TEST_RUNNER_JOB_ROUTER_HOST}:8150"
+  token = "glrt-token"
+`)))
+		require.Len(t, cfg.Runners, 1)
+		assert.Equal(t, "grpcs://kas-internal.example.com:8150", cfg.Runners[0].JobRouterURL)
+
+		var logged []string
+		for _, e := range hook.AllEntries() {
+			if e.Level == logrus.InfoLevel && e.Data["job_router_url"] == "grpcs://kas-internal.example.com:8150" {
+				logged = append(logged, e.Message)
+			}
+		}
+		assert.Equal(t, []string{"job_router_url is set; connecting to it instead of the Job Router address GitLab advertises"}, logged)
+	})
+
+	t.Run("warns when it expands to an empty string", func(t *testing.T) {
+		t.Setenv("TEST_RUNNER_UNSET_JOB_ROUTER_URL", "")
+		hook := logrustest.NewGlobal()
+		t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+
+		cfg := NewConfig()
+		require.NoError(t, cfg.LoadConfig(writeConfig(t, `
+[[runners]]
+  name = "runner"
+  url = "https://gitlab.example.com"
+  job_router_url = "${TEST_RUNNER_UNSET_JOB_ROUTER_URL}"
+  token = "glrt-token"
+`)))
+		require.Len(t, cfg.Runners, 1)
+		assert.Equal(t, "", cfg.Runners[0].JobRouterURL)
+
+		var warnings []string
+		for _, e := range hook.AllEntries() {
+			if e.Level == logrus.WarnLevel {
+				warnings = append(warnings, e.Message)
+			}
+		}
+		assert.Contains(t, warnings, "job_router_url expanded to an empty string; using the Job Router URL GitLab advertises")
+	})
+
+	t.Run("rejects a scheme the router client cannot dial", func(t *testing.T) {
+		cfg := NewConfig()
+		err := cfg.LoadConfig(writeConfig(t, `
+[[runners]]
+  name = "runner"
+  url = "https://gitlab.example.com"
+  job_router_url = "https://kas.example.com:8150"
+  token = "glrt-token"
+`))
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "job_router_url")
+		assert.ErrorContains(t, err, `unsupported scheme "https"`)
+	})
+
+	t.Run("rejects a URL without a host", func(t *testing.T) {
+		for _, value := range []string{"grpc://", "grpc://:8150"} {
+			cfg := NewConfig()
+			err := cfg.LoadConfig(writeConfig(t, `
+[[runners]]
+  name = "runner"
+  url = "https://gitlab.example.com"
+  job_router_url = "`+value+`"
+  token = "glrt-token"
+`))
+			require.Error(t, err, value)
+			assert.ErrorContains(t, err, "job_router_url")
+			assert.ErrorContains(t, err, "missing host")
+		}
+	})
 }
 
 func TestLoadConfig_SentryDSNFromEnv(t *testing.T) {
@@ -3199,6 +3770,7 @@ func TestLoadConfig_SentryDSNFromEnv(t *testing.T) {
 
 func Test_CommandLineFlags(t *testing.T) {
 	tests := map[string]struct {
+		env           map[string]string
 		args          []string
 		expectedError bool
 		verifyArgs    func(t *testing.T, config *RunnerConfig)
@@ -3227,11 +3799,58 @@ func Test_CommandLineFlags(t *testing.T) {
 			},
 			expectedError: true,
 		},
+		"Docker pull policy repeated": {
+			args: []string{
+				"--docker-pull-policy", "always",
+				"--docker-pull-policy", "if-not-present",
+			},
+			verifyArgs: func(t *testing.T, config *RunnerConfig) {
+				assert.Equal(t, StringOrArray{"always", "if-not-present"}, config.Docker.PullPolicy)
+			},
+		},
+		"Docker pull policy comma separated": {
+			args: []string{
+				"--docker-pull-policy", "always,if-not-present",
+			},
+			verifyArgs: func(t *testing.T, config *RunnerConfig) {
+				assert.Equal(t, StringOrArray{"always", "if-not-present"}, config.Docker.PullPolicy)
+			},
+		},
+		"Docker pull policy from environment and flag": {
+			env: map[string]string{
+				"DOCKER_PULL_POLICY": "always",
+			},
+			args: []string{
+				"--docker-pull-policy", "if-not-present",
+			},
+			verifyArgs: func(t *testing.T, config *RunnerConfig) {
+				assert.Equal(t, StringOrArray{"always", "if-not-present"}, config.Docker.PullPolicy)
+			},
+		},
+		"Kubernetes pull policy repeated": {
+			args: []string{
+				"--kubernetes-pull-policy", "always",
+				"--kubernetes-pull-policy", "if-not-present",
+			},
+			verifyArgs: func(t *testing.T, config *RunnerConfig) {
+				assert.Equal(t, StringOrArray{"always", "if-not-present"}, config.Kubernetes.PullPolicy)
+			},
+		},
 	}
 
 	// Loop across tests
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
+			// A pull policy exported in the shell running the tests would be
+			// added to the expected lists. t.Setenv restores it afterwards.
+			for _, key := range []string{"DOCKER_PULL_POLICY", "KUBERNETES_PULL_POLICY"} {
+				t.Setenv(key, "")
+				require.NoError(t, os.Unsetenv(key))
+			}
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+
 			config := &RunnerConfig{}
 			flags := clihelpers.GetFlagsFromStruct(config)
 			flagSet := flag.NewFlagSet("test-flags", flag.ContinueOnError)
@@ -4038,6 +4657,46 @@ func TestRunnerConfig_ValidateMachineOptionsWithName(t *testing.T) {
 	}
 }
 
+func TestRunnerConfig_ValidateMachineWarmup(t *testing.T) {
+	for _, fraction := range []float64{0, 0.5, 1} {
+		config := &RunnerConfig{RunnerSettings: RunnerSettings{Machine: &DockerMachine{WarmupIdleFraction: fraction, WarmupReadyFraction: fraction}}}
+		assert.NoError(t, config.Validate(), "fraction %v", fraction)
+	}
+
+	for name, machine := range map[string]*DockerMachine{
+		"WarmupIdleFraction 1.5":  {WarmupIdleFraction: 1.5},
+		"WarmupIdleFraction -0.1": {WarmupIdleFraction: -0.1},
+		"WarmupReadyFraction 1.2": {WarmupReadyFraction: 1.2},
+		"WarmupReadyFraction -1":  {WarmupReadyFraction: -1},
+		"WarmupReadyFraction NaN": {WarmupReadyFraction: math.NaN()},
+	} {
+		err := (&RunnerConfig{RunnerSettings: RunnerSettings{Machine: machine}}).Validate()
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), name+" must be between 0")
+	}
+
+	assert.NoError(t, (&RunnerConfig{}).Validate())
+}
+
+func TestRunnerConfig_ValidateMachineCreationBreaker(t *testing.T) {
+	validate := func(cb *DockerMachineCreationBreaker) error {
+		return (&RunnerConfig{RunnerSettings: RunnerSettings{Machine: &DockerMachine{CreationBreaker: cb}}}).Validate()
+	}
+
+	assert.NoError(t, validate(nil))
+	assert.NoError(t, validate(&DockerMachineCreationBreaker{Enabled: true}))
+	assert.NoError(t, validate(&DockerMachineCreationBreaker{Enabled: true, Window: 10 * time.Second, Settle: time.Second}))
+	assert.NoError(t, validate(&DockerMachineCreationBreaker{Enabled: false, Window: time.Second, Settle: time.Minute}), "not checked while disabled")
+
+	err := validate(&DockerMachineCreationBreaker{Enabled: true, Window: 5 * time.Second})
+	require.Error(t, err, "default settle equals the window")
+	assert.Contains(t, err.Error(), "settle 5s must be shorter than window 5s")
+
+	err = validate(&DockerMachineCreationBreaker{Enabled: true, Settle: 2 * time.Minute})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "settle 2m0s must be shorter than window 1m0s")
+}
+
 func TestRunnerConfig_ValidateAllowedDockerCredentialHelpers(t *testing.T) {
 	tests := map[string]struct {
 		allowlist    map[string][]string
@@ -4067,6 +4726,48 @@ func TestRunnerConfig_ValidateAllowedDockerCredentialHelpers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunnerConfig_ValidateDockerMemory(t *testing.T) {
+	tests := map[string]struct {
+		docker       *DockerConfig
+		errorMessage string
+	}{
+		"no docker config": {},
+		"valid":            {docker: &DockerConfig{Memory: "1g", MemorySwap: "2g", MemoryReservation: "512m"}},
+		"unlimited swap":   {docker: &DockerConfig{MemorySwap: "-1", ServiceMemorySwap: "-1"}},
+		"negative memory":  {docker: &DockerConfig{Memory: "-1"}, errorMessage: "parsing docker memory"},
+		"invalid service":  {docker: &DockerConfig{ServiceMemoryReservation: "1x"}, errorMessage: "parsing docker service_memory_reservation"},
+		"overflow":         {docker: &DockerConfig{Memory: "99999999999g"}, errorMessage: `parsing docker memory: size "99999999999g" is too large`},
+		"overflow at 2^63": {docker: &DockerConfig{ServiceMemorySwap: "8192p"}, errorMessage: "is too large"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			config := &RunnerConfig{RunnerSettings: RunnerSettings{Docker: tc.docker}}
+
+			err := config.Validate()
+
+			if tc.errorMessage != "" {
+				assert.ErrorContains(t, err, "validating docker memory: ")
+				assert.ErrorContains(t, err, tc.errorMessage)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestDockerConfig_GetMemorySwapUnlimited(t *testing.T) {
+	c := &DockerConfig{MemorySwap: "-1", ServiceMemorySwap: "-1"}
+
+	swap, err := c.GetMemorySwap()
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), swap)
+
+	swap, err = c.GetServiceMemorySwap()
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), swap)
 }
 
 func TestParseVariable(t *testing.T) {
@@ -4274,6 +4975,18 @@ func TestRunnerCredentials_SameAs(t *testing.T) {
 			},
 			result: false,
 		},
+		"same token and URL, different api_url": {
+			c: &RunnerCredentials{
+				URL:    "https://gitlab.com",
+				APIURL: "https://api.internal.example.com",
+				Token:  "token123",
+			},
+			other: &RunnerCredentials{
+				URL:   "https://gitlab.com",
+				Token: "token123",
+			},
+			result: true,
+		},
 	}
 
 	for name, tt := range tests {
@@ -4282,6 +4995,36 @@ func TestRunnerCredentials_SameAs(t *testing.T) {
 			assert.Equal(t, tt.result, result, "SameAs should return %v for this case", tt.result)
 		})
 	}
+}
+
+func TestRunnerCredentials_GetAPIURL(t *testing.T) {
+	tests := map[string]struct {
+		c              RunnerCredentials
+		expectedAPIURL string
+	}{
+		"api_url unset": {
+			c:              RunnerCredentials{URL: "https://gitlab.com"},
+			expectedAPIURL: "https://gitlab.com",
+		},
+		"api_url set": {
+			c:              RunnerCredentials{URL: "https://gitlab.com", APIURL: "https://api.internal.example.com"},
+			expectedAPIURL: "https://api.internal.example.com",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.expectedAPIURL, tt.c.GetAPIURL())
+			assert.Equal(t, "https://gitlab.com", tt.c.GetURL())
+		})
+	}
+}
+
+func TestRunnerCredentials_UniqueID_IgnoresAPIURL(t *testing.T) {
+	withAPIURL := RunnerCredentials{URL: "https://gitlab.com", APIURL: "https://api.internal.example.com", Token: "token123"}
+	withoutAPIURL := RunnerCredentials{URL: "https://gitlab.com", Token: "token123"}
+
+	assert.Equal(t, withoutAPIURL.UniqueID(), withAPIURL.UniqueID())
 }
 
 func TestConfig_ValidateLogFieldSettings(t *testing.T) {
@@ -4391,6 +5134,41 @@ func TestResolvedLogFieldMapping(t *testing.T) {
 			gotSchemaVersion, gotDualEmitTarget := tt.config.ResolvedLogFieldMapping()
 			assert.Equal(t, tt.expectedSchemaVersion, gotSchemaVersion)
 			assert.Equal(t, tt.expectedDualEmitTarget, gotDualEmitTarget)
+		})
+	}
+}
+
+func TestConfig_ValidateMachineBuckets(t *testing.T) {
+	tests := map[string]struct {
+		machine     *MachineConfig
+		expectError string
+	}{
+		"no machine section": {},
+		"unset buckets":      {machine: &MachineConfig{}},
+		"increasing": {
+			machine: &MachineConfig{
+				CreationDurationSecondsBuckets:      []float64{10, 20, 40},
+				CreationPhaseDurationSecondsBuckets: []float64{0.5, 1},
+			},
+		},
+		"decreasing": {
+			machine:     &MachineConfig{CreationDurationSecondsBuckets: []float64{10, 5}},
+			expectError: "creation_duration_seconds_buckets must be strictly increasing",
+		},
+		"duplicate": {
+			machine:     &MachineConfig{CreationPhaseDurationSecondsBuckets: []float64{1, 1, 2}},
+			expectError: "creation_phase_duration_seconds_buckets must be strictly increasing",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := (&Config{Machine: tc.machine}).Validate()
+			if tc.expectError == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tc.expectError)
 		})
 	}
 }

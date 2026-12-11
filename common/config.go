@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,6 +26,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/docker/go-units"
 	"github.com/moby/moby/api/types/container"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 
 	api "k8s.io/api/core/v1"
@@ -268,16 +271,19 @@ func (p *StringOrArray) UnmarshalTOML(data any) error {
 	return nil
 }
 
+// UnmarshalFlag appends the comma-separated items of a command line flag or
+// environment variable value to the list, so a repeated flag accumulates like
+// the other list flags and "always,if-not-present" gives the same list as
+// "always" and "if-not-present" passed separately. An empty value clears the
+// list.
 func (p *StringOrArray) UnmarshalFlag(value string) error {
 	if value == "" {
 		*p = StringOrArray{}
 		return nil
 	}
-	result := StringOrArray{}
 	for item := range strings.SplitSeq(value, ",") {
-		result = append(result, strings.TrimSpace(item))
+		*p = append(*p, strings.TrimSpace(item))
 	}
-	*p = result
 	return nil
 }
 
@@ -509,7 +515,15 @@ type DockerMachine struct {
 
 	MaxRemovalAttempts int `toml:"MaxRemovalAttempts,omitzero" long:"max-removal-attempts" env:"MACHINE_MAX_REMOVAL_ATTEMPTS" description:"Maximum attempts at removing a machine before giving up (defaults to 30)"`
 
+	RemoveWithoutStop bool `toml:"RemoveWithoutStop,omitzero" long:"remove-without-stop" env:"MACHINE_REMOVE_WITHOUT_STOP" description:"(Experimental) Remove machines without running 'docker-machine stop' first (default: false)"`
+
 	HeartbeatInterval time.Duration `toml:"HeartbeatInterval,omitzero" long:"heartbeat-interval" env:"MACHINE_HEARTBEAT_INTERVAL" description:"How often to refresh a provider-side liveness label on each tracked machine (e.g. '30m'), so external cleanup can tell tracked machines from orphaned ones. 0 disables it (default)"`
+
+	WarmupIdleFraction  float64       `toml:"WarmupIdleFraction,omitzero" long:"warmup-idle-fraction" env:"MACHINE_WARMUP_IDLE_FRACTION" description:"(Experimental) Fraction of IdleCount to build as the idle target during warm-up, regardless of IdleScaleFactor. Between 0 and 1; 0 disables warm-up (default)"`
+	WarmupDuration      time.Duration `toml:"WarmupDuration,omitzero" long:"warmup-duration" env:"MACHINE_WARMUP_DURATION" description:"(Experimental) How long warm-up lasts from the runner's first machine acquisition (defaults to 10m)"`
+	WarmupReadyFraction float64       `toml:"WarmupReadyFraction,omitzero" long:"warmup-ready-fraction" env:"MACHINE_WARMUP_READY_FRACTION" description:"(Experimental) Fraction of the warm-up idle target (WarmupIdleFraction x IdleCount), not of IdleCount, that must be booted before /health/ready reports ready. Between 0 and 1; 0 selects the default 0.8"`
+
+	CreationBreaker *DockerMachineCreationBreaker `toml:"creation_breaker,omitempty" json:",omitempty" namespace:"creation-breaker" description:"(Experimental) Stop creating machines for a while when most recent creations fail"`
 
 	OffPeakPeriods   []string `toml:"OffPeakPeriods,omitempty" json:",omitempty" description:"Time periods when the scheduler is in the OffPeak mode. DEPRECATED"`              // DEPRECATED
 	OffPeakTimezone  string   `toml:"OffPeakTimezone,omitempty" description:"Timezone for the OffPeak periods (defaults to Local). DEPRECATED"`                                 // DEPRECATED
@@ -519,8 +533,20 @@ type DockerMachine struct {
 	AutoscalingConfigs []*DockerMachineAutoscaling `toml:"autoscaling" json:",omitempty" description:"Ordered list of configurations for autoscaling periods (last match wins)"`
 }
 
+type DockerMachineCreationBreaker struct {
+	Enabled      bool          `toml:"enabled,omitempty" json:"enabled,omitempty" long:"enabled" env:"MACHINE_CREATION_BREAKER_ENABLED" description:"Stop creating machines for a while when most recent creations fail, instead of retrying at the rate the failures allow (default: false)"`
+	FailureRate  float64       `toml:"failure_rate,omitempty" json:"failure_rate,omitempty" long:"failure-rate" env:"MACHINE_CREATION_BREAKER_FAILURE_RATE" description:"Fraction of the creations started within the window that must have failed to stop creation (default: 0.5)"`
+	Window       time.Duration `toml:"window,omitempty" json:"window,omitempty" long:"window" env:"MACHINE_CREATION_BREAKER_WINDOW" description:"How far back creations are counted (default: 1m)"`
+	Settle       time.Duration `toml:"settle,omitempty" json:"settle,omitempty" long:"settle" env:"MACHINE_CREATION_BREAKER_SETTLE" description:"Creations younger than this are not counted yet, so fast failures are not judged before the successes started with them can return (default: 5s)"`
+	MinCreations int           `toml:"min_creations,omitempty" json:"min_creations,omitempty" long:"min-creations" env:"MACHINE_CREATION_BREAKER_MIN_CREATIONS" description:"Creation does not stop before this many counted creations (default: 20)"`
+	OpenInitial  time.Duration `toml:"open_initial,omitempty" json:"open_initial,omitempty" long:"open-initial" env:"MACHINE_CREATION_BREAKER_OPEN_INITIAL" description:"How long creation stays stopped the first time; doubles each time the probes that follow all fail (default: 5s)"`
+	OpenMax      time.Duration `toml:"open_max,omitempty" json:"open_max,omitempty" long:"open-max" env:"MACHINE_CREATION_BREAKER_OPEN_MAX" description:"Longest time creation stays stopped (default: 1m)"`
+	Probes       int           `toml:"probes,omitempty" json:"probes,omitempty" long:"probes" env:"MACHINE_CREATION_BREAKER_PROBES" description:"Creations allowed at once after a stop, to find out whether the provider recovered (default: MaxGrowthRate/10, at least 1)"`
+}
+
 type DockerMachineShutdownDrain struct {
 	Enabled      bool          `toml:"enabled,omitempty" json:"enabled,omitempty" description:"Enable draining idle machines on shutdown (default: false)"`
+	Early        bool          `toml:"early,omitempty" json:"early,omitempty" description:"Start removing idle machines as soon as the runner stops requesting jobs, instead of after the last job finishes (default: false)"`
 	Concurrency  int           `toml:"concurrency,omitempty" json:"concurrency,omitempty" description:"Number of concurrent machines to remove during shutdown drain (default: 3)"`
 	MaxRetries   int           `toml:"max_retries,omitempty" json:"max_retries,omitempty" description:"Maximum number of retries for removing a machine during drain (default: 3)"`
 	RetryBackoff time.Duration `toml:"retry_backoff,omitempty" json:"retry_backoff,omitempty" description:"Base backoff duration between retries during drain (default: 5s)"`
@@ -687,9 +713,11 @@ type KubernetesConfig struct {
 	BearerToken                                       string                             `toml:"bearer_token,omitempty" json:"bearer_token" long:"bearer_token" env:"KUBERNETES_BEARER_TOKEN" description:"Optional Kubernetes service account token used to start build pods."`
 	Image                                             string                             `toml:"image" json:"image" long:"image" env:"KUBERNETES_IMAGE" description:"Default docker image to use for builds when none is specified"`
 	Namespace                                         string                             `toml:"namespace" json:"namespace" long:"namespace" env:"KUBERNETES_NAMESPACE" description:"Namespace to run Kubernetes jobs in"`
-	NamespaceOverwriteAllowed                         string                             `toml:"namespace_overwrite_allowed" json:"namespace_overwrite_allowed" long:"namespace_overwrite_allowed" env:"KUBERNETES_NAMESPACE_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_NAMESPACE_OVERWRITE' value"`
+	NamespaceOverwriteAllowed                         string                             `toml:"namespace_overwrite_allowed" json:"namespace_overwrite_allowed" long:"namespace_overwrite_allowed" env:"KUBERNETES_NAMESPACE_OVERWRITE_ALLOWED" description:"Regex that the 'KUBERNETES_NAMESPACE_OVERWRITE' value must match. It matches anywhere in the value unless anchored with ^ and $, or unless the FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED feature flag is on"`
 	NamespacePerJob                                   bool                               `toml:"namespace_per_job" json:"namespace_per_job" long:"namespace_per_job" env:"KUBERNETES_NAMESPACE_PER_JOB" description:"Use separate namespace for each job. If set, 'KUBERNETES_NAMESPACE' and 'KUBERNETES_NAMESPACE_OVERWRITE_ALLOWED' are ignored."`
 	Privileged                                        *bool                              `toml:"privileged,omitzero" json:"privileged,omitempty" long:"privileged" env:"KUBERNETES_PRIVILEGED" description:"Run all containers with the privileged flag enabled"`
+	HostUsersOverwriteAllowed                         bool                               `toml:"host_users_overwrite_allowed" json:"host_users_overwrite_allowed" long:"host-users-overwrite-allowed" env:"KUBERNETES_HOST_USERS_OVERWRITE_ALLOWED" description:"Bool to authorize builds to overwrite runner 'host_users' configuration. Used with the 'KUBERNETES_HOST_USERS' variable in the build."`
+	HostUsers                                         *bool                              `toml:"host_users,omitzero" json:"host_users,omitempty" long:"host-users" env:"KUBERNETES_HOST_USERS" description:"true uses the host's user namespace, false isolates the pod. Unset keeps the cluster default."`
 	RuntimeClassName                                  *string                            `toml:"runtime_class_name,omitempty" json:"runtime_class_name,omitempty" long:"runtime-class-name" env:"KUBERNETES_RUNTIME_CLASS_NAME" description:"A Runtime Class to use for all created pods, errors if the feature is unsupported by the cluster"`
 	AllowPrivilegeEscalation                          *bool                              `toml:"allow_privilege_escalation,omitzero" json:"allow_privilege_escalation,omitempty" long:"allow-privilege-escalation" env:"KUBERNETES_ALLOW_PRIVILEGE_ESCALATION" description:"Run all containers with the security context allowPrivilegeEscalation flag enabled. When empty, it does not define the allowPrivilegeEscalation flag in the container SecurityContext and allows Kubernetes to use the default privilege escalation behavior."`
 	CPULimit                                          string                             `toml:"cpu_limit,omitempty" json:"cpu_limit" long:"cpu-limit" env:"KUBERNETES_CPU_LIMIT" description:"The CPU allocation given to build containers"`
@@ -743,12 +771,13 @@ type KubernetesConfig struct {
 	AllowedGroups                                     []string                           `toml:"allowed_groups,omitempty" json:"allowed_groups,omitempty" long:"allowed-groups" env:"KUBERNETES_ALLOWED_GROUPS" description:"Group allowlist"`
 	PullPolicy                                        StringOrArray                      `toml:"pull_policy,omitempty" json:"pull_policy,omitempty" long:"pull-policy" env:"KUBERNETES_PULL_POLICY" description:"Policy for if/when to pull a container image (never, if-not-present, always). The cluster default will be used if not set"`
 	NodeSelector                                      map[string]string                  `toml:"node_selector,omitempty" json:"node_selector,omitempty" long:"node-selector" env:"KUBERNETES_NODE_SELECTOR" description:"A toml table/json object of key:value. Value is expected to be a string. When set this will create pods on k8s nodes that match all the key:value pairs. Only one selector is supported through environment variable configuration."`
-	NodeSelectorOverwriteAllowed                      string                             `toml:"node_selector_overwrite_allowed" json:"node_selector_overwrite_allowed" long:"node_selector_overwrite_allowed" env:"KUBERNETES_NODE_SELECTOR_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_NODE_SELECTOR_*' values"`
+	NodeSelectorOverwriteAllowed                      string                             `toml:"node_selector_overwrite_allowed" json:"node_selector_overwrite_allowed" long:"node_selector_overwrite_allowed" env:"KUBERNETES_NODE_SELECTOR_OVERWRITE_ALLOWED" description:"Regex that each 'KUBERNETES_NODE_SELECTOR_*' value, the whole key=value, must match. It matches anywhere in the value unless anchored with ^ and $, or unless the FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED feature flag is on"`
 	NodeTolerations                                   map[string]string                  `toml:"node_tolerations,omitempty" json:"node_tolerations,omitempty" long:"node-tolerations" env:"KUBERNETES_NODE_TOLERATIONS" description:"A toml table/json object of key=value:effect. Value and effect are expected to be strings. When set, pods will tolerate the given taints. Only one toleration is supported through environment variable configuration."`
-	NodeTolerationsOverwriteAllowed                   string                             `toml:"node_tolerations_overwrite_allowed" json:"node_tolerations_overwrite_allowed" long:"node_tolerations_overwrite_allowed" env:"KUBERNETES_NODE_TOLERATIONS_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_NODE_TOLERATIONS_*' values"`
+	NodeTolerationsOverwriteAllowed                   string                             `toml:"node_tolerations_overwrite_allowed" json:"node_tolerations_overwrite_allowed" long:"node_tolerations_overwrite_allowed" env:"KUBERNETES_NODE_TOLERATIONS_OVERWRITE_ALLOWED" description:"Regex that each 'KUBERNETES_NODE_TOLERATIONS_*' value, the whole key=value:effect, must match. It matches anywhere in the value unless anchored with ^ and $, or unless the FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED feature flag is on"`
 	Affinity                                          KubernetesAffinity                 `toml:"affinity,omitempty" json:"affinity" long:"affinity" description:"Kubernetes Affinity setting that is used to select the node that spawns a pod"`
 	ImagePullSecrets                                  []string                           `toml:"image_pull_secrets,omitempty" json:"image_pull_secrets,omitempty" long:"image-pull-secrets" env:"KUBERNETES_IMAGE_PULL_SECRETS" description:"A list of image pull secrets that are used for pulling docker image"`
 	UseServiceAccountImagePullSecrets                 bool                               `toml:"use_service_account_image_pull_secrets,omitempty" json:"use_service_account_image_pull_secrets" long:"use-service-account-image-pull-secrets" env:"KUBERNETES_USE_SERVICE_ACCOUNT_IMAGE_PULL_SECRETS" description:"Do not provide any image pull secrets to the Pod created, so the secrets from the ServiceAccount can be used"`
+	ImagePullSecretsReadableByJobs                    bool                               `toml:"image_pull_secrets_readable_by_jobs,omitempty" json:"image_pull_secrets_readable_by_jobs" long:"image-pull-secrets-readable-by-jobs" env:"KUBERNETES_IMAGE_PULL_SECRETS_READABLE_BY_JOBS" description:"Mount image_pull_secrets and the runner host's Docker credentials into the helper container, where FF_KUBERNETES_HEALTH_CHECK_INSPECT_IMAGES uses them to inspect private service images. Job hooks run in the helper container and can read them"`
 	HelperImage                                       string                             `toml:"helper_image,omitempty" json:"helper_image" long:"helper-image" env:"KUBERNETES_HELPER_IMAGE" description:"[ADVANCED] Override the default helper image used to clone repos and upload artifacts"`
 	HelperImageFlavor                                 string                             `toml:"helper_image_flavor,omitempty" json:"helper_image_flavor" long:"helper-image-flavor" env:"KUBERNETES_HELPER_IMAGE_FLAVOR" description:"Set helper image flavor (alpine, ubuntu), defaults to alpine"`
 	HelperImageAutosetArchAndOS                       bool                               `toml:"helper_image_autoset_arch_and_os,omitempty" json:"helper_image_autoset_arch_and_os" long:"helper-image-autoset-arch-and-os" env:"KUBERNETES_HELPER_IMAGE_AUTOSET_ARCH_AND_OS" description:"When set, it uses the underlying OS to set the Helper Image ARCH and OS"`
@@ -762,13 +791,14 @@ type KubernetesConfig struct {
 	RequestRetryBackoffMax                            RequestRetryBackoffMax             `toml:"retry_backoff_max,omitzero" json:"retry_backoff_max" long:"retry-backoff-max" env:"KUBERNETES_REQUEST_RETRY_BACKOFF_MAX" default:"2000" description:"The max backoff interval value in milliseconds that can be reached for retry attempts to communicate with Kubernetes API"`
 	RequestRetryLimits                                RequestRetryLimits                 `toml:"retry_limits" json:"retry_limits,omitempty" long:"retry-limits" env:"KUBERNETES_RETRY_LIMITS" description:"How many times each request error is to be retried"`
 	PodLabels                                         map[string]string                  `toml:"pod_labels,omitempty" json:"pod_labels,omitempty" long:"pod-labels" description:"A toml table/json object of key-value. Value is expected to be a string. When set, this will create pods with the given pod labels. Environment variables will be substituted for values here."`
-	PodLabelsOverwriteAllowed                         string                             `toml:"pod_labels_overwrite_allowed" json:"pod_labels_overwrite_allowed" long:"pod_labels_overwrite_allowed" env:"KUBERNETES_POD_LABELS_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_POD_LABELS_*' values"`
+	PodLabelsOverwriteAllowed                         string                             `toml:"pod_labels_overwrite_allowed" json:"pod_labels_overwrite_allowed" long:"pod_labels_overwrite_allowed" env:"KUBERNETES_POD_LABELS_OVERWRITE_ALLOWED" description:"Regex that each 'KUBERNETES_POD_LABELS_*' value, the whole key=value, must match. It matches anywhere in the value unless anchored with ^ and $, or unless the FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED feature flag is on"`
 	SchedulerName                                     string                             `toml:"scheduler_name,omitempty" json:"scheduler_name" long:"scheduler-name" env:"KUBERNETES_SCHEDULER_NAME" description:"Pods will be scheduled using this scheduler, if it exists"`
 	ServiceAccount                                    string                             `toml:"service_account,omitempty" json:"service_account" long:"service-account" env:"KUBERNETES_SERVICE_ACCOUNT" description:"Executor pods will use this Service Account to talk to kubernetes API"`
-	ServiceAccountOverwriteAllowed                    string                             `toml:"service_account_overwrite_allowed" json:"service_account_overwrite_allowed" long:"service_account_overwrite_allowed" env:"KUBERNETES_SERVICE_ACCOUNT_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_SERVICE_ACCOUNT' value"`
+	ServiceAccountOverwriteAllowed                    string                             `toml:"service_account_overwrite_allowed" json:"service_account_overwrite_allowed" long:"service_account_overwrite_allowed" env:"KUBERNETES_SERVICE_ACCOUNT_OVERWRITE_ALLOWED" description:"Regex that the 'KUBERNETES_SERVICE_ACCOUNT_OVERWRITE' value must match. It matches anywhere in the value unless anchored with ^ and $, or unless the FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED feature flag is on"`
 	AutomountServiceAccountToken                      *bool                              `toml:"automount_service_account_token,omitzero" json:"automount_service_account_token,omitempty" long:"automount-service-account-token" env:"KUBERNETES_AUTOMOUNT_SERVICE_ACCOUNT_TOKEN" description:"Boolean to control the automount of the service account token in the build pod."`
-	PodAnnotations                                    map[string]string                  `toml:"pod_annotations,omitempty" json:"pod_annotations,omitempty" long:"pod-annotations" description:"A toml table/json object of key-value. Value is expected to be a string. When set, this will create pods with the given annotations. Can be overwritten in build with KUBERNETES_POD_ANNOTATION_* variables"`
-	PodAnnotationsOverwriteAllowed                    string                             `toml:"pod_annotations_overwrite_allowed" json:"pod_annotations_overwrite_allowed" long:"pod_annotations_overwrite_allowed" env:"KUBERNETES_POD_ANNOTATIONS_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_POD_ANNOTATIONS_*' values"`
+	EnableServiceLinks                                *bool                              `toml:"enable_service_links,omitzero" json:"enable_service_links,omitempty" long:"enable-service-links" env:"KUBERNETES_ENABLE_SERVICE_LINKS" description:"Injects service-related environment variables into the build pod, using Docker-links syntax. Kubernetes defaults this to true. Set to false to avoid polluting the build environment with unwanted variables."`
+	PodAnnotations                                    map[string]string                  `toml:"pod_annotations,omitempty" json:"pod_annotations,omitempty" long:"pod-annotations" description:"A toml table/json object of key-value. Value is expected to be a string. When set, this will create pods with the given annotations. Can be overwritten in build with KUBERNETES_POD_ANNOTATIONS_* variables"`
+	PodAnnotationsOverwriteAllowed                    string                             `toml:"pod_annotations_overwrite_allowed" json:"pod_annotations_overwrite_allowed" long:"pod_annotations_overwrite_allowed" env:"KUBERNETES_POD_ANNOTATIONS_OVERWRITE_ALLOWED" description:"Regex that each 'KUBERNETES_POD_ANNOTATIONS_*' value, the whole key=value, must match. It matches anywhere in the value unless anchored with ^ and $, or unless the FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED feature flag is on"`
 	PodSecurityContext                                KubernetesPodSecurityContext       `toml:"pod_security_context,omitempty" namespace:"pod-security-context" description:"A security context attached to each build pod"`
 	InitPermissionsContainerSecurityContext           KubernetesContainerSecurityContext `toml:"init_permissions_container_security_context,omitempty" namespace:"init_permissions_container_security_context" description:"A security context attached to the init-permissions container inside the build pod"`
 	BuildContainerSecurityContext                     KubernetesContainerSecurityContext `toml:"build_container_security_context,omitempty" namespace:"build_container_security_context" description:"A security context attached to the build container inside the build pod"`
@@ -805,6 +835,11 @@ type KubernetesAutoscalerConfig struct {
 	Policy []AutoscalerPolicyConfig `toml:"policy,omitempty" json:"policy,omitempty" description:"Scaling policies for pause pods"`
 
 	PausePodImagePullSecrets []string `toml:"pause_pod_image_pull_secrets,omitempty" json:"pause_pod_image_pull_secrets,omitempty" long:"pause-pod-image-pull-secrets" env:"KUBERNETES_AUTOSCALER_PAUSE_POD_IMAGE_PULL_SECRETS" description:"A list of image pull secrets for pause pod images"`
+
+	// PausePodLabels are additional labels for pause pods. Labels in the runner.gitlab.com namespace are ignored.
+	PausePodLabels map[string]string `toml:"pause_pod_labels,omitempty" json:"pause_pod_labels,omitempty" long:"pause-pod-labels" description:"A toml table/json object of key-value. Value is expected to be a string. When set, pause pods are created with the given labels. Labels in the runner.gitlab.com namespace are ignored."`
+	// PausePodAnnotations are annotations for pause pods.
+	PausePodAnnotations map[string]string `toml:"pause_pod_annotations,omitempty" json:"pause_pod_annotations,omitempty" long:"pause-pod-annotations" description:"A toml table/json object of key-value. Value is expected to be a string. When set, pause pods are created with the given annotations."`
 }
 
 type RequestRetryLimit int
@@ -1061,6 +1096,27 @@ func (c *KubernetesConfig) getCapabilities(defaultCapDrop []string) *api.Capabil
 	}
 
 	return buildCapabilities(enabled)
+}
+
+// Return true if any container configures ProcMount as Unmasked
+func (c *KubernetesConfig) UsesProcMountUnmasked() bool {
+	if v := c.BuildContainerSecurityContext.getProcMount(); v != nil && *v == api.UnmaskedProcMount {
+		return true
+	}
+
+	if v := c.ServiceContainerSecurityContext.getProcMount(); v != nil && *v == api.UnmaskedProcMount {
+		return true
+	}
+
+	if v := c.HelperContainerSecurityContext.getProcMount(); v != nil && *v == api.UnmaskedProcMount {
+		return true
+	}
+
+	if v := c.InitPermissionsContainerSecurityContext.getProcMount(); v != nil && *v == api.UnmaskedProcMount {
+		return true
+	}
+
+	return false
 }
 
 func buildCapabilities(enabled map[string]bool) *api.Capabilities {
@@ -1404,6 +1460,8 @@ func (s *Service) ToImageDefinition() spec.Image {
 
 type RunnerCredentials struct {
 	URL             string    `toml:"url" json:"url" short:"u" long:"url" env:"CI_SERVER_URL" required:"true" description:"GitLab instance URL" jsonschema:"minLength=1"`
+	APIURL          string    `toml:"api_url,omitempty" json:"api_url,omitempty" long:"api-url" env:"CI_SERVER_API_URL" description:"URL the runner manager uses for GitLab API requests. Defaults to url"`
+	JobRouterURL    string    `toml:"job_router_url,omitempty" json:"job_router_url,omitempty" long:"job-router-url" env:"CI_SERVER_JOB_ROUTER_URL" description:"(Experimental) URL of the Job Router (GitLab Relay) to request jobs from instead of the one GitLab advertises, for example grpcs://kas.example.com:8150. Requires FF_USE_JOB_ROUTER"`
 	ID              int64     `toml:"id" json:"id" description:"Runner ID"`
 	Token           string    `toml:"token" json:"token" short:"t" long:"token" env:"CI_SERVER_TOKEN" required:"true" description:"Runner token" jsonschema:"minLength=1"`
 	TokenObtainedAt time.Time `toml:"token_obtained_at" json:"token_obtained_at" description:"When the runner authentication token was obtained"`
@@ -1411,6 +1469,7 @@ type RunnerCredentials struct {
 	TLSCAFile       string    `toml:"tls-ca-file,omitempty" json:"tls-ca-file" long:"tls-ca-file" env:"CI_SERVER_TLS_CA_FILE" description:"File containing the certificates to verify the peer when using HTTPS"`
 	TLSCertFile     string    `toml:"tls-cert-file,omitempty" json:"tls-cert-file" long:"tls-cert-file" env:"CI_SERVER_TLS_CERT_FILE" description:"File containing certificate for TLS client auth when using HTTPS"`
 	TLSKeyFile      string    `toml:"tls-key-file,omitempty" json:"tls-key-file" long:"tls-key-file" env:"CI_SERVER_TLS_KEY_FILE" description:"File containing private key for TLS client auth when using HTTPS"`
+	AllowHTTP2      *bool     `toml:"allow_http2,omitzero" json:"allow_http2,omitempty" long:"allow-http2" env:"RUNNER_ALLOW_HTTP2" description:"Enable or disable HTTP/2 for GitLab API requests. Disabled by default."`
 
 	Logger logrus.FieldLogger `toml:"-" json:",omitempty"`
 }
@@ -1418,6 +1477,9 @@ type RunnerCredentials struct {
 type ArtifactConfig struct {
 	UploadTimeout         *time.Duration `toml:"upload_timeout,omitempty" json:"upload_timeout,omitempty"`
 	ResponseHeaderTimeout *time.Duration `toml:"response_header_timeout,omitempty" json:"response_header_timeout,omitempty"`
+	// DirectDownload is nil when unset, so FF_USE_DIRECT_DOWNLOAD and
+	// ARTIFACT_DIRECT_DOWNLOAD still apply. See Build.resolveArtifactDirectDownload.
+	DirectDownload *bool `toml:"direct_download,omitempty" json:"direct_download,omitempty"`
 }
 
 func (a ArtifactConfig) GetUploadTimeout() time.Duration {
@@ -1461,7 +1523,10 @@ type RunnerSettings struct {
 	GetSourcesTimeout  *time.Duration `toml:"get_sources_timeout,omitempty" json:"get_sources_timeout,omitempty" long:"get-sources-timeout" env:"RUNNER_GET_SOURCES_TIMEOUT" description:"Timeout for the get_sources stage of a job. Accepts duration strings like \"30s\" and \"1h30m\". If unset, zero, or greater than the job timeout, defaults to the job timeout."`
 	DebugTraceDisabled bool           `toml:"debug_trace_disabled,omitempty" json:"debug_trace_disabled" long:"debug-trace-disabled" env:"RUNNER_DEBUG_TRACE_DISABLED" description:"When set to true Runner will disable the possibility of using the CI_DEBUG_TRACE feature"`
 
+	RuntimeEnvironmentTTL *time.Duration `toml:"runtime_environment_ttl,omitempty" json:"runtime_environment_ttl,omitempty" long:"runtime-environment-ttl" env:"RUNNER_RUNTIME_ENVIRONMENT_TTL" description:"How long a suspended environment may live, counted from when its first job was prepared. The expiry is stamped on the environment when it is created, so changing this value affects only new environments. Resumes past the expiry are refused, and the cleanup loop removes suspended environments past it. Accepts duration strings like \"72h\". If unset or zero, defaults to 168h (7 days). Must not exceed 720h (30 days)."`
+
 	SafeDirectoryCheckout *bool `toml:"safe_directory_checkout,omitempty" json:"safe_directory_checkout,omitempty" long:"safe-directory-checkout" env:"RUNNER_SAFE_DIRECTORY_CHECKOUT" description:"When set to true, Git global configuration will get a safe.directory directive pointing the job's working directory'"`
+	UseGitPackfileURIs    *bool `toml:"use_git_packfile_uris,omitempty" json:"use_git_packfile_uris,omitempty" long:"use-git-packfile-uris" env:"RUNNER_USE_GIT_PACKFILE_URIS" description:"When set to true, Git fetch.uriProtocols is set to https, allowing the Git client to download packfiles the server offers as URIs. Defaults to false"`
 	CleanGitConfig        *bool `toml:"clean_git_config,omitempty" json:"clean_git_config,omitempty" long:"clean-git-config" env:"RUNNER_CLEAN_GIT_CONFIG" description:"Clean git configuration before and after the build. Defaults to true, except the shell executor is used or the git strategy is \"none\""`
 
 	Shell          string              `toml:"shell,omitempty" json:"shell" long:"shell" env:"RUNNER_SHELL" description:"Select bash, sh, cmd, pwsh or powershell" jsonschema:"enum=bash,enum=sh,enum=cmd,enum=pwsh,enum=powershell,enum="`
@@ -1497,7 +1562,9 @@ type RunnerSettings struct {
 
 	Autoscaler *AutoscalerConfig `toml:"autoscaler,omitempty" json:",omitempty"`
 
-	StepRunnerImage string `toml:"step_runner_image,omitempty" json:"step_runner_image" long:"step-runner-image" env:"STEP_RUNNER_IMAGE" description:"[ADVANCED] Override the default step-runner image used to inject the step-runner binary into the build container"`
+	// Deprecated: This setting has had no effect since 18.6.
+	// TODO: Remove in 20.0. See https://gitlab.com/gitlab-org/gitlab-runner/-/work_items/40831
+	StepRunnerImage string `toml:"step_runner_image,omitempty" json:"step_runner_image" long:"step-runner-image" env:"STEP_RUNNER_IMAGE" description:"Deprecated: this setting has no effect."`
 
 	// this is the combined labels from global defaults and this specific runner's labels
 	labels Labels
@@ -1508,6 +1575,7 @@ type RunnerSettings struct {
 type RunnerConfig struct {
 	Name                string `toml:"name" json:"name" short:"name" long:"description" env:"RUNNER_NAME" description:"Runner name"`
 	Limit               int    `toml:"limit,omitzero" json:"limit" long:"limit" env:"RUNNER_LIMIT" description:"Maximum number of builds processed by this runner"`
+	Concurrency         int    `toml:"concurrency,omitzero" json:"concurrency,omitempty" description:"Alias for limit"`
 	OutputLimit         int    `toml:"output_limit,omitzero" long:"output-limit" env:"RUNNER_OUTPUT_LIMIT" description:"Maximum build trace size in kilobytes"`
 	RequestConcurrency  int    `toml:"request_concurrency,omitzero" long:"request-concurrency" env:"RUNNER_REQUEST_CONCURRENCY" description:"Maximum concurrency for job requests" jsonschema:"min=1"`
 	StrictCheckInterval *bool  `toml:"strict_check_interval,omitzero" json:",omitempty" long:"strict-check-interval" env:"RUNNER_STRICT_CHECK_INTERVAL" description:"When you set StrictCheckInterval to true, the runner disables the faster-than-check_interval re-polling loop that occurs when a runner receives a job. Instead, the runner waits <check_interval> seconds before it polls again, even if additional jobs are available."`
@@ -1623,6 +1691,7 @@ type Config struct {
 	Labels Labels `toml:"labels,omitempty" json:"labels,omitempty" description:"Default custom labels for all runners."`
 
 	Concurrent             int             `toml:"concurrent" json:"concurrent"`
+	Concurrency            int             `toml:"concurrency,omitzero" json:"concurrency,omitempty" description:"Alias for concurrent"`
 	CheckInterval          int             `toml:"check_interval" json:"check_interval" description:"Define active checking interval of jobs"`
 	LogLevel               *string         `toml:"log_level" json:"log_level,omitempty" description:"Define log level (one of: panic, fatal, error, warning, info, debug)"`
 	LogFormat              *string         `toml:"log_format" json:"log_format,omitempty" description:"Define log format (one of: runner, text, json)"`
@@ -1648,6 +1717,47 @@ type Config struct {
 type MachineConfig struct {
 	ShutdownDrain *DockerMachineShutdownDrain `toml:"shutdown_drain,omitempty" json:"shutdown_drain,omitempty" description:"Configuration for draining idle machines on shutdown"`
 	Heartbeat     *MachineHeartbeat           `toml:"heartbeat,omitempty" json:"heartbeat,omitempty" description:"Configuration for machine heartbeat labels"`
+
+	CreationDurationSecondsBuckets      []float64 `toml:"creation_duration_seconds_buckets,omitempty" json:"creation_duration_seconds_buckets,omitempty" description:"Histogram buckets for gitlab_runner_autoscaling_machine_creation_duration_seconds"`
+	CreationPhaseDurationSecondsBuckets []float64 `toml:"creation_phase_duration_seconds_buckets,omitempty" json:"creation_phase_duration_seconds_buckets,omitempty" description:"Histogram buckets for gitlab_runner_autoscaling_machine_creation_phase_duration_seconds"`
+	DisableCreationPhaseMetrics         bool      `toml:"disable_creation_phase_metrics,omitempty" json:"disable_creation_phase_metrics,omitempty" description:"Do not record gitlab_runner_autoscaling_machine_creation_phase_duration_seconds"`
+}
+
+func (c *MachineConfig) GetCreationDurationSecondsBuckets() []float64 {
+	if c != nil && len(c.CreationDurationSecondsBuckets) > 0 {
+		return c.CreationDurationSecondsBuckets
+	}
+	return prometheus.ExponentialBuckets(30, 1.25, 14)
+}
+
+func (c *MachineConfig) GetCreationPhaseDurationSecondsBuckets() []float64 {
+	if c != nil && len(c.CreationPhaseDurationSecondsBuckets) > 0 {
+		return c.CreationPhaseDurationSecondsBuckets
+	}
+	return []float64{1, 2, 5, 10, 20, 40, 80, 160, 320, 640}
+}
+
+func (c *MachineConfig) CreationPhaseMetricsEnabled() bool {
+	return c == nil || !c.DisableCreationPhaseMetrics
+}
+
+// Prometheus only checks bucket order when a histogram vec's first label set
+// is used, which for these happens in the machine creation goroutine.
+func (c *MachineConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	for name, buckets := range map[string][]float64{
+		"creation_duration_seconds_buckets":       c.CreationDurationSecondsBuckets,
+		"creation_phase_duration_seconds_buckets": c.CreationPhaseDurationSecondsBuckets,
+	} {
+		for i := 1; i < len(buckets); i++ {
+			if buckets[i] <= buckets[i-1] {
+				return fmt.Errorf("%s must be strictly increasing, got %v", name, buckets)
+			}
+		}
+	}
+	return nil
 }
 
 type MachineHeartbeat struct {
@@ -1852,41 +1962,74 @@ func (c *DockerConfig) GetServiceNanoCPUs() (int64, error) {
 	return c.computeNanoCPUs(c.ServiceCPUS)
 }
 
-func (c *DockerConfig) getMemoryBytes(size string, fieldName string) int64 {
+func (c *DockerConfig) getMemoryBytes(size string, fieldName string) (int64, error) {
 	if size == "" {
-		return 0
+		return 0, nil
 	}
 
 	bytes, err := units.RAMInBytes(size)
 	if err != nil {
-		logrus.Fatalf("Error parsing docker %s: %s", fieldName, err)
+		return 0, fmt.Errorf("parsing docker %s: %w", fieldName, err)
 	}
 
-	return bytes
+	// RAMInBytes doesn't detect overflow: it wraps negative on amd64 and saturates on arm64.
+	if bytes < 0 || bytes == math.MaxInt64 {
+		return 0, fmt.Errorf("parsing docker %s: size %q is too large", fieldName, size)
+	}
+
+	return bytes, nil
 }
 
-func (c *DockerConfig) GetMemory() int64 {
+func (c *DockerConfig) getMemorySwapBytes(size string, fieldName string) (int64, error) {
+	// Docker treats -1 as unlimited swap.
+	if size == "-1" {
+		return -1, nil
+	}
+
+	return c.getMemoryBytes(size, fieldName)
+}
+
+func (c *DockerConfig) GetMemory() (int64, error) {
 	return c.getMemoryBytes(c.Memory, "memory")
 }
 
-func (c *DockerConfig) GetMemorySwap() int64 {
-	return c.getMemoryBytes(c.MemorySwap, "memory_swap")
+func (c *DockerConfig) GetMemorySwap() (int64, error) {
+	return c.getMemorySwapBytes(c.MemorySwap, "memory_swap")
 }
 
-func (c *DockerConfig) GetMemoryReservation() int64 {
+func (c *DockerConfig) GetMemoryReservation() (int64, error) {
 	return c.getMemoryBytes(c.MemoryReservation, "memory_reservation")
 }
 
-func (c *DockerConfig) GetServiceMemory() int64 {
+func (c *DockerConfig) GetServiceMemory() (int64, error) {
 	return c.getMemoryBytes(c.ServiceMemory, "service_memory")
 }
 
-func (c *DockerConfig) GetServiceMemorySwap() int64 {
-	return c.getMemoryBytes(c.ServiceMemorySwap, "service_memory_swap")
+func (c *DockerConfig) GetServiceMemorySwap() (int64, error) {
+	return c.getMemorySwapBytes(c.ServiceMemorySwap, "service_memory_swap")
 }
 
-func (c *DockerConfig) GetServiceMemoryReservation() int64 {
+func (c *DockerConfig) GetServiceMemoryReservation() (int64, error) {
 	return c.getMemoryBytes(c.ServiceMemoryReservation, "service_memory_reservation")
+}
+
+// ValidateMemory parses all memory settings so an invalid value is reported
+// before any container is created.
+func (c *DockerConfig) ValidateMemory() error {
+	for _, get := range []func() (int64, error){
+		c.GetMemory,
+		c.GetMemorySwap,
+		c.GetMemoryReservation,
+		c.GetServiceMemory,
+		c.GetServiceMemorySwap,
+		c.GetServiceMemoryReservation,
+	} {
+		if _, err := get(); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (c *DockerConfig) GetOomKillDisable() *bool {
@@ -2314,6 +2457,97 @@ func (c *DockerMachine) GetIdleTime() int {
 	return c.IdleTime
 }
 
+const (
+	defaultMachineWarmupDuration      = 10 * time.Minute
+	defaultMachineWarmupReadyFraction = 0.8
+
+	defaultMachineCreationBreakerFailureRate  = 0.5
+	defaultMachineCreationBreakerWindow       = time.Minute
+	defaultMachineCreationBreakerSettle       = 5 * time.Second
+	defaultMachineCreationBreakerMinCreations = 20
+	defaultMachineCreationBreakerOpenInitial  = 5 * time.Second
+	defaultMachineCreationBreakerOpenMax      = time.Minute
+)
+
+func (c *DockerMachine) CreationBreakerEnabled() bool {
+	return c.CreationBreaker != nil && c.CreationBreaker.Enabled
+}
+
+func (c *DockerMachineCreationBreaker) GetFailureRate() float64 {
+	if c.FailureRate <= 0 || c.FailureRate > 1 {
+		return defaultMachineCreationBreakerFailureRate
+	}
+	return c.FailureRate
+}
+
+func (c *DockerMachineCreationBreaker) GetWindow() time.Duration {
+	if c.Window <= 0 {
+		return defaultMachineCreationBreakerWindow
+	}
+	return c.Window
+}
+
+func (c *DockerMachineCreationBreaker) GetSettle() time.Duration {
+	if c.Settle <= 0 {
+		return defaultMachineCreationBreakerSettle
+	}
+	return c.Settle
+}
+
+func (c *DockerMachineCreationBreaker) GetMinCreations() int {
+	if c.MinCreations <= 0 {
+		return defaultMachineCreationBreakerMinCreations
+	}
+	return c.MinCreations
+}
+
+func (c *DockerMachineCreationBreaker) GetOpenInitial() time.Duration {
+	if c.OpenInitial <= 0 {
+		return defaultMachineCreationBreakerOpenInitial
+	}
+	return c.OpenInitial
+}
+
+func (c *DockerMachineCreationBreaker) GetOpenMax() time.Duration {
+	maxOpen := c.OpenMax
+	if maxOpen <= 0 {
+		maxOpen = defaultMachineCreationBreakerOpenMax
+	}
+	return max(maxOpen, c.GetOpenInitial())
+}
+
+func (c *DockerMachineCreationBreaker) GetProbes(maxGrowthRate int) int {
+	if c.Probes > 0 {
+		return c.Probes
+	}
+	return max(1, maxGrowthRate/10)
+}
+
+func (c *DockerMachine) WarmupEnabled() bool {
+	return c.WarmupIdleFraction > 0
+}
+
+func (c *DockerMachine) GetWarmupIdleTarget() int {
+	idleCount := c.GetIdleCount()
+	return min(int(math.Round(c.WarmupIdleFraction*float64(idleCount))), idleCount)
+}
+
+func (c *DockerMachine) GetWarmupDuration() time.Duration {
+	if c.WarmupDuration <= 0 {
+		return defaultMachineWarmupDuration
+	}
+	return c.WarmupDuration
+}
+
+// GetWarmupReadyMachines is the number of booted machines /health/ready waits for.
+func (c *DockerMachine) GetWarmupReadyMachines() int {
+	fraction := c.WarmupReadyFraction
+	if fraction <= 0 {
+		fraction = defaultMachineWarmupReadyFraction
+	}
+	return int(math.Ceil(fraction * float64(c.GetWarmupIdleTarget())))
+}
+
 // getActiveAutoscalingConfig returns the autoscaling config matching the current time.
 // It goes through the [[docker.machine.autoscaling]] entries and returns the last one to match.
 // Returns nil on no matching entries.
@@ -2398,6 +2632,14 @@ func (c *RunnerCredentials) GetURL() string {
 	return c.URL
 }
 
+func (c *RunnerCredentials) GetAPIURL() string {
+	if c.APIURL != "" {
+		return c.APIURL
+	}
+
+	return c.URL
+}
+
 func (c *RunnerCredentials) GetTLSCAFile() string {
 	return c.TLSCAFile
 }
@@ -2408,6 +2650,10 @@ func (c *RunnerCredentials) GetTLSCertFile() string {
 
 func (c *RunnerCredentials) GetTLSKeyFile() string {
 	return c.TLSKeyFile
+}
+
+func (c *RunnerCredentials) GetAllowHTTP2() *bool {
+	return c.AllowHTTP2
 }
 
 func (c *RunnerCredentials) GetToken() string {
@@ -2442,6 +2688,22 @@ func (c *RunnerCredentials) SameAs(other *RunnerCredentials) bool {
 
 func (c *RunnerConfig) String() string {
 	return fmt.Sprintf("%v url=%v token=%v executor=%v", c.Name, c.URL, c.Token, c.Executor)
+}
+
+func validateJobRouterURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	switch u.Scheme {
+	case JobRouterSchemeGRPC, JobRouterSchemeGRPCS, JobRouterSchemeWS, JobRouterSchemeWSS:
+	default:
+		return fmt.Errorf("unsupported scheme %q in %q; use grpc, grpcs, ws or wss", u.Scheme, raw)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("missing host in %q", raw)
+	}
+	return nil
 }
 
 func (c *RunnerConfig) WarnOnLegacyCIURL() {
@@ -2516,6 +2778,14 @@ func (c *RunnerConfig) GetVariables() spec.Variables {
 func (c *RunnerConfig) IsProxyExec() bool {
 	if c.ProxyExec != nil {
 		return *c.ProxyExec
+	}
+
+	return false
+}
+
+func (c *RunnerConfig) IsGitPackfileURIsEnabled() bool {
+	if c.UseGitPackfileURIs != nil {
+		return *c.UseGitPackfileURIs
 	}
 
 	return false
@@ -2644,6 +2914,56 @@ func (c *Config) StatConfig(configFile string) error {
 	return nil
 }
 
+type runnerMeta struct {
+	hasLimit       bool
+	hasConcurrency bool
+}
+
+func parseRunnerMeta(data []byte) []runnerMeta {
+	var shadow struct {
+		Runners []struct {
+			Limit       *int `toml:"limit"`
+			Concurrency *int `toml:"concurrency"`
+		} `toml:"runners"`
+	}
+	if _, err := toml.Decode(string(data), &shadow); err != nil {
+		return nil
+	}
+
+	runnerMetas := make([]runnerMeta, len(shadow.Runners))
+	for i, r := range shadow.Runners {
+		runnerMetas[i] = runnerMeta{hasLimit: r.Limit != nil, hasConcurrency: r.Concurrency != nil}
+	}
+	return runnerMetas
+}
+
+func (c *Config) applyGlobalConcurrencyAlias(meta toml.MetaData) {
+	if meta.IsDefined("concurrent") && meta.IsDefined("concurrency") {
+		logrus.Warning("Both 'concurrent' and 'concurrency' are defined in config.toml; 'concurrent' takes precedence")
+	} else if !meta.IsDefined("concurrent") && meta.IsDefined("concurrency") {
+		c.Concurrent = c.Concurrency
+	}
+	c.Concurrency = 0
+}
+
+func (c *Config) loadRunners(runnerMetas []runnerMeta) error {
+	if len(runnerMetas) != len(c.Runners) {
+		runnerMetas = nil
+	}
+
+	for i, r := range c.Runners {
+		var hasLimit, hasConcurrency bool
+		if i < len(runnerMetas) {
+			hasLimit = runnerMetas[i].hasLimit
+			hasConcurrency = runnerMetas[i].hasConcurrency
+		}
+		if err := r.loadConfig(c, hasLimit, hasConcurrency); err != nil {
+			return fmt.Errorf("loading configuration for %s runner: %w", r.Name, err)
+		}
+	}
+	return nil
+}
+
 func (c *Config) LoadConfig(configFile string) error {
 	info, err := os.Stat(configFile)
 
@@ -2654,9 +2974,17 @@ func (c *Config) LoadConfig(configFile string) error {
 		return err
 	}
 
-	if _, err = toml.DecodeFile(configFile, c); err != nil {
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		return fmt.Errorf("reading configuration file: %w", err)
+	}
+
+	var meta toml.MetaData
+	if meta, err = toml.Decode(string(data), c); err != nil {
 		return fmt.Errorf("decoding configuration file: %w", err)
 	}
+
+	c.applyGlobalConcurrencyAlias(meta)
 
 	// Fall back to the SENTRY_DSN environment variable when sentry_dsn is not
 	// set in the config file. The config file value takes precedence.
@@ -2666,11 +2994,8 @@ func (c *Config) LoadConfig(configFile string) error {
 		}
 	}
 
-	for _, r := range c.Runners {
-		err := r.loadConfig(c)
-		if err != nil {
-			return fmt.Errorf("loading configuration for %s runner: %w", r.Name, err)
-		}
+	if err := c.loadRunners(parseRunnerMeta(data)); err != nil {
+		return err
 	}
 
 	// config built-in validation is blocking when doesn't pass
@@ -2691,10 +3016,36 @@ func (c *Config) LoadConfig(configFile string) error {
 	return nil
 }
 
-func (c *RunnerConfig) loadConfig(globalCfg *Config) error {
+func (c *RunnerConfig) applyConcurrencyAlias(hasLimit, hasConcurrency bool) {
+	limitSet := hasLimit || c.Limit > 0
+	concurrencySet := hasConcurrency || c.Concurrency > 0
+
+	if limitSet && concurrencySet {
+		c.Log().Warning("Both 'limit' and 'concurrency' are defined for runner; 'limit' takes precedence")
+	} else if !limitSet && concurrencySet {
+		c.Limit = c.Concurrency
+	}
+	c.Concurrency = 0
+}
+
+// WarnOnDeprecatedStepRunnerImage also serves commands that get their runner
+// settings from flags or environment variables instead of a configuration file.
+func (c *RunnerConfig) WarnOnDeprecatedStepRunnerImage() {
+	if c.StepRunnerImage != "" {
+		c.Log().Warning("The step_runner_image setting is deprecated and has no effect. Remove it from your runner configuration.")
+	}
+}
+
+func (c *RunnerConfig) loadConfig(globalCfg *Config, hasLimit, hasConcurrency bool) error {
 	// Expand environment variables in credentials
 	c.Token = os.ExpandEnv(c.Token)
 	c.URL = os.ExpandEnv(c.URL)
+	if err := c.expandEndpointURLs(); err != nil {
+		return err
+	}
+
+	c.applyConcurrencyAlias(hasLimit, hasConcurrency)
+	c.WarnOnDeprecatedStepRunnerImage()
 
 	if c.Machine != nil {
 		err := c.Machine.CompilePeriods()
@@ -2712,6 +3063,29 @@ func (c *RunnerConfig) loadConfig(globalCfg *Config) error {
 	}
 
 	c.RunnerSettings.ComputeLabels(globalCfg.Labels)
+
+	return nil
+}
+
+func (c *RunnerConfig) expandEndpointURLs() error {
+	if c.APIURL != "" {
+		c.APIURL = os.ExpandEnv(c.APIURL)
+		if c.APIURL == "" {
+			c.Log().Warning("api_url expanded to an empty string; falling back to url for API requests")
+		}
+	}
+	if c.JobRouterURL != "" {
+		c.JobRouterURL = os.ExpandEnv(c.JobRouterURL)
+		if c.JobRouterURL == "" {
+			c.Log().Warning("job_router_url expanded to an empty string; using the Job Router URL GitLab advertises")
+		} else {
+			if err := validateJobRouterURL(c.JobRouterURL); err != nil {
+				return fmt.Errorf("job_router_url: %w", err)
+			}
+			c.Log().WithField("job_router_url", c.JobRouterURL).
+				Info("job_router_url is set; connecting to it instead of the Job Router address GitLab advertises")
+		}
+	}
 
 	return nil
 }
@@ -2810,6 +3184,7 @@ func (c *Config) Validate() error {
 	for vn, v := range map[string]func() error{
 		"global labels":      c.validateLabels,
 		"log field settings": c.validateLogFieldSettings,
+		"machine settings":   c.Machine.validate,
 	} {
 		err := v()
 		if err != nil {
@@ -2868,7 +3243,11 @@ func (c *RunnerConfig) Validate() error {
 		"computed labels":                   c.validateComputedLabels,
 		"slot cgroups":                      c.validateSlotCgroups,
 		"machine options with name":         c.validateMachineOptionsWithName,
+		"machine warm-up":                   c.validateMachineWarmup,
+		"machine creation breaker":          c.validateMachineCreationBreaker,
 		"allowed_docker_credential_helpers": c.validateAllowedDockerCredentialHelpers,
+		"runtime_environment_ttl":           c.validateRuntimeEnvironmentTTL,
+		"docker memory":                     c.validateDockerMemory,
 	} {
 		err := v()
 		if err != nil {
@@ -2881,6 +3260,14 @@ func (c *RunnerConfig) Validate() error {
 
 func (c *RunnerConfig) validateLabels() error {
 	return c.Labels.validatePatterns()
+}
+
+func (c *RunnerConfig) validateDockerMemory() error {
+	if c.Docker == nil {
+		return nil
+	}
+
+	return c.Docker.ValidateMemory()
 }
 
 func (c *RunnerConfig) validateAllowedDockerCredentialHelpers() error {
@@ -2908,6 +3295,33 @@ func (c *RunnerConfig) validateSlotCgroups() error {
 		validateSlotCgroupTemplate(c.Docker.ServiceSlotCgroupTemplate, "service_slot_cgroup_template")
 	}
 
+	return nil
+}
+
+func (c *RunnerConfig) validateMachineWarmup() error {
+	if c.Machine == nil {
+		return nil
+	}
+	idle := c.Machine.WarmupIdleFraction
+	if math.IsNaN(idle) || idle < 0 || idle > 1 {
+		return fmt.Errorf("WarmupIdleFraction %v must be between 0 and 1", idle)
+	}
+	// 0 is "unset" for the ready fraction (omitzero), so it cannot mean "any machine".
+	ready := c.Machine.WarmupReadyFraction
+	if math.IsNaN(ready) || ready < 0 || ready > 1 {
+		return fmt.Errorf("WarmupReadyFraction %v must be between 0 (unset) and 1", ready)
+	}
+	return nil
+}
+
+func (c *RunnerConfig) validateMachineCreationBreaker() error {
+	if c.Machine == nil || !c.Machine.CreationBreakerEnabled() {
+		return nil
+	}
+	cb := c.Machine.CreationBreaker
+	if cb.GetSettle() >= cb.GetWindow() {
+		return fmt.Errorf("settle %v must be shorter than window %v", cb.GetSettle(), cb.GetWindow())
+	}
 	return nil
 }
 

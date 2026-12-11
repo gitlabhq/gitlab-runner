@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -11,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,11 +62,17 @@ const (
 	workerProcessingFailureJobFailure     = "job_failure"
 )
 
+// gracefulJobRequestWait bounds how long a graceful shutdown waits for an
+// already open job request before cancelling it. It covers the default
+// long polling duration of 50 seconds; a response that takes longer is
+// given up on so that a slow or unreachable GitLab cannot stall the exit.
+const gracefulJobRequestWait = 60 * time.Second
+
 var (
 	concurrentDesc = prometheus.NewDesc(
 		"gitlab_runner_concurrent",
 		"The current value of concurrent setting",
-		nil,
+		[]string{"system_id"},
 		nil,
 	)
 
@@ -154,6 +162,12 @@ type RunCommand struct {
 	// runFinished is used to notify that run() did finish
 	runFinished chan bool
 
+	// forcefulShutdown is closed when the forceful shutdown starts, so that
+	// open requests for new jobs are cancelled right away instead of being
+	// given the graceful shutdown wait.
+	forcefulShutdown     chan struct{}
+	forcefulShutdownOnce sync.Once
+
 	currentWorkers       int
 	reloadConfigInterval time.Duration
 
@@ -170,6 +184,9 @@ type RunCommand struct {
 	// bootVerifyReady gates the /health/ready endpoint. Set once the
 	// boot-verify canary succeeds.
 	bootVerifyReady atomic.Bool
+
+	// warmupReady is never cleared, so a pool dip later does not make the pod NotReady.
+	warmupReady atomic.Bool
 
 	// runError holds a fatal error from the run goroutine so Execute can
 	// exit non-zero. Set on boot-verify failure, read after svc.Run() returns.
@@ -225,8 +242,12 @@ func (mr *RunCommand) Start(_ service.Service) error {
 	mr.reloadSignal = make(chan os.Signal, 1)
 	mr.configReloaded = make(chan int, 1)
 	mr.runFinished = make(chan bool, 1)
-	mr.stopSignals = make(chan os.Signal)
+	mr.forcefulShutdown = make(chan struct{})
+	mr.stopSignals = make(chan os.Signal, 1)
 	mr.abortRun, mr.abortRunCancel = context.WithCancel(context.Background())
+
+	signal.Notify(mr.stopSignals, syscall.SIGQUIT, syscall.SIGTERM, os.Interrupt)
+	signal.Notify(mr.reloadSignal, syscall.SIGHUP)
 
 	mr.log().Info("Starting multi-runner from ", mr.ConfigFile, "...")
 
@@ -367,11 +388,10 @@ func (mr *RunCommand) resetOneRunnerToken() bool {
 		// When the FF is enabled, the token is not reset, however, a message is logged to warn the user
 		// that his token is about to expire
 		if runner.IsFeatureFlagOn(featureflags.DisableAutomaticTokenRotation) {
-			mr.log().Warningln(fmt.Printf(
-				"Automatic token rotation is disabled for runner: %s-%s. Your token is about to expire",
-				runner.ShortDescription(),
-				runner.GetSystemID(),
-			))
+			mr.log().WithFields(logrus.Fields{
+				"runner":    runner.ShortDescription(),
+				"system_id": runner.GetSystemID(),
+			}).Warningln("Automatic token rotation is disabled; the runner token is about to expire")
 			return false
 		}
 
@@ -725,6 +745,9 @@ func (mr *RunCommand) createSnowplowBillingWriter(ulConfig common.UsageLogger) u
 // channel, which is the signal that the command was properly terminated (this is the only
 // valid, properly terminated exit flow for `gitlab-runner run`).
 func (mr *RunCommand) run() {
+	// Before setupMetricsAndDebugServer: providers build metrics from the config in Init.
+	mr.initUsedExecutorProviders()
+
 	mr.setupMetricsAndDebugServer()
 	mr.setupSessionServer()
 
@@ -732,11 +755,6 @@ func (mr *RunCommand) run() {
 
 	runners := make(chan *common.RunnerConfig)
 	go mr.feedRunners(runners)
-
-	signal.Notify(mr.stopSignals, syscall.SIGQUIT, syscall.SIGTERM, os.Interrupt)
-	signal.Notify(mr.reloadSignal, syscall.SIGHUP)
-
-	mr.initUsedExecutorProviders()
 
 	// Boot-verify gates /health/ready. On failure, drain providers, record the
 	// error for a non-zero exit, then cancel abortRun so runWait returns and
@@ -750,6 +768,8 @@ func (mr *RunCommand) run() {
 		return
 	}
 	mr.bootVerifyReady.Store(true)
+
+	stopSweep := mr.startRuntimeEnvironmentSweep()
 
 	startWorker := make(chan int)
 	stopWorker := make(chan bool)
@@ -773,6 +793,12 @@ func (mr *RunCommand) run() {
 		}
 	}
 
+	// The sweep uses the providers, so it must stop before they shut down.
+	stopSweep()
+
+	// Workers exit when their current job is done; providers need not wait for that.
+	mr.beginShutdownOfExecutorProviders()
+
 	// Wait for workers to shut down
 	mr.stopWorkers(stopWorker)
 	mr.log().Info("All workers stopped.")
@@ -785,13 +811,47 @@ func (mr *RunCommand) run() {
 	mr.log().Info("Can exit now!")
 }
 
+// startRuntimeEnvironmentSweep starts the suspended environment cleanup loop
+// and returns a function that stops it and waits for it to exit.
+func (mr *RunCommand) startRuntimeEnvironmentSweep() func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	loop := &runtimeEnvironmentSweepLoop{
+		providers: mr.executorProviders,
+		config:    mr.configfile.Config,
+		now:       time.Now,
+		log:       mr.log(),
+	}
+
+	go func() {
+		defer close(done)
+		loop.run(ctx, runtimeEnvironmentSweepInterval)
+	}()
+
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 func (mr *RunCommand) initUsedExecutorProviders() {
 	mr.log().Info("Initializing executor providers")
 
+	config := mr.configfile.Config()
 	for _, provider := range mr.executorProviders.All() {
 		managedProvider, ok := provider.(common.ManagedExecutorProvider)
 		if ok {
-			managedProvider.Init()
+			managedProvider.Init(config)
+		}
+	}
+}
+
+func (mr *RunCommand) beginShutdownOfExecutorProviders() {
+	config := mr.configfile.Config()
+	for _, provider := range mr.executorProviders.All() {
+		if p, ok := provider.(common.ShutdownAwareExecutorProvider); ok {
+			p.BeginShutdown(config)
 		}
 	}
 }
@@ -948,13 +1008,52 @@ func (mr *RunCommand) serveDebugData(mux *http.ServeMux) {
 }
 
 func (mr *RunCommand) serveHealthReady(w http.ResponseWriter, _ *http.Request) {
-	if mr.bootVerifyReady.Load() {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ready\n"))
+	if !mr.bootVerifyReady.Load() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("boot-verify pending\n"))
 		return
 	}
-	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write([]byte("boot-verify pending\n"))
+
+	if ready, pending := mr.providersWarmupReady(); !ready {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(pending + "\n"))
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ready\n"))
+}
+
+func (mr *RunCommand) providersWarmupReady() (bool, string) {
+	if mr.warmupReady.Load() {
+		return true, ""
+	}
+
+	runners := mr.configfile.Config().Runners
+	var pending []string
+	for name, provider := range mr.executorProviders.All() {
+		reporter, ok := provider.(common.WarmupReporter)
+		if !ok {
+			continue
+		}
+
+		var served []*common.RunnerConfig
+		for _, runner := range runners {
+			if runner.Executor == name {
+				served = append(served, runner)
+			}
+		}
+		if ready, msg := reporter.WarmupReady(served); !ready {
+			pending = append(pending, msg)
+		}
+	}
+
+	if len(pending) > 0 {
+		return false, strings.Join(pending, "; ")
+	}
+
+	mr.warmupReady.Store(true)
+	return true, ""
 }
 
 func (mr *RunCommand) servePprof(mux *http.ServeMux) {
@@ -1189,9 +1288,24 @@ func (mr *RunCommand) processRunner(id int, runner *common.RunnerConfig, runners
 
 		return fmt.Errorf("failed to update executor: %w", err)
 	}
-	defer provider.Release(runner, executorData)
+	// The build releases the executor before its final job update, which can
+	// wait minutes for GitLab to accept it. The defer covers every other path.
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			// A failed release must not change the result of the job.
+			defer func() {
+				if r := recover(); r != nil {
+					mr.log().WithFields(runnerFields).
+						Errorf("Panic while releasing executor: %v\n%s", r, debug.Stack())
+				}
+			}()
+			provider.Release(runner, executorData)
+		})
+	}
+	defer release()
 
-	return mr.processBuildOnRunner(runner, runners, provider, executorData)
+	return mr.processBuildOnRunner(runner, runners, provider, executorData, release)
 }
 
 func (mr *RunCommand) processBuildOnRunner(
@@ -1199,6 +1313,7 @@ func (mr *RunCommand) processBuildOnRunner(
 	runners chan *common.RunnerConfig,
 	provider common.ExecutorProvider,
 	executorData common.ExecutorData,
+	release func(),
 ) error {
 	buildSession, sessionInfo, err := mr.createSession(provider)
 	if err != nil {
@@ -1223,6 +1338,7 @@ func (mr *RunCommand) processBuildOnRunner(
 	}
 	build.Session = buildSession
 	build.ArtifactUploader = mr.network.UploadRawArtifacts
+	build.ReleaseExecutorCapacity = release
 
 	trace.SetDebugModeEnabled(build.IsDebugModeEnabled())
 
@@ -1246,26 +1362,15 @@ func (mr *RunCommand) processBuildOnRunner(
 	mr.buildsHelper.addBuild(build)
 
 	fields := logrus.Fields{
-		"runner_uuid":           build.RunnerInfo.UUID,
 		"runner":                runner.ShortDescription(),
 		"runner_name":           runner.Name,
-		"job":                   build.ID,
-		"pipeline_id":           build.JobInfo.PipelineID,
-		"project":               build.JobInfo.ProjectID,
-		"project_full_path":     build.JobInfo.ProjectFullPath,
-		"namespace_id":          build.JobInfo.NamespaceID,
-		"root_namespace_id":     build.JobInfo.RootNamespaceID,
-		"gitlab_user_id":        build.JobInfo.UserID,
 		"repo_url":              build.RepoCleanURL(),
 		"time_in_queue_seconds": build.JobInfo.TimeInQueueSeconds,
 		"queue_size":            build.JobInfo.QueueSize,
 		"queue_depth":           build.JobInfo.QueueDepth,
 	}
-	log.AddDeprecatedField(fields, "organization_id", build.JobInfo.OrganizationID)
 
-	if build.JobInfo.ScopedUserID != nil {
-		fields["gitlab_scoped_user_id"] = *build.JobInfo.ScopedUserID
-	}
+	maps.Copy(fields, build.LogFields())
 
 	mr.log().WithFields(fields).Infoln("Added job to processing list")
 	defer mr.finishBuild(runner, build, fields)
@@ -1395,8 +1500,10 @@ func (mr *RunCommand) requestJob(
 
 	// Make sure to always close output
 	jobCredentials := &common.JobCredentials{
-		ID:    jobData.ID,
-		Token: jobData.Token,
+		ID:                   jobData.ID,
+		JobURL:               jobData.JobURL(),
+		Token:                jobData.Token,
+		JobScopedRunnerToken: jobData.JobScopedRunnerToken,
 	}
 
 	trace, err := mr.network.ProcessJob(*runner, jobCredentials)
@@ -1452,24 +1559,49 @@ func (mr *RunCommand) executorSupportsNativeSteps(runnerConfig *common.RunnerCon
 }
 
 // doJobRequest will execute the request for a new job, respecting an interruption
-// caused by interrupt signals or process execution finalization
+// caused by interrupt signals or process execution finalization.
+//
+// A graceful shutdown gives an already open request gracefulJobRequestWait to
+// complete before cancelling it. GitLab transitions a job to running before
+// the response reaches the runner, so cancelling a request right away can
+// orphan a job that was just assigned to it. A forceful shutdown cancels the
+// request immediately.
 func (mr *RunCommand) doJobRequest(
 	ctx context.Context,
 	runner *common.RunnerConfig,
 	sessionInfo *common.SessionInfo,
 ) (*spec.Job, bool) {
-	// Terminate opened requests to GitLab when interrupt signal
-	// is broadcast.
 	ctx, cancelFn := context.WithCancel(ctx)
 	defer cancelFn()
 
 	go func() {
-		select {
-		case <-mr.runInterruptSignal:
-			cancelFn()
-		case <-mr.runFinished:
-			cancelFn()
-		case <-ctx.Done():
+		interrupt := mr.runInterruptSignal
+		var deadline <-chan time.Time
+		var timer *time.Timer
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+
+		for {
+			select {
+			case <-interrupt:
+				interrupt = nil
+				timer = time.NewTimer(gracefulJobRequestWait)
+				deadline = timer.C
+			case <-deadline:
+				cancelFn()
+				return
+			case <-mr.forcefulShutdown:
+				cancelFn()
+				return
+			case <-mr.runFinished:
+				cancelFn()
+				return
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
@@ -1481,6 +1613,13 @@ func (mr *RunCommand) doJobRequest(
 // method just exits without blocking.
 func (mr *RunCommand) requeueRunner(runner *common.RunnerConfig, runners chan *common.RunnerConfig) {
 	runnerLog := mr.log().WithField("runner", runner.ShortDescription()).WithField("runner_name", runner.Name)
+
+	// After a stop signal, an idle worker that hasn't stopped yet would pick
+	// the runner up and open a new job request.
+	if mr.stopSignal != nil {
+		runnerLog.Debugln("Not requeueing the runner, stop signal received")
+		return
+	}
 
 	select {
 	case runners <- runner:
@@ -1502,10 +1641,10 @@ func (mr *RunCommand) updateWorkers(workerIndex *int, startWorker chan int, stop
 	concurrentLimit := config.Concurrent
 
 	if concurrentLimit < 1 {
-		mr.log().Fatalln(fmt.Printf(
+		mr.log().Fatalf(
 			"Current configuration 'concurrent = %d' means that no jobs will be processed, see https://docs.gitlab.com/runner/configuration/advanced-configuration/#the-global-section",
 			concurrentLimit,
-		))
+		)
 	}
 
 	for mr.currentWorkers > concurrentLimit {
@@ -1550,13 +1689,13 @@ func (mr *RunCommand) updateConfig() os.Signal {
 	case <-time.After(mr.reloadConfigInterval):
 		err := mr.checkConfig()
 		if err != nil {
-			mr.log().Errorln("Failed to load config", err)
+			mr.log().WithError(err).Errorln("Failed to load config")
 		}
 
 	case <-mr.reloadSignal:
 		err := mr.reloadConfig()
 		if err != nil {
-			mr.log().Errorln("Failed to load config", err)
+			mr.log().WithError(err).Errorln("Failed to load config")
 		}
 
 	case signaled := <-mr.runInterruptSignal:
@@ -1579,7 +1718,7 @@ func (mr *RunCommand) checkConfig() (err error) {
 
 	err = mr.reloadConfig()
 	if err != nil {
-		mr.log().Errorln("Failed to load config", err)
+		mr.log().WithError(err).Errorln("Failed to load config")
 		// don't reload the same file
 		config.ModTime = info.ModTime()
 		return
@@ -1706,6 +1845,7 @@ func (mr *RunCommand) handleGracefulShutdown() error {
 // process execution.
 func (mr *RunCommand) handleForcefulShutdown() error {
 	mr.processStateTracker.SetForcefulShutdown()
+	mr.forcefulShutdownOnce.Do(func() { close(mr.forcefulShutdown) })
 
 	mr.log().
 		WithField("shutdown-timeout", mr.configfile.Config().GetShutdownTimeout()).
@@ -1832,10 +1972,18 @@ func (mr *RunCommand) Describe(ch chan<- *prometheus.Desc) {
 func (mr *RunCommand) Collect(ch chan<- prometheus.Metric) {
 	config := mr.configfile.Config()
 
+	// The concurrent setting is per manager, so label it with the manager's
+	// system_id (as gitlab_runner_limit is) to keep the series from separate
+	// manager processes distinct and summable across replicas.
+	systemID := mr.configfile.SystemID()
+	if systemID == "" {
+		systemID = common.UnknownSystemID
+	}
 	ch <- prometheus.MustNewConstMetric(
 		concurrentDesc,
 		prometheus.GaugeValue,
 		float64(config.Concurrent),
+		systemID,
 	)
 
 	for _, runner := range config.Runners {

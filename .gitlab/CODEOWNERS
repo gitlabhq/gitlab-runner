@@ -7,22 +7,30 @@
 .gitattributes  @gitlab-com/runner-group @gitlab-com/runner-maintainers
 .gitignore      @gitlab-com/runner-group @gitlab-com/runner-maintainers
 
+# Excluded from the * rule above. The Argo translation MR template is owned by the
+# [Localization] section below.
+!/.gitlab/.argo/
+
 [Hosted Runners] @gitlab-org/production-engineering/runners-platform
 .gitlab/ci/hosted-runners-bridge.gitlab-ci.yml
 magefiles/hosted_runners.go
 magefiles/hosted_runners/
 
-[Pipeline Security]
-helpers/vault/ @gitlab-com/pipeline-security-group/backend
-helpers/gcp_secret_manager/ @gitlab-com/pipeline-security-group/backend
-helpers/azure_key_vault/ @gitlab-com/pipeline-security-group/backend
-helpers/aws/ @gitlab-com/pipeline-security-group/backend
-helpers/gitlab_secrets_manager/ @gitlab-com/pipeline-security-group/backend
-helpers/secrets/ @gitlab-com/pipeline-security-group/backend
+[Secrets Manager]
+helpers/vault/ @gitlab-com/secrets-manager/backend
+helpers/gcp_secret_manager/ @gitlab-com/secrets-manager/backend
+helpers/azure_key_vault/ @gitlab-com/secrets-manager/backend
+helpers/aws/ @gitlab-com/secrets-manager/backend
+helpers/gitlab_secrets_manager/ @gitlab-com/secrets-manager/backend
+helpers/conjur/ @gitlab-com/secrets-manager/backend
+helpers/secrets/ @gitlab-com/secrets-manager/backend
 
 [Documentation]
-.markdownlint.yml @gitlab-com/runner-docs-maintainers
+/.markdownlint-cli2.yaml @gitlab-com/runner-docs-maintainers @gitlab-org/technical-writing/tw-docops @gitlab-org/tw-leadership
 /docs/ @gitlab-com/runner-docs-maintainers
+/docs/.vale/ @gitlab-org/technical-writing/tw-docops @gitlab-org/tw-leadership
+/docs/.rumdl/rumdl.toml @gitlab-org/technical-writing/tw-docops @gitlab-org/tw-leadership
+/.gitlab/ci/docs.gitlab-ci.yml @gitlab-org/technical-writing/tw-docops @gitlab-org/tw-leadership
 
 [Localization]
 /docs-locale/ @gitlab-com/localization/maintainers/tech-docs
@@ -30,3 +38,4 @@ helpers/secrets/ @gitlab-com/pipeline-security-group/backend
 /docs-locale/fr-fr @gitlab-com/localization/maintainers/tech-docs @gitlab-com/localization/maintainers/french
 /docs-locale/ko-kr @gitlab-com/localization/maintainers/tech-docs @gitlab-com/localization/maintainers/korean
 /argo_translation.yml @gitlab-com/localization/maintainers/tech-docs
+/.gitlab/.argo/ @gitlab-com/localization/maintainers/tech-docs

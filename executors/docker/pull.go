@@ -18,7 +18,7 @@ func newPullManagerConfig(e *executor) pull.ManagerConfig {
 var createPullManager = func(e *executor) (pull.Manager, error) {
 	pullManager := pull.NewManager(e.Context, &e.BuildLogger, newPullManagerConfig(e), e.dockerConn, func() {
 		e.SetCurrentStage(ExecutorStagePullingImage)
-	})
+	}, pull.WithContextProvider(e.GetContext))
 
 	return pullManager, nil
 }

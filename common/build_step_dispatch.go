@@ -113,6 +113,7 @@ func stagesToConcreteStep(ctx context.Context, executor Executor) ([]schema.Step
 			build.Runner.Artifact.GetUploadTimeout(),
 			build.Runner.Artifact.GetResponseHeaderTimeout(),
 		),
+		builder.WithArtifactDirectDownload(build.Settings().ArtifactDirectDownload),
 		builder.WithPreBuildScript([]string{info.PreBuildScript}),
 		builder.WithPostBuildScript([]string{info.PostBuildScript}),
 		builder.WithPreCloneScript(func() []string {
@@ -155,6 +156,7 @@ func stagesToConcreteStep(ctx context.Context, executor Executor) ([]schema.Step
 				return build.GetGitStrategy() != GitNone
 			}
 		}()),
+		builder.WithPackfileURIs(build.Runner.IsGitPackfileURIsEnabled()),
 		builder.WithGitalyCorrelationID(func() string {
 			if !build.IsFeatureFlagOn(featureflags.UseGitalyCorrelationId) {
 				return ""

@@ -7,13 +7,13 @@
 //
 // For example:
 //
-//	"alpine3.21-x86_64": [
-//	    "alpine3.21-x86_64-%",
+//	"alpine-latest-x86_64": [
+//	    "alpine-latest-x86_64-%",
 //	    "x86_64-%"
 //	],
 //
-// This says the archive identified by alpine3.21-x86_64 should be pushed to the
-// container registry with tags alpine3.21-x86_64-% and x86_64-%. The % is used
+// This says the archive identified by alpine-latest-x86_64 should be pushed to the
+// container registry with tags alpine-latest-x86_64-% and x86_64-%. The % is used
 // as a wildcard to be replaced at runtime with a tag fragment (passed as a
 // command line parameter) shared across all images being pushed. In the CI/CD
 // pipeline, these fragments are used to insert "bleeding", "latest", or the
@@ -34,6 +34,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,6 +45,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -258,6 +260,13 @@ func (c *RuntimeConfig) pushImage(ctx context.Context, componentName string, ima
 	if err != nil {
 		return fmt.Errorf("parsing digest ref to dest: %w", err)
 	}
+
+	if !dry {
+		if err := pushSubjectsFirst(ctx, pusher, digestRef.Context(), index); err != nil {
+			return fmt.Errorf("pushing subject manifests for %v: %w", archive, err)
+		}
+	}
+
 	for _, tag := range tags {
 		ref, err := name.ParseReference(c.repo + ":" + tag)
 		if err != nil {
@@ -270,7 +279,7 @@ func (c *RuntimeConfig) pushImage(ctx context.Context, componentName string, ima
 		}
 
 		now := time.Now()
-		if err := pusher.Push(ctx, ref, index); err != nil {
+		if err := pushWithRetry(ctx, pusher, ref, index); err != nil {
 			return fmt.Errorf("pushing image %v: %w", ref, err)
 		}
 		fmt.Printf("[%v] %v => %v@%s (%v)\n", archive, c.repo, tag, digest, time.Since(now))
@@ -280,6 +289,129 @@ func (c *RuntimeConfig) pushImage(ctx context.Context, componentName string, ima
 	imageCh <- ComponentRef{
 		name: componentName,
 		ref:  digestRef,
+	}
+	return nil
+}
+
+const pushRetries = 3
+
+// pushRetryBackoff doubles after each retry.
+var pushRetryBackoff = 5 * time.Second
+
+// lostUploadSessionCodes mean the registry lost the upload session mid-push.
+// go-containerregistry retries a blob upload only on errors it deems
+// temporary, which excludes these; repeating the whole push opens a new
+// session and skips blobs already uploaded.
+var lostUploadSessionCodes = []transport.ErrorCode{
+	transport.BlobUploadUnknownErrorCode,
+	"RESUMABLE_BLOB_UPLOAD_INVALID",
+}
+
+// pushWithRetry repeats pusher.Push while it fails with a lost upload session.
+func pushWithRetry(ctx context.Context, pusher *remote.Pusher, ref name.Reference, t remote.Taggable) error {
+	backoff := pushRetryBackoff
+	for retry := 1; ; retry++ {
+		err := pusher.Push(ctx, ref, t)
+		if err == nil || retry > pushRetries || !isLostUploadSession(err) {
+			return err
+		}
+
+		fmt.Printf("retrying push of %v in %v (%d/%d): %v\n", ref, backoff, retry, pushRetries, err)
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+		backoff *= 2
+	}
+}
+
+func isLostUploadSession(err error) bool {
+	var terr *transport.Error
+	if !errors.As(err, &terr) {
+		return false
+	}
+	for _, d := range terr.Errors {
+		if slices.Contains(lostUploadSessionCodes, d.Code) {
+			return true
+		}
+	}
+	return false
+}
+
+// subjectPushJobs matches remote.Pusher's default WithJobs concurrency.
+const subjectPushJobs = 4
+
+// pushSubjectsFirst pushes the image manifests that carry no subject before
+// the index push, because GitLab's registry rejects a manifest whose subject
+// is not in the repository yet (gitlab-org/container-registry#2375) and
+// remote.Pusher pushes index children in no particular order.
+func pushSubjectsFirst(ctx context.Context, pusher *remote.Pusher, repo name.Repository, idx v1.ImageIndex) error {
+	imgs, err := subjectlessManifests(idx)
+	if err != nil {
+		return err
+	}
+
+	wg, ctx := errgroup.WithContext(ctx)
+	wg.SetLimit(subjectPushJobs)
+	for d, img := range imgs {
+		wg.Go(func() error {
+			ref := repo.Digest(d.String())
+			if err := pushWithRetry(ctx, pusher, ref, img); err != nil {
+				return fmt.Errorf("pushing %s: %w", ref, err)
+			}
+			return nil
+		})
+	}
+	return wg.Wait()
+}
+
+// subjectlessManifests returns every image manifest in idx, at any nesting
+// depth, that has no subject, keyed by digest.
+func subjectlessManifests(idx v1.ImageIndex) (map[v1.Hash]v1.Image, error) {
+	out := map[v1.Hash]v1.Image{}
+	if err := collectSubjectless(idx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func collectSubjectless(idx v1.ImageIndex, out map[v1.Hash]v1.Image) error {
+	im, err := idx.IndexManifest()
+	if err != nil {
+		return fmt.Errorf("reading index manifest: %w", err)
+	}
+	for _, desc := range im.Manifests {
+		if err := collectSubjectlessChild(idx, desc, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func collectSubjectlessChild(idx v1.ImageIndex, desc v1.Descriptor, out map[v1.Hash]v1.Image) error {
+	switch {
+	case desc.MediaType.IsIndex():
+		child, err := idx.ImageIndex(desc.Digest)
+		if err != nil {
+			return fmt.Errorf("reading nested index %s: %w", desc.Digest, err)
+		}
+		return collectSubjectless(child, out)
+	case desc.MediaType.IsImage():
+		img, err := idx.Image(desc.Digest)
+		if err != nil {
+			return fmt.Errorf("reading image %s: %w", desc.Digest, err)
+		}
+		m, err := img.Manifest()
+		if err != nil {
+			return fmt.Errorf("reading manifest %s: %w", desc.Digest, err)
+		}
+		if m.Subject == nil {
+			out[desc.Digest] = img
+		}
 	}
 	return nil
 }
@@ -344,7 +476,7 @@ func (c *RuntimeConfig) pushIndex(
 			continue
 		}
 
-		if err := pusher.Push(ctx, idxRef, index); err != nil {
+		if err := pushWithRetry(ctx, pusher, idxRef, index); err != nil {
 			return fmt.Errorf("pushing image index %v: %w", idxRef, err)
 		}
 	}

@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -38,6 +40,7 @@ const (
 	globalGitConfigSeedFile = ".glr.gconf"
 
 	gitMinVersionCloneWithRef = "2.49"
+	defaultFetchRefspec       = "+refs/heads/*:refs/remotes/origin/*"
 	templateDirName           = "git-template"
 
 	gitStrategyNone  = "none"
@@ -58,6 +61,7 @@ type GetSources struct {
 	MaxAttempts       int      `json:"max_attempts,omitempty"`
 	SubmoduleStrategy string   `json:"submodule_strategy,omitempty"`
 	LFSDisabled       bool     `json:"lfs_disabled,omitempty"`
+	LFSPullFlags      []string `json:"lfs_pull_flags,omitempty"`
 	Depth             int      `json:"depth,omitempty"`
 	RepoURL           string   `json:"repo_url,omitempty"`
 	Refspecs          []string `json:"refspecs,omitempty"`
@@ -82,6 +86,7 @@ type GetSources struct {
 
 	UseNativeClone        bool `json:"use_native_clone,omitempty"`
 	UseBundleURIs         bool `json:"use_bundled_uris,omitempty"`
+	UsePackfileURIs       bool `json:"use_packfile_uris,omitempty"`
 	SafeDirectoryCheckout bool `json:"safe_directory_checkout,omitempty"`
 
 	UserAgent           string `json:"user_agent,omitempty"`
@@ -203,7 +208,8 @@ func (s GetSources) getSourcesOnce(ctx context.Context, e *env.Env, gitEnv map[s
 
 	remoteURL := s.remoteURLWithoutCreds()
 
-	if s.GitStrategy == gitStrategyClone && s.UseNativeClone && gitVersionAtLeast(ctx, e, gitMinVersionCloneWithRef) {
+	nativeClone := s.GitStrategy == gitStrategyClone && s.UseNativeClone && gitVersionAtLeast(ctx, e, gitMinVersionCloneWithRef)
+	if nativeClone {
 		if err := s.gitClone(ctx, e, templateDir, remoteURL, gitEnv); err != nil {
 			return err
 		}
@@ -211,6 +217,16 @@ func (s GetSources) getSourcesOnce(ctx context.Context, e *env.Env, gitEnv map[s
 		if err := s.gitInit(ctx, e, templateDir, remoteURL, extConfigFile, gitEnv); err != nil {
 			return err
 		}
+	}
+
+	if nativeClone && s.SHA != "" {
+		// a --revision clone writes no fetch refspec, git remote add would have
+		if err := git(ctx, e, gitEnv, "config", "remote.origin.fetch", defaultFetchRefspec); err != nil {
+			return fmt.Errorf("git config remote.origin.fetch: %w", err)
+		}
+	}
+
+	if !nativeClone || s.SHA != "" {
 		if err := s.gitFetch(ctx, e, gitEnv); err != nil {
 			return err
 		}
@@ -442,6 +458,16 @@ func (s GetSources) setupExternalGitConfig(ctx context.Context, e *env.Env, gitE
 		}
 	}
 
+	// Keep in sync with the legacy shell path in shells/abstract.go.
+	// Packfile URIs: let the server hand back packfiles as URIs for the client to
+	// download directly. Git ignores such an offer unless the protocol is allowlisted
+	// here, so an empty fetch.uriProtocols (git's default) disables the feature.
+	if s.UsePackfileURIs {
+		if err := setConfig("fetch.uriProtocols", "https", "packfile URI config"); err != nil {
+			return "", cleanup, err
+		}
+	}
+
 	if s.IsSharedEnv {
 		if err := s.writeGitSSLConfig(ctx, e, gitEnv, "-f", extConfigFile); err != nil {
 			return "", cleanup, fmt.Errorf("writing git SSL config to ext config: %w", err)
@@ -558,22 +584,15 @@ func (s GetSources) cleanupGitState(e *env.Env) {
 	dotGitDir := filepath.Join(e.WorkingDir, ".git")
 
 	// Remove lock files and stale post-checkout hook.
-	lockFiles := []string{"index.lock", "shallow.lock", "HEAD.lock", "config.lock"}
-	for _, f := range lockFiles {
-		_ = os.Remove(filepath.Join(dotGitDir, f))
-	}
 	_ = os.Remove(filepath.Join(dotGitDir, "hooks", "post-checkout"))
 
 	if s.hasSubmodules() {
 		modulesDir := filepath.Join(dotGitDir, "modules")
-		for _, f := range lockFiles {
-			walkRemove(modulesDir, f, false)
-		}
 		// The old shell code also removed post-checkout recursively in modules.
 		walkRemove(modulesDir, "post-checkout", false)
 	}
 
-	walkRemove(filepath.Join(dotGitDir, "refs"), ".lock", true)
+	removeLockFiles(dotGitDir)
 
 	// Clean configs and hooks if requested.
 	if !s.CleanGitConfig {
@@ -647,32 +666,81 @@ func (s GetSources) gitFetch(ctx context.Context, e *env.Env, extraEnv map[strin
 }
 
 func (s GetSources) gitClone(ctx context.Context, e *env.Env, templateDir, remoteURL string, extraEnv map[string]string) error {
+	revision := cloneRevision(s.Ref, s.SHA)
+
+	cloneTarget := s.Ref
+	if revision != "" {
+		cloneTarget = revision
+	}
+
 	switch {
 	case s.Depth > 0:
-		e.Noticef("Cloning repository for %s with git depth set to %d...", s.Ref, s.Depth)
-	case s.Ref != "":
-		e.Noticef("Cloning repository for %s...", s.Ref)
+		e.Noticef("Cloning repository for %s with git depth set to %d...", cloneTarget, s.Depth)
+	case cloneTarget != "":
+		e.Noticef("Cloning repository for %s...", cloneTarget)
 	default:
 		e.Noticef("Cloning repository...")
 	}
 
-	cloneArgs := s.configArgs()
-	cloneArgs = append(cloneArgs, "clone", "--no-checkout", remoteURL, ".", "--template", templateDir)
-	if s.Depth > 0 {
-		cloneArgs = append(cloneArgs, "--depth", strconv.Itoa(s.Depth))
+	if conflict := cloneRevisionConflict(s.GitCloneFlags); revision != "" && conflict != "" {
+		e.Warningf(
+			"GIT_CLONE_EXTRA_FLAGS contains %s, which git clone does not accept together with"+
+				" --revision (used to clone %s)",
+			conflict, cloneTarget,
+		)
 	}
-	if strings.HasPrefix(s.Ref, "refs/") {
-		cloneArgs = append(cloneArgs, "--revision", s.Ref)
-	} else if s.Ref != "" {
-		cloneArgs = append(cloneArgs, "--branch", s.Ref)
-	}
-	cloneArgs = append(cloneArgs, s.GitCloneFlags...)
 
-	if err := git(ctx, e, extraEnv, cloneArgs...); err != nil {
+	if err := git(ctx, e, extraEnv, s.cloneArgs(remoteURL, templateDir)...); err != nil {
 		return fmt.Errorf("git clone: %w", err)
 	}
 
 	return nil
+}
+
+func (s GetSources) cloneArgs(remoteURL, templateDir string) []string {
+	args := s.configArgs()
+	// git parses --revision before it knows the remote's object format
+	if s.ObjectFormat != "" && s.ObjectFormat != "sha1" {
+		args = append(args, "-c", "init.defaultObjectFormat="+s.ObjectFormat)
+	}
+	args = append(args, "clone", "--no-checkout", remoteURL, ".", "--template", templateDir)
+	if s.Depth > 0 {
+		args = append(args, "--depth", strconv.Itoa(s.Depth))
+	}
+
+	switch revision := cloneRevision(s.Ref, s.SHA); {
+	case revision != "":
+		args = append(args, "--revision", revision)
+	case s.Ref != "":
+		args = append(args, "--branch", s.Ref)
+	}
+
+	return append(args, s.GitCloneFlags...)
+}
+
+// The SHA is cloned, and the refs fetched afterwards, because the ref can move
+// while the job is queued. A deleted branch still fails the fetch.
+func cloneRevision(ref, sha string) string {
+	if sha != "" {
+		return sha
+	}
+
+	if strings.HasPrefix(ref, "refs/") {
+		return ref
+	}
+
+	return ""
+}
+
+func cloneRevisionConflict(flags []string) string {
+	for _, flag := range flags {
+		if flag == "--branch" || flag == "--mirror" ||
+			strings.HasPrefix(flag, "--branch=") || strings.HasPrefix(flag, "-b") {
+			return flag
+		}
+	}
+
+	return ""
 }
 
 func (s GetSources) gitCheckout(ctx context.Context, e *env.Env, extraEnv map[string]string) error {
@@ -700,7 +768,7 @@ func (s GetSources) gitLFSPull(ctx context.Context, e *env.Env, extraEnv map[str
 	if s.LFSDisabled || !hasCommand(ctx, "git", "lfs", "version") {
 		return nil
 	}
-	return git(ctx, e, extraEnv, "lfs", "pull")
+	return git(ctx, e, extraEnv, append([]string{"lfs", "pull"}, s.LFSPullFlags...)...)
 }
 
 func (s GetSources) updateSubmodules(ctx context.Context, e *env.Env, extConfigFile string, extraEnv map[string]string) error {
@@ -805,7 +873,7 @@ func (s GetSources) doSubmoduleUpdate(ctx context.Context, e *env.Env, extConfig
 
 	if !s.LFSDisabled && hasCommand(ctx, "git", "lfs", "version") {
 		e.Noticef("Pulling LFS files for submodules...")
-		_ = git(ctx, e, extraEnv, withCreds(append(foreachArgs, "git", "lfs", "pull"))...)
+		_ = git(ctx, e, extraEnv, withCreds(slices.Concat(foreachArgs, []string{"git", "lfs", "pull"}, s.LFSPullFlags))...)
 	}
 
 	return nil
@@ -927,6 +995,18 @@ func compareVersions(a, b string) int {
 	}
 
 	return 0
+}
+
+// removeLockFiles removes every *.lock file under dotGitDir, including .git/modules/**/.
+// A lock file is left behind when a previous job was terminated during a git operation.
+// Only regular files are removed: a directory such as a submodule's git dir can be named *.lock.
+func removeLockFiles(dotGitDir string) {
+	_ = filepath.WalkDir(dotGitDir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() && strings.HasSuffix(d.Name(), ".lock") {
+			_ = os.Remove(p)
+		}
+		return nil
+	})
 }
 
 // walkRemove walks dir and removes entries matching name. If bySuffix is true,

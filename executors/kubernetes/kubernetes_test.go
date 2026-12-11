@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	osexec "os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jpillora/backoff"
@@ -1450,6 +1452,14 @@ func markSuspendableFFOn(e *executor) {
 	e.Build.Job.Variables = append(e.Build.Job.Variables,
 		spec.Variable{Key: featureflags.SuspendableEnvironments, Value: "true"},
 	)
+	// guardSweepVisibility requires the runner-level flag and the namespace
+	// the cleanup loop sweeps.
+	if e.Build.Runner != nil {
+		e.Build.Runner.FeatureFlags = map[string]bool{featureflags.SuspendableEnvironments: true}
+	}
+	if e.configurationOverwrites != nil && e.Config.Kubernetes != nil {
+		e.Config.Kubernetes.Namespace = e.configurationOverwrites.namespace
+	}
 }
 
 func TestCleanup_PVCLifecycle(t *testing.T) {
@@ -1457,6 +1467,7 @@ func TestCleanup_PVCLifecycle(t *testing.T) {
 		name           string
 		suspended      bool
 		isResume       bool
+		resumeStarted  bool
 		pod            *api.Pod
 		wantPVCDeleted bool
 	}{
@@ -1481,11 +1492,27 @@ func TestCleanup_PVCLifecycle(t *testing.T) {
 			wantPVCDeleted: false,
 		},
 		{
-			name:           "PVC is deleted for non-suspendable resumed job",
+			name:           "PVC is not deleted on a resume job whose prepare failed after the pod was created",
 			suspended:      false,
 			isResume:       true,
 			pod:            &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}},
+			wantPVCDeleted: false,
+		},
+		{
+			name:           "PVC is deleted for non-suspendable resumed job",
+			suspended:      false,
+			isResume:       true,
+			resumeStarted:  true,
+			pod:            &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}},
 			wantPVCDeleted: true,
+		},
+		{
+			name:           "PVC is not deleted on a resume job whose run failed before the pod was created",
+			suspended:      false,
+			isResume:       true,
+			resumeStarted:  true,
+			pod:            nil,
+			wantPVCDeleted: false,
 		},
 		{
 			name:           "PVC is not deleted for a suspendable resumed job",
@@ -1500,6 +1527,7 @@ func TestCleanup_PVCLifecycle(t *testing.T) {
 			e := newTestExecutorWithKubeClient(t, &common.KubernetesConfig{})
 			e.suspended = tc.suspended
 			e.isResume = tc.isResume
+			e.resumeStarted = tc.resumeStarted
 			e.pod = tc.pod
 			e.suspendRootfsPVCName = "gl-runner-env-abc"
 
@@ -1509,6 +1537,44 @@ func TestCleanup_PVCLifecycle(t *testing.T) {
 				hasDelete(e.kubeClient.(*testclient.Clientset), "persistentvolumeclaims"))
 		})
 	}
+}
+
+func TestCleanup_KeepsPVCWhenConfigMapDeleteFails(t *testing.T) {
+	tests := []struct {
+		name           string
+		configMapErr   error
+		wantPVCDeleted bool
+	}{
+		{name: "ConfigMap deleted", wantPVCDeleted: true},
+		{name: "ConfigMap already gone", configMapErr: kubeerrors.NewNotFound(api.Resource("configmaps"), "cm"),
+			wantPVCDeleted: true},
+		{name: "ConfigMap delete fails", configMapErr: errors.New("forbidden"), wantPVCDeleted: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestExecutorWithKubeClient(t, &common.KubernetesConfig{})
+			markSuspendableFFOn(e)
+			e.suspendRootfsPVCName = "gl-runner-env-abc"
+			client := e.kubeClient.(*testclient.Clientset)
+			client.PrependReactor("delete", "configmaps",
+				func(k8stesting.Action) (bool, kuberuntime.Object, error) {
+					return tc.configMapErr != nil, nil, tc.configMapErr
+				})
+
+			e.Cleanup()
+
+			assert.Equal(t, tc.wantPVCDeleted, hasDelete(client, "persistentvolumeclaims"))
+		})
+	}
+}
+
+func TestCleanup_StopsPodWatcher(t *testing.T) {
+	e := newTestExecutorWithKubeClient(t, &common.KubernetesConfig{})
+	mockPodWatcher := newMockPodWatcher(t)
+	mockPodWatcher.On("Stop").Once()
+	e.podWatcher = mockPodWatcher
+
+	e.Cleanup()
 }
 
 func TestCleanup_ConfigMapLifecycle(t *testing.T) {
@@ -3662,6 +3728,13 @@ func TestPrepare(t *testing.T) {
 			WindowsKernelVersionGetter: func() string {
 				panic("this should never be called on non-windows")
 			},
+			// Autoset takes the architecture from common.AppVersion, which is
+			// the host's; pin it so the expected x86_64 image holds on any host.
+			Setup: func(t *testing.T, _ *executor) {
+				arch := common.AppVersion.Architecture
+				common.AppVersion.Architecture = "amd64"
+				t.Cleanup(func() { common.AppVersion.Architecture = arch })
+			},
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -3890,6 +3963,7 @@ func TestPrepare(t *testing.T) {
 			e.requireDefaultBuildsDirVolume = nil
 			e.requireSharedBuildsDir = nil
 			e.newLogProcessor = nil
+			e.remoteExecutor = nil
 			e.remoteProcessTerminated = nil
 			e.getKubeConfig = nil
 			e.newKubeClient = nil
@@ -3908,6 +3982,219 @@ func TestPrepare(t *testing.T) {
 
 			assert.NoError(t, err)
 			assert.Equal(t, test.Expected, e)
+		})
+	}
+}
+
+func TestPrepare_HelperImageLogging(t *testing.T) {
+	tests := map[string]struct {
+		helperImage string
+		expectedLog string
+	}{
+		"default helper image": {
+			expectedLog: fmt.Sprintf("Using helper image: %s:", helperimage.GitLabRegistryName),
+		},
+		"overridden helper image": {
+			helperImage: "custom.registry.io/custom-helper:v1.0.0",
+			expectedLog: fmt.Sprintf("Using helper image: custom.registry.io/custom-helper:v1.0.0 (overridden, default would be %s:", helperimage.GitLabRegistryName),
+		},
+		"overridden helper image expanding to empty": {
+			helperImage: "$UNSET_PROBE_VAR",
+			expectedLog: fmt.Sprintf("Using helper image:  (overridden, default would be %s:", helperimage.GitLabRegistryName),
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			runnerConfig := &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Host:        "test-server",
+						HelperImage: tc.helperImage,
+					},
+				},
+			}
+			testBuild := &common.Build{
+				Job: spec.Job{
+					Image: spec.Image{Name: "test-image"},
+				},
+				Runner: runnerConfig,
+			}
+
+			e := newExecutor()
+			e.newPodWatcher = func(c podWatcherConfig) podWatcher {
+				mockPodWatcher := newMockPodWatcher(t)
+				mockPodWatcher.On("Start").Return(nil).Maybe()
+				return mockPodWatcher
+			}
+
+			var logs bytes.Buffer
+			trace := &common.Trace{Writer: &logs}
+			logger := buildlogger.New(trace, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
+
+			prepareOptions := common.ExecutorPrepareOptions{
+				Config:      testBuild.Runner,
+				Build:       testBuild,
+				Context:     t.Context(),
+				BuildLogger: logger,
+			}
+
+			err := e.Prepare(prepareOptions)
+			require.NoError(t, err)
+
+			require.NotEmpty(t, e.helperImageInfo.Tag)
+			assert.Contains(t, logs.String(), tc.expectedLog+e.helperImageInfo.Tag)
+		})
+	}
+}
+
+// TestPrepare_HelperImageFallbackWarning: Windows node-selector build not in
+// supportedWindowsBuilds → fallback warning logged via BuildLogger.
+func TestPrepare_HelperImageFallbackWarning(t *testing.T) {
+	const fallbackWarning = "Windows build 10.0.26400 is not a known build; using the servercore24H2 helper image (closest known build 10.0.26300)"
+
+	tests := map[string]struct {
+		windowsBuild   string
+		helperImage    string
+		wantContains   string
+		wantNotContain string
+	}{
+		"unknown build falls back with a warning": {
+			windowsBuild: "10.0.26400",
+			wantContains: fallbackWarning,
+		},
+		"helper_image suppresses the fallback warning": {
+			windowsBuild:   "10.0.26400",
+			helperImage:    "registry.example.com/helper:custom",
+			wantNotContain: "is not a known build",
+		},
+		"helper_image bypasses an unsupported build": {
+			windowsBuild: "10.0.17134",
+			helperImage:  "registry.example.com/helper:custom",
+			wantContains: "unsupported Windows version: 10.0.17134; using the configured helper_image",
+		},
+		"helper_image on an unsupported build logs no default image": {
+			windowsBuild:   "10.0.17134",
+			helperImage:    "registry.example.com/helper:custom",
+			wantContains:   "Using helper image: registry.example.com/helper:custom (overridden; default could not be determined)",
+			wantNotContain: "default would be",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Host:        "test-server",
+						HelperImage: tc.helperImage,
+						NodeSelector: map[string]string{
+							api.LabelArchStable:           "amd64",
+							api.LabelOSStable:             "windows",
+							nodeSelectorWindowsBuildLabel: tc.windowsBuild,
+						},
+					},
+				},
+			}
+			build := &common.Build{Job: spec.Job{Image: spec.Image{Name: "test-image"}}, Runner: cfg}
+
+			e := newExecutor()
+			e.newPodWatcher = func(c podWatcherConfig) podWatcher {
+				w := newMockPodWatcher(t)
+				w.On("Start").Return(nil).Maybe()
+				return w
+			}
+
+			var logs bytes.Buffer
+			err := e.Prepare(common.ExecutorPrepareOptions{
+				Config:      cfg,
+				Build:       build,
+				Context:     t.Context(),
+				BuildLogger: buildlogger.New(&common.Trace{Writer: &logs}, logrus.WithFields(logrus.Fields{}), buildlogger.Options{}),
+			})
+
+			require.NoError(t, err)
+			if tc.wantContains != "" {
+				assert.Contains(t, logs.String(), tc.wantContains)
+			}
+			if tc.wantNotContain != "" {
+				assert.NotContains(t, logs.String(), tc.wantNotContain)
+			}
+		})
+	}
+}
+
+func TestPrepare_HelperImageFlavorWarning(t *testing.T) {
+	const flavorWarning = "The alpine3.21 helper image flavor is no longer published"
+
+	tests := map[string]struct {
+		helperImage      string
+		nodeSelector     map[string]string
+		overwriteAllowed string
+		variables        []spec.Variable
+		wantWarning      bool
+	}{
+		"linux warns": {
+			wantWarning: true,
+		},
+		"windows node selector does not warn": {
+			nodeSelector: map[string]string{
+				api.LabelArchStable:           "amd64",
+				api.LabelOSStable:             "windows",
+				nodeSelectorWindowsBuildLabel: "10.0.17763",
+			},
+		},
+		"windows node selector overwrite does not warn": {
+			overwriteAllowed: ".*",
+			variables: []spec.Variable{
+				{Key: NodeSelectorOverwriteVariablePrefix + "OS", Value: api.LabelOSStable + "=windows"},
+				{Key: NodeSelectorOverwriteVariablePrefix + "BUILD", Value: nodeSelectorWindowsBuildLabel + "=10.0.17763"},
+			},
+		},
+		"helper_image does not warn": {
+			helperImage: "registry.example.com/helper:custom",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Host:                         "test-server",
+						HelperImage:                  tc.helperImage,
+						HelperImageFlavor:            "alpine3.21",
+						NodeSelector:                 tc.nodeSelector,
+						NodeSelectorOverwriteAllowed: tc.overwriteAllowed,
+					},
+				},
+			}
+			build := &common.Build{
+				Job:    spec.Job{Image: spec.Image{Name: "test-image"}, Variables: tc.variables},
+				Runner: cfg,
+			}
+
+			e := newExecutor()
+			e.newPodWatcher = func(c podWatcherConfig) podWatcher {
+				w := newMockPodWatcher(t)
+				w.On("Start").Return(nil).Maybe()
+				return w
+			}
+
+			var logs bytes.Buffer
+			err := e.Prepare(common.ExecutorPrepareOptions{
+				Config:      cfg,
+				Build:       build,
+				Context:     t.Context(),
+				BuildLogger: buildlogger.New(&common.Trace{Writer: &logs}, logrus.WithFields(logrus.Fields{}), buildlogger.Options{}),
+			})
+
+			require.NoError(t, err)
+			if tc.wantWarning {
+				assert.Contains(t, logs.String(), flavorWarning)
+			} else {
+				assert.NotContains(t, logs.String(), flavorWarning)
+			}
 		})
 	}
 }
@@ -4077,6 +4364,87 @@ func TestSetupCredentialsHonoursCredentialHelperAllowlist(t *testing.T) {
 	assert.Contains(t, logs.String(), "WARNING:")
 	assert.Contains(t, logs.String(), "Credentials from this source will not be used")
 	assert.Contains(t, logs.String(), "nonexistent-helper")
+}
+
+// TestPrepareOverwritesAnchorFeatureFlagPrecedence checks that
+// FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED is read like the other feature
+// flags: from [runners.feature_flags] when it sets the flag, otherwise from a
+// job variable. Anchoring only refuses more values, so a job can make its own
+// matching stricter, but cannot turn off anchoring that the runner turns on.
+func TestPrepareOverwritesAnchorFeatureFlagPrecedence(t *testing.T) {
+	const flag = featureflags.KubernetesAnchorOverwriteAllowed
+
+	// A job variable can switch this flag in both directions when the runner
+	// configuration does not set it. That is safe only while the default is false.
+	for _, ff := range featureflags.GetAll() {
+		if ff.Name == flag {
+			require.False(t, ff.DefaultValue)
+		}
+	}
+
+	tests := map[string]struct {
+		runnerFeatureFlags map[string]bool
+		jobFeatureFlag     string
+		refused            bool
+	}{
+		"flag not set": {
+			refused: false,
+		},
+		"flag set by a job variable only": {
+			jobFeatureFlag: "true",
+			refused:        true,
+		},
+		"flag set in the runner configuration": {
+			runnerFeatureFlags: map[string]bool{flag: true},
+			refused:            true,
+		},
+		"flag set in the runner configuration and false in a job variable": {
+			runnerFeatureFlags: map[string]bool{flag: true},
+			jobFeatureFlag:     "false",
+			refused:            true,
+		},
+		"flag false in the runner configuration and true in a job variable": {
+			runnerFeatureFlags: map[string]bool{flag: false},
+			jobFeatureFlag:     "true",
+			refused:            false,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			runnerConfig := common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					FeatureFlags: tc.runnerFeatureFlags,
+					Kubernetes: &common.KubernetesConfig{
+						Namespace:                 "default",
+						NamespaceOverwriteAllowed: "ci-.*",
+					},
+				},
+			}
+
+			variables := spec.Variables{{Key: NamespaceOverwriteVariableName, Value: "review-ci-apps"}}
+			if tc.jobFeatureFlag != "" {
+				variables = append(variables, spec.Variable{Key: flag, Value: tc.jobFeatureFlag})
+			}
+
+			ex := newExecutor()
+			ex.AbstractExecutor.Config = runnerConfig
+			ex.AbstractExecutor.Build = &common.Build{
+				Job:    spec.Job{Variables: variables},
+				Runner: &runnerConfig,
+			}
+			ex.BuildLogger = buildlogger.New(&common.Trace{Writer: io.Discard}, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
+
+			err := ex.prepareOverwrites(variables)
+			if tc.refused {
+				assert.ErrorIs(t, err, new(malformedOverwriteError))
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, "review-ci-apps", ex.configurationOverwrites.namespace)
+		})
+	}
 }
 
 func TestSetupBuildNamespace(t *testing.T) {
@@ -4296,6 +4664,7 @@ func TestServiceAccountExists(t *testing.T) {
 			ex := newExecutor()
 			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc))
 			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Namespace = namespace
+			ex.AbstractExecutor.Build = &common.Build{}
 
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second*30)
 			defer cancel()
@@ -4361,6 +4730,7 @@ func TestSecretExists(t *testing.T) {
 			ex := newExecutor()
 			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc))
 			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Namespace = DefaultResourceIdentifier
+			ex.AbstractExecutor.Build = &common.Build{}
 
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second*30)
 			defer cancel()
@@ -4567,34 +4937,37 @@ func TestWaitForResources(t *testing.T) {
 
 	for tn, tc := range tests {
 		t.Run(tn, func(t *testing.T) {
-			ex := newExecutor()
-			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc))
-			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Namespace = DefaultResourceIdentifier
-			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.ResourceAvailabilityCheckMaxAttempts = 3
+			synctest.Test(t, func(t *testing.T) {
+				ex := newExecutor()
+				ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc))
+				ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Namespace = DefaultResourceIdentifier
+				ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.ResourceAvailabilityCheckMaxAttempts = 3
+				ex.AbstractExecutor.Build = &common.Build{}
 
-			var err error
+				var err error
 
-			ctx, cancel := context.WithTimeout(t.Context(), tc.ctxTimeout)
-			defer cancel()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.ctxTimeout)
+				defer cancel()
 
-			err = ex.prepareOverwrites(make(spec.Variables, 0))
-			assert.NoError(t, err)
+				err = ex.prepareOverwrites(make(spec.Variables, 0))
+				assert.NoError(t, err)
 
-			switch tc.resourceType {
-			case resourceTypeServiceAccount:
-				err = ex.waitForResource(ctx, tc.resourceType, tc.serviceAccount, ex.serviceAccountExists())
-			case resourceTypePullSecret:
-				if len(tc.imagePullSecrets) > 0 {
-					err = ex.waitForResource(ctx, tc.resourceType, tc.imagePullSecrets[0], ex.secretExists())
+				switch tc.resourceType {
+				case resourceTypeServiceAccount:
+					err = ex.waitForResource(ctx, tc.resourceType, tc.serviceAccount, ex.serviceAccountExists())
+				case resourceTypePullSecret:
+					if len(tc.imagePullSecrets) > 0 {
+						err = ex.waitForResource(ctx, tc.resourceType, tc.imagePullSecrets[0], ex.secretExists())
+					}
 				}
-			}
 
-			if tc.expectedErr != nil {
-				assert.Error(t, err, tc.expectedErr.Error())
-				return
-			}
+				if tc.expectedErr != nil {
+					assert.Error(t, err, tc.expectedErr.Error())
+					return
+				}
 
-			assert.NoError(t, err)
+				assert.NoError(t, err)
+			})
 		})
 	}
 }
@@ -4924,7 +5297,7 @@ func TestSetupBuildPod(t *testing.T) {
 					"test":                      "label",
 					"another":                   "label",
 					"var":                       "sometestvar",
-					"job.runner.gitlab.com/pod": "runner--project-0-concurrent-0",
+					"job.runner.gitlab.com/pod": pod.Name,
 				}
 				containsLabels(t, pod.ObjectMeta.Labels, expectedLabels)
 			},
@@ -4951,7 +5324,7 @@ func TestSetupBuildPod(t *testing.T) {
 					"another":                   "newlabel",
 					"var":                       "sometestvar",
 					"another2":                  "sometestvar",
-					"job.runner.gitlab.com/pod": "runner--project-0-concurrent-0",
+					"job.runner.gitlab.com/pod": pod.Name,
 				}
 				containsLabels(t, pod.ObjectMeta.Labels, expectedLabels)
 			},
@@ -5043,14 +5416,15 @@ func TestSetupBuildPod(t *testing.T) {
 					"another": "annotation",
 					"var":     "sometestvar",
 
-					"job.runner.gitlab.com/id":         "0",
-					"job.runner.gitlab.com/url":        "/-/jobs/0",
-					"job.runner.gitlab.com/sha":        "",
-					"job.runner.gitlab.com/before_sha": "",
-					"job.runner.gitlab.com/ref":        "",
-					"job.runner.gitlab.com/name":       "",
-					"job.runner.gitlab.com/timeout":    "2h0m0s",
-					"project.runner.gitlab.com/id":     "0",
+					"job.runner.gitlab.com/id":            "0",
+					"job.runner.gitlab.com/url":           "/-/jobs/0",
+					"job.runner.gitlab.com/sha":           "",
+					"job.runner.gitlab.com/before_sha":    "",
+					"job.runner.gitlab.com/ref":           "",
+					"job.runner.gitlab.com/name":          "",
+					"job.runner.gitlab.com/timeout":       "2h0m0s",
+					"project.runner.gitlab.com/id":        "0",
+					"project.runner.gitlab.com/full-path": "",
 				}, pod.ObjectMeta.Annotations)
 			},
 			Variables: []spec.Variable{
@@ -5058,16 +5432,20 @@ func TestSetupBuildPod(t *testing.T) {
 			},
 		},
 		"default pod annotations": {
+			PrepareFn: func(t *testing.T, _ setupBuildPodTestDef, e *executor) {
+				e.Build.JobInfo.ProjectFullPath = "some-namespace/some-project"
+			},
 			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
 				assert.Equal(t, map[string]string{
-					"job.runner.gitlab.com/id":         "0",
-					"job.runner.gitlab.com/url":        "/-/jobs/0",
-					"job.runner.gitlab.com/sha":        "",
-					"job.runner.gitlab.com/before_sha": "",
-					"job.runner.gitlab.com/ref":        "",
-					"job.runner.gitlab.com/name":       "",
-					"job.runner.gitlab.com/timeout":    "2h0m0s",
-					"project.runner.gitlab.com/id":     "0",
+					"job.runner.gitlab.com/id":            "0",
+					"job.runner.gitlab.com/url":           "/-/jobs/0",
+					"job.runner.gitlab.com/sha":           "",
+					"job.runner.gitlab.com/before_sha":    "",
+					"job.runner.gitlab.com/ref":           "",
+					"job.runner.gitlab.com/name":          "",
+					"job.runner.gitlab.com/timeout":       "2h0m0s",
+					"project.runner.gitlab.com/id":        "0",
+					"project.runner.gitlab.com/full-path": "some-namespace/some-project",
 				}, pod.ObjectMeta.Annotations)
 			},
 		},
@@ -5076,28 +5454,30 @@ func TestSetupBuildPod(t *testing.T) {
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
 						PodAnnotations: map[string]string{
-							"job.runner.gitlab.com/id":         "notARealJobID",
-							"job.runner.gitlab.com/url":        "overwriteJobURL",
-							"job.runner.gitlab.com/sha":        "overwriteJobSHA",
-							"job.runner.gitlab.com/before_sha": "overwriteJobBeforeSHA",
-							"job.runner.gitlab.com/ref":        "overwriteJobRef",
-							"job.runner.gitlab.com/name":       "overwriteJobName",
-							"job.runner.gitlab.com/timeout":    "overwriteJobTimeout",
-							"project.runner.gitlab.com/id":     "overwriteProjectID",
+							"job.runner.gitlab.com/id":            "notARealJobID",
+							"job.runner.gitlab.com/url":           "overwriteJobURL",
+							"job.runner.gitlab.com/sha":           "overwriteJobSHA",
+							"job.runner.gitlab.com/before_sha":    "overwriteJobBeforeSHA",
+							"job.runner.gitlab.com/ref":           "overwriteJobRef",
+							"job.runner.gitlab.com/name":          "overwriteJobName",
+							"job.runner.gitlab.com/timeout":       "overwriteJobTimeout",
+							"project.runner.gitlab.com/id":        "overwriteProjectID",
+							"project.runner.gitlab.com/full-path": "overwriteProjectFullPath",
 						},
 					},
 				},
 			},
 			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
 				assert.Equal(t, map[string]string{
-					"job.runner.gitlab.com/id":         "notARealJobID",
-					"job.runner.gitlab.com/url":        "overwriteJobURL",
-					"job.runner.gitlab.com/sha":        "overwriteJobSHA",
-					"job.runner.gitlab.com/before_sha": "overwriteJobBeforeSHA",
-					"job.runner.gitlab.com/ref":        "overwriteJobRef",
-					"job.runner.gitlab.com/name":       "overwriteJobName",
-					"job.runner.gitlab.com/timeout":    "overwriteJobTimeout",
-					"project.runner.gitlab.com/id":     "overwriteProjectID",
+					"job.runner.gitlab.com/id":            "notARealJobID",
+					"job.runner.gitlab.com/url":           "overwriteJobURL",
+					"job.runner.gitlab.com/sha":           "overwriteJobSHA",
+					"job.runner.gitlab.com/before_sha":    "overwriteJobBeforeSHA",
+					"job.runner.gitlab.com/ref":           "overwriteJobRef",
+					"job.runner.gitlab.com/name":          "overwriteJobName",
+					"job.runner.gitlab.com/timeout":       "overwriteJobTimeout",
+					"project.runner.gitlab.com/id":        "overwriteProjectID",
+					"project.runner.gitlab.com/full-path": "overwriteProjectFullPath",
 				}, pod.ObjectMeta.Annotations)
 			},
 		},
@@ -5442,7 +5822,7 @@ func TestSetupBuildPod(t *testing.T) {
 									Name:       "build-80",
 								},
 							},
-							Selector: map[string]string{"job.runner.gitlab.com/pod": "runner--project-0-concurrent-0"},
+							Selector: map[string]string{"job.runner.gitlab.com/pod": e.pod.Name},
 							Type:     api.ServiceTypeClusterIP,
 						},
 					},
@@ -5465,7 +5845,7 @@ func TestSetupBuildPod(t *testing.T) {
 									Name:       "proxy-svc-0-84",
 								},
 							},
-							Selector: map[string]string{"job.runner.gitlab.com/pod": "runner--project-0-concurrent-0"},
+							Selector: map[string]string{"job.runner.gitlab.com/pod": e.pod.Name},
 							Type:     api.ServiceTypeClusterIP,
 						},
 					},
@@ -5483,7 +5863,7 @@ func TestSetupBuildPod(t *testing.T) {
 									Name:       "proxy-svc-1-85",
 								},
 							},
-							Selector: map[string]string{"job.runner.gitlab.com/pod": "runner--project-0-concurrent-0"},
+							Selector: map[string]string{"job.runner.gitlab.com/pod": e.pod.Name},
 							Type:     api.ServiceTypeClusterIP,
 						},
 					},
@@ -5556,7 +5936,7 @@ func TestSetupBuildPod(t *testing.T) {
 			},
 			VerifyExecutorFn: func(t *testing.T, test setupBuildPodTestDef, e *executor) {
 				for _, service := range e.services {
-					assert.Equal(t, map[string]string{"job.runner.gitlab.com/pod": "runner--project-0-concurrent-0"}, service.Spec.Selector)
+					assert.Equal(t, map[string]string{"job.runner.gitlab.com/pod": e.pod.Name}, service.Spec.Selector)
 				}
 			},
 		},
@@ -6649,6 +7029,381 @@ func TestSetupBuildPod(t *testing.T) {
 				)
 			},
 		},
+		"default pod does not set HostUsers": {
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.Nil(
+					t,
+					pod.Spec.HostUsers,
+					"Pod HostUsers should be empty",
+				)
+			},
+		},
+		"configure to enable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsers: func(b bool) *bool { return &b }(true),
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.True(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure to disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsers: func(b bool) *bool { return &b }(false),
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"default config should not allow job to disable HostUsers": {
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "false", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.Nil(t, pod.Spec.HostUsers)
+			},
+		},
+		"default config should should not allow job to enable HostUsers": {
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "true", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.Nil(t, pod.Spec.HostUsers)
+			},
+		},
+		"configure to disable HostUsersOverwriteAllowed should not allow job to disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: false,
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "false", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.Nil(t, pod.Spec.HostUsers)
+			},
+		},
+		"configure to disable HostUsersOverwriteAllowed should not allow job to enable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: false,
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "true", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.Nil(t, pod.Spec.HostUsers)
+			},
+		},
+		"configure to enable HostUsersOverwriteAllowed should allow job to enable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: true,
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "true", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.True(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure to enable HostUsersOverwriteAllowed should allow job to disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: true,
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "false", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure to enable HostUsers and HostUsersOverwriteAllowed should allow job to disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: true,
+						HostUsers:                 func(b bool) *bool { return &b }(true),
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "false", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure to disable HostUsers and enable HostUsersOverwriteAllowed should allow job to enable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: true,
+						HostUsers:                 func(b bool) *bool { return &b }(false),
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "true", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.True(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on build container should disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						BuildContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on service containers should disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						ServiceContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on init container should disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						InitPermissionsContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on helper container should disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HelperContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on build container should disable HostUsers even when HostUsers is enabled": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsers: func(b bool) *bool { return &b }(true),
+						BuildContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on service containers should disable HostUsers even when HostUsers is enabled": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsers: func(b bool) *bool { return &b }(true),
+						ServiceContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on init container should disable HostUsers even when HostUsers is enabled": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsers: func(b bool) *bool { return &b }(true),
+						InitPermissionsContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on helper container should disable HostUsers even when HostUsers is enabled": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsers: func(b bool) *bool { return &b }(true),
+						HelperContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on build container should disable HostUsers even when HostUsers is enabled in job": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: true,
+						BuildContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "true", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on service containers should disable HostUsers even when HostUsers is enabled in job": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: true,
+						ServiceContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "true", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on init container should disable HostUsers even when HostUsers is enabled in job": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: true,
+						InitPermissionsContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "true", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"configure ProcMount Unmasked on helper container should disable HostUsers even when HostUsers is enabled in job": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsersOverwriteAllowed: true,
+						HelperContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							ProcMount: api.ProcMountType("unmasked"),
+						},
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_HOST_USERS", Value: "true", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"enable SuspendResume feature flag should disable HostUsers": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsers: nil,
+					},
+				},
+			},
+			PrepareFn: func(t *testing.T, sbptd setupBuildPodTestDef, e *executor) { markSuspendableFFOn(e) },
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
+		"enable SuspendResume feature flag should disable HostUsers even when HostUsers is enabled": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						HostUsers: func(b bool) *bool { return &b }(true),
+					},
+				},
+			},
+			PrepareFn: func(t *testing.T, sbptd setupBuildPodTestDef, e *executor) { markSuspendableFFOn(e) },
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.HostUsers)
+				assert.False(t, *pod.Spec.HostUsers)
+			},
+		},
 		"no runtimeClass when not specified": {
 			RunnerConfig: common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
@@ -6705,6 +7460,29 @@ func TestSetupBuildPod(t *testing.T) {
 			},
 			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
 				assert.Equal(t, "foobar", pod.Spec.SchedulerName)
+			},
+		},
+		"passes the resolved value of a feature flag set in the runner environment": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Environment: []string{featureflags.UseFastzip + "=true"},
+				},
+			},
+			// A job variable takes precedence over the runner environment.
+			Variables: []spec.Variable{
+				{Key: featureflags.UseFastzip, Value: "false", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotEmpty(t, pod.Spec.Containers)
+				require.Equal(t, buildContainerName, pod.Spec.Containers[0].Name)
+
+				var values []string
+				for _, env := range pod.Spec.Containers[0].Env {
+					if env.Name == featureflags.UseFastzip {
+						values = append(values, env.Value)
+					}
+				}
+				assert.Equal(t, []string{"false"}, values)
 			},
 		},
 		"add custom podSpec": {
@@ -6784,6 +7562,39 @@ containers:
 				assert.False(t, *pod.Spec.AutomountServiceAccountToken)
 			},
 		},
+		"uses default EnableServiceLinks for pod": {
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.Nil(
+					t,
+					pod.Spec.EnableServiceLinks,
+					"Pod EnableServiceLinks should be empty",
+				)
+			},
+		},
+		"configures to enable EnableServiceLinks for pod": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						EnableServiceLinks: func(b bool) *bool { return &b }(true),
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.True(t, *pod.Spec.EnableServiceLinks)
+			},
+		},
+		"configures to disable EnableServiceLinks for pod": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						EnableServiceLinks: func(b bool) *bool { return &b }(false),
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.False(t, *pod.Spec.EnableServiceLinks)
+			},
+		},
 		"creates PodDisruptionBudget when enabled": {
 			RunnerConfig: common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
@@ -6800,7 +7611,11 @@ containers:
 				require.NotNil(t, pdb.Spec.MinAvailable)
 				assert.Equal(t, int32(1), pdb.Spec.MinAvailable.IntVal)
 				assert.NotNil(t, pdb.Spec.Selector)
-				assert.Contains(t, pdb.Spec.Selector.MatchLabels, "job.runner.gitlab.com/pod")
+				assert.Equal(t,
+					map[string]string{"job.runner.gitlab.com/pod": strings.TrimSuffix(pdb.Name, "-pdb")},
+					pdb.Spec.Selector.MatchLabels,
+					"the PDB must select only its own pod",
+				)
 			},
 			VerifyExecutorFn: func(t *testing.T, test setupBuildPodTestDef, e *executor) {
 				require.NotNil(t, e.podDisruptionBudget)
@@ -6968,6 +7783,7 @@ func TestPodWatcherSetup(t *testing.T) {
 	fakeKubeClient := testclient.NewClientset()
 	mockPodWatcher := newMockPodWatcher(t)
 
+	var watcherLabels map[string]string
 	ex := newExecutor()
 	ex.getKubeConfig = func(conf *common.KubernetesConfig, overwrites *overwrites) (*restclient.Config, error) {
 		return nil, nil
@@ -6982,6 +7798,10 @@ func TestPodWatcherSetup(t *testing.T) {
 		assert.Equal(t, time.Millisecond*1234, c.maxSyncDuration)
 		assert.Subset(t, c.labels, podLabels)
 		assert.Contains(t, c.labels, "pod")
+		// The per-pod label changes when withPullRetry recreates the pod, so
+		// it must not narrow the watcher's selector.
+		assert.NotContains(t, c.labels, podSelectorLabelKey)
+		watcherLabels = c.labels
 		return mockPodWatcher
 	}
 
@@ -7001,12 +7821,114 @@ func TestPodWatcherSetup(t *testing.T) {
 	assert.NotNil(t, ex.featureChecker, "expected feature checker to be set")
 	assert.NotNil(t, ex.podWatcher, "expected pod watcher to be set")
 
-	mockPodWatcher.On("UpdatePodName", mock.AnythingOfType("string")).Once()
-	err = ex.setupBuildPod(ctx, nil)
-	assert.NoError(t, err, "setting up the  build pod")
+	// The second setup simulates withPullRetry recreating the pod.
+	mockPodWatcher.On("UpdatePodName", mock.AnythingOfType("string")).Twice()
+	var pods []*api.Pod
+	for range 2 {
+		require.NoError(t, ex.setupBuildPod(ctx, nil), "setting up the build pod")
+		pods = append(pods, ex.pod)
+	}
+
+	for _, pod := range pods {
+		assert.Subset(t, pod.Labels, watcherLabels, "the pod watcher must see every build pod")
+		assert.Equal(t, pod.Name, pod.Labels[podSelectorLabelKey])
+	}
+	assert.NotEqual(t, pods[0].Labels[podSelectorLabelKey], pods[1].Labels[podSelectorLabelKey])
 
 	mockPodWatcher.On("Stop").Once()
 	ex.Finish(nil)
+}
+
+func TestPodWatcherStartErrors(t *testing.T) {
+	tests := map[string]struct {
+		startErr        error
+		expectErr       bool
+		expectedWarning string
+	}{
+		"cache not synced": {
+			startErr:        fmt.Errorf("%w: *v1.Pod", watchers.ErrCacheNotSynced),
+			expectedWarning: "Pod watcher did not finish its initial sync within 1.234s",
+		},
+		"joined cache not synced": {
+			startErr:        errors.Join(fmt.Errorf("%w: *v1.Pod", watchers.ErrCacheNotSynced)),
+			expectedWarning: "Pod watcher did not finish its initial sync within 1.234s",
+		},
+		"other error": {
+			startErr:  errors.New("registering event handler: boom"),
+			expectErr: true,
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			build := &common.Build{
+				Job: spec.Job{},
+				Runner: &common.RunnerConfig{
+					RunnerSettings: common.RunnerSettings{
+						Kubernetes: &common.KubernetesConfig{
+							Image:                  "some-build-image",
+							Namespace:              "some-namespace",
+							RequestRetryBackoffMax: 1234,
+						},
+					},
+				},
+			}
+
+			fakeKubeClient := testclient.NewClientset()
+			mockPodWatcher := newMockPodWatcher(t)
+
+			ex := newExecutor()
+			ex.getKubeConfig = func(conf *common.KubernetesConfig, overwrites *overwrites) (*restclient.Config, error) {
+				return nil, nil
+			}
+			ex.newKubeClient = func(config *restclient.Config) (kubernetes.Interface, error) {
+				return fakeKubeClient, nil
+			}
+			ex.newPodWatcher = func(c podWatcherConfig) podWatcher {
+				return mockPodWatcher
+			}
+
+			mockPodWatcher.On("Start").Return(test.startErr).Once()
+
+			var (
+				mu  sync.Mutex
+				log bytes.Buffer
+			)
+			mockTrace := buildlogger.NewMockTrace(t)
+			mockTrace.EXPECT().IsStdout().Return(true).Once()
+			mockTrace.EXPECT().Write(mock.Anything).RunAndReturn(func(p []byte) (int, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return log.Write(p)
+			})
+
+			err := ex.Prepare(common.ExecutorPrepareOptions{
+				Context:     ctx,
+				Build:       build,
+				Config:      build.Runner,
+				BuildLogger: buildlogger.New(mockTrace, logrus.WithFields(logrus.Fields{}), buildlogger.Options{}),
+			})
+
+			if test.expectErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, test.startErr)
+				return
+			}
+
+			require.NoError(t, err, "preparing the executor")
+			assert.Same(t, mockPodWatcher, ex.podWatcher, "expected the pod watcher to be kept")
+
+			mu.Lock()
+			assert.Contains(t, log.String(), test.expectedWarning)
+			mu.Unlock()
+
+			mockPodWatcher.On("Stop").Once()
+			ex.Finish(nil)
+		})
+	}
 }
 
 func TestPodWatcherGracefulDegrade(t *testing.T) {
@@ -7199,6 +8121,198 @@ func getCommandExitStatus(exitCode int, script string) string {
 	return fmt.Sprintf(`{"command_exit_code": %v, "script": %q}`, exitCode, script)
 }
 
+func TestProcessLogsStopsSendingStatusWhenContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mockTrace := common.NewMockJobTrace(t)
+	mockTrace.On("IsStdout").Return(true).Maybe()
+	mockTrace.On("Write", mock.Anything).Return(0, nil).Maybe()
+
+	lineCh := make(chan string, 1)
+	lineCh <- getCommandExitStatus(0, "script")
+
+	mockLogProcessor := newMockLogProcessor(t)
+	mockLogProcessor.On("Process", mock.Anything).
+		Return((<-chan string)(lineCh), (<-chan error)(make(chan error))).
+		Once()
+
+	e := newExecutor()
+	e.BuildLogger = buildlogger.New(mockTrace, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
+	e.newLogProcessor = func() logProcessor {
+		return mockLogProcessor
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.processLogs(ctx)
+	}()
+
+	cancel()
+	close(lineCh)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		assert.Fail(t, "processLogs is still sending the exit status")
+	}
+}
+
+func TestRunInContainerStageStatus(t *testing.T) {
+	version, codec := testVersionAndCodec()
+
+	status := func(exitCode int, stage string) shells.StageCommandStatus {
+		script := "/scripts-1-2/" + stage
+		return shells.StageCommandStatus{CommandExitCode: &exitCode, Script: &script}
+	}
+	logProcessorExitCode := 2
+	errAttach := errors.New("unable to upgrade connection: The apiserver is shutting down, please try again later.")
+
+	tests := map[string]struct {
+		previousAttachErr error
+		statuses          []shells.StageCommandStatus
+		expectedExitCode  int
+	}{
+		"attach of the previous stage failed": {
+			previousAttachErr: errAttach,
+			statuses:          []shells.StageCommandStatus{status(0, "cleanup_file_variables")},
+		},
+		"previous stage was cancelled": {
+			statuses: []shells.StageCommandStatus{status(0, "cleanup_file_variables")},
+		},
+		"previous stage reports its exit status late": {
+			statuses: []shells.StageCommandStatus{status(143, "after_script"), status(0, "cleanup_file_variables")},
+		},
+		"stage exits with an error": {
+			statuses:         []shells.StageCommandStatus{status(3, "cleanup_file_variables")},
+			expectedExitCode: 3,
+		},
+		"log processor reports an error without a script": {
+			statuses:         []shells.StageCommandStatus{{CommandExitCode: &logProcessorExitCode}},
+			expectedExitCode: logProcessorExitCode,
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fakeClient := fake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: objBody(codec, execPod()), Header: map[string][]string{
+						common.ContentType: {"application/json"},
+					}}, nil
+				})
+
+				ex := NewMockRemoteExecutor(t)
+				attach := func() *MockRemoteExecutor_Execute_Call {
+					return ex.EXPECT().Execute(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				}
+				attach().Return(tt.previousAttachErr).Once()
+				attach().Return(nil).Once()
+
+				e := newExecutor()
+				e.BuildLogger = buildlogger.New(nil, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
+				e.pod = execPod()
+				e.kubeClient = testKubernetesClient(version, fakeClient)
+				e.remoteExecutor = ex
+
+				previousCtx, cancelPrevious := context.WithCancel(t.Context())
+				defer cancelPrevious()
+
+				previous := e.runInContainer(previousCtx, "after_script", "bar", []string{"sh"})
+				if tt.previousAttachErr != nil {
+					require.ErrorIs(t, <-previous, tt.previousAttachErr)
+				}
+				synctest.Wait()
+				cancelPrevious()
+				synctest.Wait()
+
+				select {
+				case err, ok := <-previous:
+					assert.Fail(t, "the stage that stopped waiting reported a result", "err=%v ok=%v", err, ok)
+				default:
+				}
+
+				stage := e.runInContainer(t.Context(), "cleanup_file_variables", "bar", []string{"sh"})
+				for _, s := range tt.statuses {
+					e.remoteProcessTerminated <- s
+				}
+
+				select {
+				case err := <-stage:
+					if tt.expectedExitCode == 0 {
+						assert.NoError(t, err)
+						return
+					}
+
+					var terminatedErr *commandTerminatedError
+					require.ErrorAs(t, err, &terminatedErr)
+					assert.Equal(t, tt.expectedExitCode, terminatedErr.exitCode)
+				case <-time.After(time.Minute):
+					assert.Fail(t, "the stage did not receive its exit status")
+				}
+			})
+		})
+	}
+}
+
+func TestRunInContainerCancelledStageDoesNotTakeNextStatus(t *testing.T) {
+	version, codec := testVersionAndCodec()
+
+	// Without the context check the select picks at random, and a single run passes half of the time.
+	for range 20 {
+		synctest.Test(t, func(t *testing.T) {
+			fakeClient := fake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: objBody(codec, execPod()), Header: map[string][]string{
+					common.ContentType: {"application/json"},
+				}}, nil
+			})
+
+			releasePreviousAttach := make(chan struct{})
+			ex := NewMockRemoteExecutor(t)
+			attach := func() *MockRemoteExecutor_Execute_Call {
+				return ex.EXPECT().Execute(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			}
+			attach().RunAndReturn(func(context.Context, string, *url.URL, *restclient.Config, io.Reader, io.Writer, io.Writer, bool) error {
+				<-releasePreviousAttach
+				return nil
+			}).Once()
+			attach().Return(nil).Once()
+
+			e := newExecutor()
+			e.BuildLogger = buildlogger.New(nil, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
+			e.pod = execPod()
+			e.kubeClient = testKubernetesClient(version, fakeClient)
+			e.remoteExecutor = ex
+
+			previousCtx, cancelPrevious := context.WithCancel(t.Context())
+			defer cancelPrevious()
+
+			_ = e.runInContainer(previousCtx, "after_script", "bar", []string{"sh"})
+			synctest.Wait()
+			cancelPrevious()
+
+			exitCode := 0
+			script := "/scripts-1-2/cleanup_file_variables"
+			go func() {
+				e.remoteProcessTerminated <- shells.StageCommandStatus{CommandExitCode: &exitCode, Script: &script}
+			}()
+			synctest.Wait()
+
+			close(releasePreviousAttach)
+			synctest.Wait()
+
+			stage := e.runInContainer(t.Context(), "cleanup_file_variables", "bar", []string{"sh"})
+			select {
+			case err := <-stage:
+				assert.NoError(t, err)
+			case <-time.After(time.Minute):
+				assert.Fail(t, "the cancelled stage received the exit status of the next stage")
+			}
+		})
+	}
+}
+
 func TestRunAttachCheckPodStatus(t *testing.T) {
 	version, codec := testVersionAndCodec()
 
@@ -7383,49 +8497,397 @@ func TestRunAttachCheckPodStatus(t *testing.T) {
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
 
-			i := 0
+				i := 0
+				fakeClient := fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					switch p, m := req.URL.Path, req.Method; {
+					case p == "/api/v1/namespaces/namespace/pods/pod" && m == http.MethodGet:
+						res := tt.responses[i]
+						i++
+						if i == len(tt.responses) {
+							cancel()
+						}
+
+						if res.response == nil {
+							return nil, res.err
+						}
+
+						res.response.Header = map[string][]string{
+							common.ContentType: {"application/json"},
+						}
+						if res.response.Body == nil {
+							res.response.Body = objBody(codec, execPod())
+						}
+
+						return res.response, nil
+					default:
+						return nil, fmt.Errorf("unexpected request")
+					}
+				})
+
+				client := testKubernetesClient(version, fakeClient)
+
+				e := newExecutor()
+				e.Config.Kubernetes = &common.KubernetesConfig{
+					PollInterval: 1,
+					PollTimeout:  2,
+				}
+				e.kubeClient = client
+				e.pod = &api.Pod{}
+				e.pod.Name = "pod"
+				e.pod.Namespace = "namespace"
+
+				tt.verifyErr(t, e.watchPodStatus(ctx, &podContainerStatusChecker{}))
+			})
+		})
+	}
+}
+
+func TestContainerOOMKilledExitCode(t *testing.T) {
+	terminated := func(reason string) api.ContainerState {
+		return api.ContainerState{Terminated: &api.ContainerStateTerminated{Reason: reason, ExitCode: 137}}
+	}
+
+	tests := map[string]struct {
+		pod           *api.Pod
+		containerName string
+		expected      bool
+	}{
+		"nil pod": {
+			pod:           nil,
+			containerName: helperContainerName,
+			expected:      false,
+		},
+		"no container statuses": {
+			pod:           &api.Pod{},
+			containerName: helperContainerName,
+			expected:      false,
+		},
+		"helper OOM-killed in current state": {
+			pod: &api.Pod{Status: api.PodStatus{ContainerStatuses: []api.ContainerStatus{
+				{Name: buildContainerName, State: api.ContainerState{Running: &api.ContainerStateRunning{}}},
+				{Name: helperContainerName, State: terminated(containerOOMKilledReason)},
+			}}},
+			containerName: helperContainerName,
+			expected:      true,
+		},
+		"helper OOM-killed in last termination state": {
+			pod: &api.Pod{Status: api.PodStatus{ContainerStatuses: []api.ContainerStatus{
+				{
+					Name:                 helperContainerName,
+					State:                api.ContainerState{Waiting: &api.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+					LastTerminationState: terminated(containerOOMKilledReason),
+				},
+			}}},
+			containerName: helperContainerName,
+			expected:      true,
+		},
+		"helper terminated for another reason": {
+			pod: &api.Pod{Status: api.PodStatus{ContainerStatuses: []api.ContainerStatus{
+				{Name: helperContainerName, State: terminated("Error")},
+			}}},
+			containerName: helperContainerName,
+			expected:      false,
+		},
+		"another container OOM-killed": {
+			pod: &api.Pod{Status: api.PodStatus{ContainerStatuses: []api.ContainerStatus{
+				{Name: buildContainerName, State: terminated(containerOOMKilledReason)},
+				{Name: helperContainerName, State: api.ContainerState{Running: &api.ContainerStateRunning{}}},
+			}}},
+			containerName: helperContainerName,
+			expected:      false,
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			exitCode, oomKilled := containerOOMKilledExitCode(tt.pod, tt.containerName)
+
+			assert.Equal(t, tt.expected, oomKilled)
+			if tt.expected {
+				assert.Equal(t, 137, exitCode)
+			} else {
+				assert.Zero(t, exitCode)
+			}
+		})
+	}
+}
+
+func TestContainerOOMKilledErrorMessage(t *testing.T) {
+	inner := errors.New(`unable to upgrade connection: container not found ("helper")`)
+
+	tests := map[string]struct {
+		containerName    string
+		expectedContains []string
+	}{
+		"helper": {
+			containerName: helperContainerName,
+			expectedContains: []string{
+				"helper container was OOM-killed (memory limit exceeded).",
+				containerMemoryDocsURL,
+				"Original error: " + inner.Error(),
+			},
+		},
+		"build": {
+			containerName: buildContainerName,
+			expectedContains: []string{
+				"build container was OOM-killed (memory limit exceeded).",
+				containerMemoryDocsURL,
+				"Original error: " + inner.Error(),
+			},
+		},
+		"service": {
+			containerName: "svc-0",
+			expectedContains: []string{
+				"svc-0 container was OOM-killed (memory limit exceeded).",
+				containerMemoryDocsURL,
+				"Original error: " + inner.Error(),
+			},
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			err := &containerOOMKilledError{containerName: tt.containerName, inner: inner}
+
+			for _, s := range tt.expectedContains {
+				assert.Contains(t, err.Error(), s)
+			}
+			assert.ErrorIs(t, err, inner)
+		})
+	}
+}
+
+func TestPodContainerErrorOOMKilledHint(t *testing.T) {
+	oom := &podContainerError{containerName: helperContainerName, exitCode: 137, reason: containerOOMKilledReason}
+	assert.Contains(t, oom.Error(), "Error in container helper: exit code: 137, reason: 'OOMKilled'")
+	assert.Contains(t, oom.Error(), containerMemoryDocsURL)
+
+	other := &podContainerError{containerName: helperContainerName, exitCode: 1, reason: "Error"}
+	assert.Equal(t, "Error in container helper: exit code: 1, reason: 'Error'", other.Error())
+}
+
+func TestClassifyOOMKilledError(t *testing.T) {
+	version, codec := testVersionAndCodec()
+
+	notFoundErr := errors.New(`unable to upgrade connection: container not found ("helper")`)
+	otherErr := errors.New("some other attach error")
+	exit137Err := exec.CodeExitError{Err: errors.New("command terminated with exit code 137"), Code: 137}
+	exit1Err := exec.CodeExitError{Err: errors.New("command terminated with exit code 1"), Code: 1}
+
+	podWithHelperState := func(state api.ContainerState) *api.Pod {
+		return &api.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "namespace"},
+			Status: api.PodStatus{
+				Phase: api.PodRunning,
+				ContainerStatuses: []api.ContainerStatus{
+					{Name: buildContainerName, State: api.ContainerState{Running: &api.ContainerStateRunning{}}},
+					{Name: helperContainerName, State: state},
+				},
+			},
+		}
+	}
+
+	tests := map[string]struct {
+		err           error
+		containerName string
+		pod           *api.Pod
+		getErr        error
+		expectPodGet  bool
+		verifyErr     func(t *testing.T, err error)
+	}{
+		"nil error is passed through": {
+			err:          nil,
+			expectPodGet: false,
+			verifyErr: func(t *testing.T, err error) {
+				assert.NoError(t, err)
+			},
+		},
+		"unrelated error is passed through without querying the pod": {
+			err:           otherErr,
+			containerName: helperContainerName,
+			expectPodGet:  false,
+			verifyErr: func(t *testing.T, err error) {
+				assert.Same(t, otherErr, err)
+			},
+		},
+		"container not found and helper OOM-killed": {
+			err:           notFoundErr,
+			containerName: helperContainerName,
+			pod: podWithHelperState(api.ContainerState{
+				Terminated: &api.ContainerStateTerminated{Reason: containerOOMKilledReason, ExitCode: 137},
+			}),
+			expectPodGet: true,
+			verifyErr: func(t *testing.T, err error) {
+				var oomErr *containerOOMKilledError
+				require.ErrorAs(t, err, &oomErr)
+				var buildErr *common.BuildError
+				require.ErrorAs(t, err, &buildErr)
+				assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+				assert.Equal(t, 137, buildErr.ExitCode)
+				assert.Equal(t, helperContainerName, oomErr.containerName)
+				assert.ErrorIs(t, err, notFoundErr)
+				assert.Contains(t, err.Error(), "helper container was OOM-killed")
+				assert.Contains(t, err.Error(), containerMemoryDocsURL)
+			},
+		},
+		"container not found but helper terminated for another reason": {
+			err:           notFoundErr,
+			containerName: helperContainerName,
+			pod: podWithHelperState(api.ContainerState{
+				Terminated: &api.ContainerStateTerminated{Reason: "Error", ExitCode: 1},
+			}),
+			expectPodGet: true,
+			verifyErr: func(t *testing.T, err error) {
+				assert.Same(t, notFoundErr, err)
+			},
+		},
+		"exit code 137 and helper OOM-killed": {
+			err:           exit137Err,
+			containerName: helperContainerName,
+			pod: podWithHelperState(api.ContainerState{
+				Terminated: &api.ContainerStateTerminated{Reason: containerOOMKilledReason, ExitCode: 137},
+			}),
+			expectPodGet: true,
+			verifyErr: func(t *testing.T, err error) {
+				var buildErr *common.BuildError
+				require.ErrorAs(t, err, &buildErr)
+				assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+				assert.Equal(t, 137, buildErr.ExitCode)
+
+				var oomErr *containerOOMKilledError
+				require.ErrorAs(t, err, &oomErr)
+				assert.Equal(t, helperContainerName, oomErr.containerName)
+
+				var exitErr exec.CodeExitError
+				require.ErrorAs(t, err, &exitErr)
+				assert.Equal(t, 137, exitErr.ExitStatus())
+			},
+		},
+		"exit code 137 but helper not OOM-killed": {
+			err:           exit137Err,
+			containerName: helperContainerName,
+			pod: podWithHelperState(api.ContainerState{
+				Terminated: &api.ContainerStateTerminated{Reason: "Error", ExitCode: 137},
+			}),
+			expectPodGet: true,
+			verifyErr: func(t *testing.T, err error) {
+				assert.Equal(t, exit137Err, err)
+			},
+		},
+		"exit code other than 137 is passed through without querying the pod": {
+			err:           exit1Err,
+			containerName: helperContainerName,
+			expectPodGet:  false,
+			verifyErr: func(t *testing.T, err error) {
+				assert.Equal(t, exit1Err, err)
+			},
+		},
+		"container not found but pod lookup fails": {
+			err:           notFoundErr,
+			containerName: helperContainerName,
+			getErr:        errors.New("api server unavailable"),
+			expectPodGet:  true,
+			verifyErr: func(t *testing.T, err error) {
+				assert.Same(t, notFoundErr, err)
+			},
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			podGetCalled := false
 			fakeClient := fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
 				switch p, m := req.URL.Path, req.Method; {
 				case p == "/api/v1/namespaces/namespace/pods/pod" && m == http.MethodGet:
-					res := tt.responses[i]
-					i++
-					if i == len(tt.responses) {
-						cancel()
+					podGetCalled = true
+					if tt.getErr != nil {
+						return nil, tt.getErr
 					}
-
-					if res.response == nil {
-						return nil, res.err
-					}
-
-					res.response.Header = map[string][]string{
-						common.ContentType: {"application/json"},
-					}
-					if res.response.Body == nil {
-						res.response.Body = objBody(codec, execPod())
-					}
-
-					return res.response, nil
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     map[string][]string{common.ContentType: {"application/json"}},
+						Body:       objBody(codec, tt.pod),
+					}, nil
 				default:
-					return nil, fmt.Errorf("unexpected request")
+					return nil, fmt.Errorf("unexpected request: %s %s", m, p)
 				}
 			})
 
-			client := testKubernetesClient(version, fakeClient)
-
 			e := newExecutor()
-			e.Config.Kubernetes = &common.KubernetesConfig{
-				PollInterval: 1,
-				PollTimeout:  2,
-			}
-			e.kubeClient = client
-			e.pod = &api.Pod{}
-			e.pod.Name = "pod"
-			e.pod.Namespace = "namespace"
+			e.Config.Kubernetes = &common.KubernetesConfig{}
+			e.kubeClient = testKubernetesClient(version, fakeClient)
+			e.pod = &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "namespace"}}
 
-			tt.verifyErr(t, e.watchPodStatus(ctx, &podContainerStatusChecker{}))
+			err := e.classifyOOMKilledError(t.Context(), tt.containerName, tt.err)
+
+			tt.verifyErr(t, err)
+			assert.Equal(t, tt.expectPodGet, podGetCalled)
+		})
+	}
+}
+
+func TestPodContainerBuildError(t *testing.T) {
+	oomErr := &podContainerError{containerName: helperContainerName, exitCode: 137, reason: containerOOMKilledReason}
+	otherContainerErr := &podContainerError{containerName: helperContainerName, exitCode: 1, reason: "Error"}
+	alreadyClassified := &common.BuildError{Inner: errors.New("classified"), FailureReason: common.ScriptFailure}
+	unrelated := errors.New("unrelated")
+
+	tests := map[string]struct {
+		err       error
+		verifyErr func(t *testing.T, err error)
+	}{
+		"OOM-killed container is a configuration error with its exit code": {
+			err: oomErr,
+			verifyErr: func(t *testing.T, err error) {
+				var buildErr *common.BuildError
+				require.ErrorAs(t, err, &buildErr)
+				assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+				assert.Equal(t, 137, buildErr.ExitCode)
+				assert.ErrorIs(t, err, oomErr)
+			},
+		},
+		"wrapped OOM-killed container is classified too": {
+			err: fmt.Errorf("pod status: %w", oomErr),
+			verifyErr: func(t *testing.T, err error) {
+				var buildErr *common.BuildError
+				require.ErrorAs(t, err, &buildErr)
+				assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+				assert.Equal(t, 137, buildErr.ExitCode)
+			},
+		},
+		"container terminated for another reason is returned as is": {
+			err: otherContainerErr,
+			verifyErr: func(t *testing.T, err error) {
+				assert.Same(t, otherContainerErr, err)
+			},
+		},
+		"already classified build error is returned as is": {
+			err: alreadyClassified,
+			verifyErr: func(t *testing.T, err error) {
+				assert.Same(t, alreadyClassified, err)
+			},
+		},
+		"unrelated error is returned as is": {
+			err: unrelated,
+			verifyErr: func(t *testing.T, err error) {
+				assert.Same(t, unrelated, err)
+			},
+		},
+		"nil error is returned as is": {
+			err: nil,
+			verifyErr: func(t *testing.T, err error) {
+				assert.NoError(t, err)
+			},
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			tt.verifyErr(t, podContainerBuildError(tt.err))
 		})
 	}
 }
@@ -9117,25 +10579,27 @@ func TestRetryLimits(t *testing.T) {
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
-			e := newExecutor()
-			e.Config.Kubernetes = &tt.config
+			synctest.Test(t, func(t *testing.T) {
+				e := newExecutor()
+				e.Config.Kubernetes = &tt.config
 
-			retryBackoffConfig := e.getRetryBackoffConfig()
+				retryBackoffConfig := e.getRetryBackoffConfig()
 
-			backoff := &backoff.Backoff{Min: retryBackoffConfig.min, Max: retryBackoffConfig.max}
+				backoff := &backoff.Backoff{Min: retryBackoffConfig.min, Max: retryBackoffConfig.max}
 
-			var counter int
-			var lastRetryBackoff time.Duration
+				var counter int
+				var lastRetryBackoff time.Duration
 
-			err := retry.WithFn(e, func() error {
-				counter++
-				lastRetryBackoff = backoff.Duration()
-				return tt.err
-			}).Run()
+				err := retry.WithFn(e, func() error {
+					counter++
+					lastRetryBackoff = backoff.Duration()
+					return tt.err
+				}).Run()
 
-			require.Equal(t, err, tt.err)
-			require.Equal(t, tt.expectedRetryCount, counter)
-			require.Equal(t, tt.expectedLastRetryBackoff, lastRetryBackoff)
+				require.Equal(t, err, tt.err)
+				require.Equal(t, tt.expectedRetryCount, counter)
+				require.Equal(t, tt.expectedLastRetryBackoff, lastRetryBackoff)
+			})
 		})
 	}
 }
@@ -10643,6 +12107,393 @@ func TestIsConflict(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tt.expected, isConflict(tt.err))
+		})
+	}
+}
+
+func TestPrepareOptions_ReservedContainerNames(t *testing.T) {
+	e := newTestExecutorWithKubeClient(t, &common.KubernetesConfig{Image: "alpine"})
+	e.Build.Job.Services = spec.Services{
+		{Name: "redis:7", Alias: "helper"},
+		{Name: "postgres:16", Alias: "init-build-uid-gid-collector"},
+		{Name: "memcached", Alias: "init-steps-bootstrap"},
+		{Name: "nginx", Alias: "web"},
+	}
+
+	e.prepareOptions(e.Build)
+
+	assert.ElementsMatch(t, []string{"svc-0", "svc-1", "svc-2", "web"}, e.options.getSortedServiceNames())
+}
+
+func TestHelperRegistryAuthMounts(t *testing.T) {
+	newE := func(t *testing.T, flag bool, services spec.Services) *executor {
+		e := newSuspendableContainerExecutor(t, "alpine")
+		e.Build.Job.SuspendOptions = spec.SuspendOptions{}
+		e.Build.Job.Services = services
+		e.Build.Job.Variables = spec.Variables{{Key: featureflags.KubernetesHealthCheckInspectImages, Value: strconv.FormatBool(flag)}}
+		e.Config.Kubernetes.ImagePullSecrets = []string{"registry-a", "registry-b"}
+		e.credentials = &api.Secret{ObjectMeta: metav1.ObjectMeta{Name: "job-credentials"}}
+		e.prepareOptions(e.Build)
+		return e
+	}
+	secretVolumes := func(e *executor) map[string]api.SecretVolumeSource {
+		out := map[string]api.SecretVolumeSource{}
+		for _, v := range e.getVolumes() {
+			if v.Secret != nil {
+				out[v.Name] = *v.Secret
+			}
+		}
+		return out
+	}
+	helperAuthMounts := func(t *testing.T, e *executor) []api.VolumeMount {
+		_, helper, err := e.createBuildAndHelperContainers()
+		require.NoError(t, err)
+		var mounts []api.VolumeMount
+		for _, m := range helper.VolumeMounts {
+			if strings.HasPrefix(m.Name, registryAuthVolumePrefix) {
+				assert.True(t, m.ReadOnly)
+				mounts = append(mounts, m)
+			}
+		}
+		return mounts
+	}
+
+	t.Run("flag off", func(t *testing.T) {
+		e := newE(t, false, spec.Services{{Name: "redis:7"}})
+		assert.Empty(t, e.inspectedServices())
+		assert.Empty(t, secretVolumes(e))
+		assert.Empty(t, helperAuthMounts(t, e))
+	})
+
+	t.Run("every service has an explicit port", func(t *testing.T) {
+		e := newE(t, true, spec.Services{
+			{Name: "redis:7", Variables: spec.Variables{{Key: "HEALTHCHECK_TCP_PORT", Value: "6379"}}},
+		})
+		assert.Empty(t, e.inspectedServices())
+		assert.Empty(t, secretVolumes(e))
+	})
+
+	t.Run("default mounts only the job's credentials", func(t *testing.T) {
+		e := newE(t, true, spec.Services{{Name: "redis:7"}, {Name: "nginx", Alias: "web"}})
+		assert.Equal(t, []string{"svc-0", "web"}, e.inspectedServices())
+
+		assert.Equal(t, map[string]api.SecretVolumeSource{
+			"registry-auth-0": {
+				SecretName: "job-credentials",
+				Items:      []api.KeyToPath{{Key: jobDockerConfigKey, Path: api.DockerConfigKey}},
+			},
+		}, secretVolumes(e))
+		mounts := helperAuthMounts(t, e)
+		require.Len(t, mounts, 1)
+		assert.Equal(t, registryAuthMountPath+"/0", mounts[0].MountPath)
+	})
+
+	t.Run("no credentials secret", func(t *testing.T) {
+		e := newE(t, true, spec.Services{{Name: "redis:7"}})
+		e.credentials = nil
+		assert.Empty(t, secretVolumes(e))
+		assert.Empty(t, helperAuthMounts(t, e))
+	})
+
+	t.Run("image_pull_secrets_readable_by_jobs mounts the pod's pull secrets", func(t *testing.T) {
+		e := newE(t, true, spec.Services{{Name: "redis:7"}})
+		e.Config.Kubernetes.ImagePullSecretsReadableByJobs = true
+
+		volumes := secretVolumes(e)
+		assert.Equal(t, map[string]string{
+			"registry-auth-0": "registry-a",
+			"registry-auth-1": "registry-b",
+			"registry-auth-2": "job-credentials",
+		}, map[string]string{
+			"registry-auth-0": volumes["registry-auth-0"].SecretName,
+			"registry-auth-1": volumes["registry-auth-1"].SecretName,
+			"registry-auth-2": volumes["registry-auth-2"].SecretName,
+		})
+		assert.Empty(t, volumes["registry-auth-2"].Items, "the full .dockercfg is mounted")
+		assert.Len(t, helperAuthMounts(t, e), 3)
+	})
+
+	t.Run("image_pull_secrets_readable_by_jobs with service account pull secrets", func(t *testing.T) {
+		e := newE(t, true, spec.Services{{Name: "redis:7"}})
+		e.Config.Kubernetes.ImagePullSecretsReadableByJobs = true
+		e.Config.Kubernetes.UseServiceAccountImagePullSecrets = true
+		assert.Equal(t, map[string]api.SecretVolumeSource{
+			"registry-auth-0": {SecretName: "job-credentials"},
+		}, secretVolumes(e), "service account secrets are unknown, the job's full credentials still apply")
+	})
+}
+
+func TestWaitForServicesArgs(t *testing.T) {
+	const digest = "sha256:1ff6c18fbef2045af6b9c16bf034cc421a29027b800e4f9b68ae9b1cb3e9ae07"
+	e := newTestExecutorWithKubeClient(t, &common.KubernetesConfig{Image: "alpine"})
+	e.Build.Job.Services = spec.Services{
+		{Name: "redis:7"},
+		{Name: "postgres:16", Variables: spec.Variables{{Key: "HEALTHCHECK_TCP_PORT", Value: "5432"}}},
+		{Name: "nginx", Alias: "web"},
+		{Name: "registry.example.com/memcached", Alias: "cache"},
+		{Name: "redis@" + digest, Alias: "pinned"},
+	}
+	e.Build.Job.Variables = spec.Variables{{Key: featureflags.KubernetesHealthCheckInspectImages, Value: "true"}}
+	e.prepareOptions(e.Build)
+	e.pod = &api.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "test-ns"},
+		Status: api.PodStatus{ContainerStatuses: []api.ContainerStatus{
+			{Name: "svc-0", ImageID: "docker.io/library/redis@" + digest},
+			{Name: "web", ImageID: digest},
+			{Name: "cache", ImageID: "docker.io/library/memcached@" + digest},
+			{Name: "pinned", ImageID: "docker.io/library/redis@" + digest},
+		}},
+	}
+	_, err := e.kubeClient.CoreV1().Pods("test-ns").Create(t.Context(), e.pod, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	explicitPorts, inspectServices := e.healthCheckTargets()
+	assert.Equal(t, map[string]string{"svc-1": "5432"}, explicitPorts)
+	assert.Equal(t, []string{"cache", "pinned", "svc-0", "web"}, inspectServices)
+
+	assert.Equal(t, map[string]string{
+		"svc-0":  "docker.io/library/redis:7@" + digest,
+		"web":    "nginx",
+		"cache":  "registry.example.com/memcached:latest@" + digest,
+		"pinned": "redis@" + digest,
+	}, e.serviceImageReferences(t.Context(), inspectServices))
+}
+
+func TestWaitForServicesRetriesImagePull(t *testing.T) {
+	build := &common.Build{
+		Job: spec.Job{
+			Services: spec.Services{
+				{Name: "postgres:16", Variables: spec.Variables{{Key: "HEALTHCHECK_TCP_PORT", Value: "5432"}}},
+			},
+		},
+		Runner: &common.RunnerConfig{
+			RunnerSettings: common.RunnerSettings{
+				Kubernetes: &common.KubernetesConfig{
+					Image:      "some-build-image",
+					Namespace:  "some-namespace",
+					PullPolicy: common.StringOrArray{common.PullPolicyAlways, common.PullPolicyAlways},
+				},
+			},
+		},
+	}
+
+	fakeKubeClient := testclient.NewClientset()
+	fakeKubeClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, kuberuntime.Object, error) {
+		return true, &api.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      action.(k8stesting.GetAction).GetName(),
+				Namespace: action.GetNamespace(),
+			},
+			Status: api.PodStatus{
+				Phase: api.PodPending,
+				ContainerStatuses: []api.ContainerStatus{{
+					Name:  buildContainerName,
+					Image: "some-build-image",
+					State: api.ContainerState{Waiting: &api.ContainerStateWaiting{
+						Reason:  "ErrImagePull",
+						Message: "read: connection reset by peer",
+					}},
+				}},
+			},
+		}, nil
+	})
+
+	mockPodWatcher := newMockPodWatcher(t)
+	mockPodWatcher.On("Start").Return(nil).Once()
+	mockPodWatcher.On("UpdatePodName", mock.AnythingOfType("string"))
+	mockPodWatcher.On("Stop").Once()
+
+	ex := newExecutor()
+	ex.getKubeConfig = func(*common.KubernetesConfig, *overwrites) (*restclient.Config, error) {
+		return nil, nil
+	}
+	ex.newKubeClient = func(*restclient.Config) (kubernetes.Interface, error) {
+		return fakeKubeClient, nil
+	}
+	ex.newPodWatcher = func(podWatcherConfig) podWatcher {
+		return mockPodWatcher
+	}
+
+	mockTrace := buildlogger.NewMockTrace(t)
+	mockTrace.EXPECT().IsStdout().Return(true).Maybe()
+	mockTrace.EXPECT().Write(mock.Anything).Return(0, nil).Maybe()
+
+	err := ex.Prepare(common.ExecutorPrepareOptions{
+		Context:     t.Context(),
+		Build:       build,
+		Config:      build.Runner,
+		BuildLogger: buildlogger.New(mockTrace, logrus.WithFields(logrus.Fields{}), buildlogger.Options{}),
+	})
+	ex.Finish(nil)
+
+	var pullErr *pull.ImagePullError
+	require.ErrorAs(t, err, &pullErr)
+	assert.Equal(t, buildContainerName, pullErr.Container)
+
+	var created, deleted int
+	for _, action := range fakeKubeClient.Actions() {
+		if action.GetResource().Resource != "pods" {
+			continue
+		}
+		switch action.GetVerb() {
+		case "create":
+			created++
+		case "delete":
+			deleted++
+		}
+	}
+	assert.Equal(t, 2, created, "one pod per entry in pull_policy")
+	assert.Equal(t, 1, deleted, "the first pod is deleted before the second attempt")
+}
+
+func TestValidateServiceHealthCheckPorts(t *testing.T) {
+	tests := map[string]struct {
+		port    string
+		wantErr bool
+	}{
+		"unset":        {port: ""},
+		"valid":        {port: "5432"},
+		"named port":   {port: "http"},
+		"out of range": {port: "70000", wantErr: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			e := &executor{options: &kubernetesOptions{Services: map[string]*spec.Image{
+				"svc-0": {Name: "postgres", Variables: spec.Variables{{Key: "HEALTHCHECK_TCP_PORT", Value: tt.port}}},
+			}}}
+			err := e.validateServiceHealthCheckPorts()
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "HEALTHCHECK_TCP_PORT")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestPodResourcesReference(t *testing.T) {
+	tests := map[string]struct {
+		overwrites *overwrites
+		expected   *api.ResourceRequirements
+	}{
+		"nil overwrites": {
+			overwrites: nil,
+			expected:   nil,
+		},
+		"empty pod limits and requests": {
+			overwrites: &overwrites{
+				podLimits:   api.ResourceList{},
+				podRequests: api.ResourceList{},
+			},
+			expected: nil,
+		},
+		"only pod limits set": {
+			overwrites: &overwrites{
+				podLimits:   mustCreateResourceList(t, "1.8", "5Gi", ""),
+				podRequests: api.ResourceList{},
+			},
+			expected: &api.ResourceRequirements{
+				Limits:   mustCreateResourceList(t, "1.8", "5Gi", ""),
+				Requests: api.ResourceList{},
+			},
+		},
+		"only pod requests set": {
+			overwrites: &overwrites{
+				podLimits:   api.ResourceList{},
+				podRequests: mustCreateResourceList(t, "1.5", "2Gi", ""),
+			},
+			expected: &api.ResourceRequirements{
+				Limits:   api.ResourceList{},
+				Requests: mustCreateResourceList(t, "1.5", "2Gi", ""),
+			},
+		},
+		"both pod limits and requests set": {
+			overwrites: &overwrites{
+				podLimits:   mustCreateResourceList(t, "2.0", "6Gi", ""),
+				podRequests: mustCreateResourceList(t, "1.0", "3Gi", ""),
+			},
+			expected: &api.ResourceRequirements{
+				Limits:   mustCreateResourceList(t, "2.0", "6Gi", ""),
+				Requests: mustCreateResourceList(t, "1.0", "3Gi", ""),
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			e := &executor{
+				configurationOverwrites: tt.overwrites,
+			}
+			assert.Equal(t, tt.expected, e.podResourcesReference())
+		})
+	}
+}
+
+func TestStageCancellationScriptKillsStageChildren(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the cancellation script reads /proc")
+	}
+
+	tests := map[string]struct {
+		hideChildrenFile bool
+	}{
+		"children file present": {},
+		// Simulates a kernel without CONFIG_PROC_CHILDREN.
+		// See: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39713
+		"children file missing": {hideChildrenFile: true},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			e := newExecutor()
+			e.ExecutorOptions.Shell.Shell = "bash"
+
+			// A unique stage name keeps the script from matching other processes on the host.
+			stage := fmt.Sprintf("cancel_test_%d", os.Getpid())
+			dir := t.TempDir()
+			pidFile := filepath.Join(dir, "pid")
+			script := filepath.Join(dir, e.scriptName(stage))
+			require.NoError(t, os.WriteFile(script, []byte("sleep 300 & echo $! > "+pidFile+"\nwait\n"), 0o600))
+
+			stageCmd := osexec.Command("sh", script)
+			require.NoError(t, stageCmd.Start())
+			exited := make(chan struct{})
+			go func() {
+				_ = stageCmd.Wait()
+				close(exited)
+			}()
+
+			var sleepPID int
+			require.Eventually(t, func() bool {
+				data, _ := os.ReadFile(pidFile)
+				sleepPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+				return sleepPID > 0
+			}, 10*time.Second, 50*time.Millisecond)
+			t.Cleanup(func() {
+				if p, err := os.FindProcess(sleepPID); err == nil {
+					_ = p.Kill()
+				}
+				_ = stageCmd.Process.Kill()
+			})
+
+			cancelCmd := osexec.Command("sh")
+			if tc.hideChildrenFile {
+				probe := fmt.Sprintf("mount -t tmpfs none /proc/%d/task", stageCmd.Process.Pid)
+				if err := osexec.Command("unshare", "--user", "--map-root-user", "--mount", "sh", "-c", probe).Run(); err != nil {
+					t.Skipf("cannot mount over /proc in an unprivileged namespace: %v", err)
+				}
+				mask := fmt.Sprintf("mount -t tmpfs none /proc/%d/task && exec sh", stageCmd.Process.Pid)
+				cancelCmd = osexec.Command("unshare", "--user", "--map-root-user", "--mount", "sh", "-c", mask)
+			}
+			cancelCmd.Stdin = strings.NewReader(e.stageCancellationScript(stage))
+			out, err := cancelCmd.CombinedOutput()
+			require.NoError(t, err, string(out))
+
+			select {
+			case <-exited:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the stage script's child was not terminated")
+			}
 		})
 	}
 }

@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: GitLab Runner Autoscaling
 ---
 
@@ -39,8 +39,11 @@ Docker and GitLab Runner supports, like Ubuntu, Debian, CentOS, or RHEL.
 1. Add the cloud provider credentials to the Runner Manager host machine.
 
 > [!note]
-> You can host the runner manager in a container.
-> For [GitLab-hosted runners](https://docs.gitlab.com/ci/runners/), the runner manager is hosted on a virtual machine instance.
+> You can host the runner manager in a container, including in a Kubernetes pod.
+> For [GitLab-hosted runners](https://docs.gitlab.com/ci/runners/), the runner manager is hosted in a Kubernetes pod.
+>
+> For the settings to check when you use the GitLab Runner Autoscaler in a container,
+> see [run the runner manager in a container](gitlab-runner-autoscaler.md#run-the-runner-manager-in-a-container).
 
 ### Example credentials configuration for GitLab Runner Docker Machine Autoscaling
 

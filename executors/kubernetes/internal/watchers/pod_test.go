@@ -5,8 +5,10 @@ package watchers
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -14,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -113,59 +116,80 @@ func TestPodWatcher(t *testing.T) {
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
 
-			fakeKubeClient, waitForWatchStart := newFakeKubeClientWithSyncedWatch("pods")
-			fakeLogger := newMockLogger(t)
+				fakeKubeClient, waitForWatchStart := newFakeKubeClientWithSyncedWatch("pods")
+				fakeLogger := newMockLogger(t)
 
-			podWatcher := NewPodWatcher(ctx, fakeLogger, fakeKubeClient, defaultNamespace, defaultLabels, 0)
-			podErrors := podWatcher.Errors()
+				podWatcher := NewPodWatcher(ctx, fakeLogger, fakeKubeClient, defaultNamespace, defaultLabels, 0)
+				podErrors := podWatcher.Errors()
 
-			err := podWatcher.Start()
-			assert.NoError(t, err, "starting pod watcher")
-			waitForWatchStart(t)
+				err := podWatcher.Start()
+				assert.NoError(t, err, "starting pod watcher")
+				waitForWatchStart(t)
 
-			factory := podWatcher.factory
+				factory := podWatcher.factory
 
-			// This is to mimic the case when we get some error where the executor retries and podWatcher.UpdatePodName should
-			// switch to the new pod name, and ignore any old one.
-			// Currently that is only happening for pull issues.
-			for try := range executorRetries {
-				expectedPodNameForThisTry := fmt.Sprintf("%s-%d", defaultName, try)
-				actualPodNameForThisTry := fmt.Sprintf("%s-%d", test.pod.GetName(), try)
+				// This is to mimic the case when we get some error where the executor retries and podWatcher.UpdatePodName should
+				// switch to the new pod name, and ignore any old one.
+				// Currently that is only happening for pull issues.
+				for try := range executorRetries {
+					expectedPodNameForThisTry := fmt.Sprintf("%s-%d", defaultName, try)
+					actualPodNameForThisTry := fmt.Sprintf("%s-%d", test.pod.GetName(), try)
 
-				testPod := withName(test.pod, actualPodNameForThisTry)
-				podWatcher.UpdatePodName(expectedPodNameForThisTry)
+					testPod := withName(test.pod, actualPodNameForThisTry)
+					podWatcher.UpdatePodName(expectedPodNameForThisTry)
 
-				_, err = fakeKubeClient.CoreV1().Pods(testPod.GetNamespace()).Create(ctx, testPod, metav1.CreateOptions{})
-				assert.NoError(t, err, "(try %d) creating pod")
+					_, err = fakeKubeClient.CoreV1().Pods(testPod.GetNamespace()).Create(ctx, testPod, metav1.CreateOptions{})
+					assert.NoError(t, err, "(try %d) creating pod")
 
-				if test.shouldDelete {
-					err := fakeKubeClient.CoreV1().Pods(testPod.GetNamespace()).Delete(ctx, testPod.GetName(), metav1.DeleteOptions{})
-					assert.NoError(t, err, "(try %d) deleting pod")
-				}
+					if test.shouldDelete {
+						err := fakeKubeClient.CoreV1().Pods(testPod.GetNamespace()).Delete(ctx, testPod.GetName(), metav1.DeleteOptions{})
+						assert.NoError(t, err, "(try %d) deleting pod")
+					}
 
-				podErr := waitForError(podErrors)
-				if test.expectedErrMsg == "" {
-					assert.NoError(t, podErr, "(try %d) not to receive an error from the pod watcher", try)
-				} else {
-					assert.ErrorContains(t, podErr, expectedPodNameForThisTry, "(try %d) expected the error to be for pod %q", try, expectedPodNameForThisTry)
-					assert.ErrorContains(t, podErr, test.expectedErrMsg, "(try %d) expected an error like %q from the pod watcher", try, test.expectedErrMsg)
-					if test.expectedFailureReason != "" {
-						var buildErr *common.BuildError
-						require.ErrorAs(t, podErr, &buildErr)
-						assert.Equal(t, test.expectedFailureReason, buildErr.FailureReason)
+					podErr := waitForError(podErrors)
+					if test.expectedErrMsg == "" {
+						assert.NoError(t, podErr, "(try %d) not to receive an error from the pod watcher", try)
+					} else {
+						assert.ErrorContains(t, podErr, expectedPodNameForThisTry, "(try %d) expected the error to be for pod %q", try, expectedPodNameForThisTry)
+						assert.ErrorContains(t, podErr, test.expectedErrMsg, "(try %d) expected an error like %q from the pod watcher", try, test.expectedErrMsg)
+						if test.expectedFailureReason != "" {
+							var buildErr *common.BuildError
+							require.ErrorAs(t, podErr, &buildErr)
+							assert.Equal(t, test.expectedFailureReason, buildErr.FailureReason)
+						}
 					}
 				}
-			}
 
-			podWatcher.Stop()
-			// We check the factory's context to see if it had actually been canceled and by that inferring that it has been shut
-			// down.
-			assert.Equal(t, context.Canceled, factory.ctx.Err(), "expected factory's context to be canceled")
+				podWatcher.Stop()
+				// We check the factory's context to see if it had actually been canceled and by that inferring that it has been shut
+				// down.
+				assert.Equal(t, context.Canceled, factory.ctx.Err(), "expected factory's context to be canceled")
+			})
 		})
 	}
+}
+
+func TestPodWatcherStartCacheNotSynced(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// The pod list blocks until the test is done, so the initial cache sync can never complete in time.
+	fakeKubeClient := fake.NewClientset()
+	fakeKubeClient.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		<-ctx.Done()
+		return true, nil, ctx.Err()
+	})
+
+	podWatcher := NewPodWatcher(ctx, newMockLogger(t), fakeKubeClient, defaultNamespace, defaultLabels, 50*time.Millisecond)
+	defer podWatcher.Stop()
+
+	err := podWatcher.Start()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrCacheNotSynced)
 }
 
 func TestPodWatcherNoConsumer(t *testing.T) {
@@ -201,6 +225,80 @@ func TestPodWatcherNoConsumer(t *testing.T) {
 	case <-logObserved:
 	case <-time.After(maxWaitTime):
 		assert.Fail(t, "expected issue to be logged", "expected log line to appear within %s", maxWaitTime)
+	}
+}
+
+func TestPodWatcherUpdatePodNameDropsBufferedError(t *testing.T) {
+	fakeLogger := newMockLogger(t)
+	fakeLogger.On("Debugln", `dropping the error of the previous pod: pod "first" failed`).Once()
+	podWatcher := NewPodWatcher(t.Context(), fakeLogger, fake.NewClientset(), defaultNamespace, defaultLabels, 0)
+
+	podWatcher.UpdatePodName("first")
+	podWatcher.emitError(fmt.Errorf("pod %q failed", "first"))
+
+	podWatcher.UpdatePodName("second")
+
+	select {
+	case err := <-podWatcher.Errors():
+		assert.Fail(t, "the error of the previous pod must be dropped", "got: %v", err)
+	default:
+	}
+}
+
+func TestPodWatcherDropsErrorOfRecoveredPod(t *testing.T) {
+	tests := map[string]struct {
+		update         *v1.Pod
+		expectedLog    string
+		expectedErrMsg string
+	}{
+		"second pull succeeded": {
+			update:      withContainerRunning(defaultPod()),
+			expectedLog: "dropping an error the pod recovered from",
+		},
+		"second pull failed": {
+			update:         withContainerWaiting(defaultPod(), "back-off", "ImagePullBackOff"),
+			expectedLog:    "pod error not consumed in time",
+			expectedErrMsg: "image pull failed: some-msg",
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				fakeKubeClient, waitForWatchStart := newFakeKubeClientWithSyncedWatch("pods")
+				fakeLogger := newMockLogger(t)
+				fakeLogger.On("Debugln", mock.MatchedBy(func(msg string) bool {
+					return strings.HasPrefix(msg, test.expectedLog)
+				})).Once()
+
+				podWatcher := NewPodWatcher(ctx, fakeLogger, fakeKubeClient, defaultNamespace, defaultLabels, 0)
+				require.NoError(t, podWatcher.Start(), "starting pod watcher")
+				defer podWatcher.Stop()
+				waitForWatchStart(t)
+				podWatcher.UpdatePodName(defaultName)
+
+				pods := fakeKubeClient.CoreV1().Pods(defaultNamespace)
+				_, err := pods.Create(ctx, withContainerWaiting(defaultPod(), "some-msg", "ErrImagePull"), metav1.CreateOptions{})
+				require.NoError(t, err, "creating pod")
+
+				// Nobody reads the errors while the executor waits for the pod to start.
+				time.Sleep(emitErrorTimeout * 100)
+
+				_, err = pods.Update(ctx, test.update, metav1.UpdateOptions{})
+				require.NoError(t, err, "updating pod")
+				time.Sleep(emitErrorTimeout * 100)
+
+				podErr := waitForError(podWatcher.Errors())
+				if test.expectedErrMsg == "" {
+					assert.NoError(t, podErr)
+					return
+				}
+				assert.ErrorContains(t, podErr, test.expectedErrMsg)
+			})
+		})
 	}
 }
 
@@ -341,6 +439,18 @@ func withContainerWaiting(pod *v1.Pod, msg, reason string) *v1.Pod {
 				Reason:  reason,
 				Message: msg,
 			},
+		},
+	})
+	return p
+}
+
+func withContainerRunning(pod *v1.Pod) *v1.Pod {
+	p := pod.DeepCopy()
+	p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, v1.ContainerStatus{
+		Name:  "some-container",
+		Ready: true,
+		State: v1.ContainerState{
+			Running: &v1.ContainerStateRunning{},
 		},
 	})
 	return p

@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: "Configuration de la mise à l'échelle automatique de l'exécuteur Docker Machine"
 ---
 
@@ -81,7 +81,7 @@ Si `IdleCount` est défini sur une valeur supérieure à `0`, des VM inactives s
 
 Pour limiter le nombre de machines virtuelles (VM) créées par l'exécuteur Docker Machine, utilisez le paramètre `limit` dans la section `[[runners]]` du fichier `config.toml`.
 
-Le paramètre `concurrent` **ne limite pas** le nombre de VM.
+Le paramètre `concurrent` ne limite pas le nombre de machines virtuelles.
 
 Un processus peut être configuré pour gérer plusieurs workers de runner. Pour plus d'informations, consultez [Configuration de base : un gestionnaire de runner, un runner](../fleet_scaling/_index.md#basic-configuration-one-runner-manager-one-runner).
 

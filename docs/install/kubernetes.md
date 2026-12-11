@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 description: Install GitLab Runner in Kubernetes using the GitLab Helm chart.
 title: GitLab Runner Helm chart
 ---
@@ -33,6 +33,9 @@ For GitLab Runner to run properly, you must set these values in your configurati
 - `gitlabUrl`: The full URL of the GitLab server (like `https://gitlab.example.com`) to register the runner against.
 - `rbac: { create: true }`: Create RBAC (role-based access control) rules for the GitLab Runner to create
   pods to run jobs in.
+  - By default, `rbac.rules` is empty, and the chart grants the runner service account all verbs on all
+    resources in the core API group. To grant only the permissions the runner needs, see
+    [limit the permissions the chart grants](kubernetes_helm_chart_configuration.md#limit-the-permissions-the-chart-grants).
   - If you want to use an existing `serviceAccount`, add your service account name in `rbac`:
 
     ```yaml
@@ -71,7 +74,6 @@ To install GitLab Runner from the Helm chart:
    helm repo add gitlab https://charts.gitlab.io
    ```
 
-1. If you use Helm 2, initialize Helm with `helm init`.
 1. Check which GitLab Runner versions you have access to:
 
    ```shell
@@ -88,10 +90,6 @@ To install GitLab Runner from the Helm chart:
    run this command, changing parameters as needed:
 
    ```shell
-   # For Helm 2
-   helm install --namespace <NAMESPACE> --name gitlab-runner -f <CONFIG_VALUES_FILE> gitlab/gitlab-runner
-
-   # For Helm 3
    helm install --namespace <NAMESPACE> gitlab-runner -f <CONFIG_VALUES_FILE> gitlab/gitlab-runner
    ```
 
@@ -105,13 +103,9 @@ To install GitLab Runner from the Helm chart:
 ### Check available GitLab Runner Helm chart versions
 
 Helm charts and GitLab Runner do not follow the same versioning. To see version mappings
-between the two, run the command for your version of Helm:
+between the two, run this command:
 
 ```shell
-# For Helm 2
-helm search -l gitlab/gitlab-runner
-
-# For Helm 3
 helm search repo -l gitlab/gitlab-runner
 ```
 
@@ -128,7 +122,30 @@ gitlab/gitlab-runner  0.61.2        16.8.0      GitLab Runner
 ...
 ```
 
+### Install GitLab Runner from an OCI registry
+
+Helm chart versions 0.92.2 and later are also available as Open Container Initiative (OCI) artifacts. Use this
+method as an alternative to adding the GitLab Helm repository.
+
+After you [configure GitLab Runner with the Helm chart](#configure-gitlab-runner-with-the-helm-chart) in your
+`values.yaml` file, run this command and change parameters as needed:
+
+```shell
+helm install --namespace <NAMESPACE> gitlab-runner \
+  oci://registry.gitlab.com/charts/charts.gitlab.io/release/gitlab-runner \
+  --version <RUNNER_HELM_CHART_VERSION> \
+  -f <CONFIG_VALUES_FILE>
+```
+
+- `<NAMESPACE>`: The Kubernetes namespace where you want to install GitLab Runner.
+- `<RUNNER_HELM_CHART_VERSION>`: The chart version to install. Use `0.92.2` or later.
+- `<CONFIG_VALUES_FILE>`: The path to values file containing your custom configuration.
+
 ## Upgrade GitLab Runner with the Helm chart
+
+> [!note]
+> Keep GitLab Runner on the same major and minor version as your GitLab instance, and install patch releases as they become available.
+> For more information, see [GitLab Runner versions](../_index.md#gitlab-runner-versions).
 
 Prerequisites:
 

@@ -13,7 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 	api "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kuberuntime "k8s.io/apimachinery/pkg/runtime"
 	testclient "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
@@ -155,6 +157,9 @@ func TestBuildStepsBootstrapInitContainer_PullPolicyKeyedByInitContainerName(t *
 // If any of the three keyed off a different name (the original bug used
 // helperContainerName read-side), the cursor would never advance and the
 // init container would be rebuilt with the first policy on every attempt.
+//
+// The retry loop's pod-watcher handover (issue #39817) is asserted here too,
+// since this is the only unit test that drives withPullRetry across attempts.
 func TestStepsBootstrapPullPolicy_CyclesAcrossRetries(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("UseNativeSteps returns false on Windows by design")
@@ -182,6 +187,29 @@ func TestStepsBootstrapPullPolicy_CyclesAcrossRetries(t *testing.T) {
 	require.NoError(t, err)
 	ex.pullManager = pm
 
+	// Regression guard for https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39817:
+	// every retry must stop the watcher tracking the failed pod before deleting
+	// it, or the deletion event is reported against the next attempt's pod.
+	failedPod := &api.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-steps-pod",
+			Namespace: "default",
+		},
+	}
+	fakeClient := testclient.NewClientset(failedPod)
+	ex.pod = failedPod
+	ex.kubeClient = fakeClient
+
+	mockPodWatcher := newMockPodWatcher(t)
+	var clearedWhilePodAlive []bool
+	mockPodWatcher.On("UpdatePodName", "").
+		Run(func(mock.Arguments) {
+			_, getErr := fakeClient.CoreV1().Pods("default").
+				Get(t.Context(), failedPod.Name, metav1.GetOptions{})
+			clearedWhilePodAlive = append(clearedWhilePodAlive, getErr == nil)
+		}).Twice()
+	ex.podWatcher = mockPodWatcher
+
 	var seen []api.PullPolicy
 	retryErr := ex.withPullRetry(t.Context(), func() error {
 		c, buildErr := ex.buildStepsBootstrapInitContainer()
@@ -203,6 +231,9 @@ func TestStepsBootstrapPullPolicy_CyclesAcrossRetries(t *testing.T) {
 		seen,
 		"each retry must read the next registered policy under %q",
 		stepsBootstrapInitContainerName)
+	assert.Equal(t, []bool{true, false}, clearedWhilePodAlive,
+		"the first retry must clear the watcher before deleting %q; by the "+
+			"second retry there is no pod left to delete", failedPod.Name)
 }
 
 // In Concrete mode the build container's Command must be the
@@ -353,6 +384,25 @@ func TestStepsPreparePodConfig_HasBuildAndServicesButNoHelper(t *testing.T) {
 	}
 }
 
+// The Concrete pod must carry the per-pod selector label, valued with its
+// own generated name, so the PDB and Service selectors match only this pod.
+func TestStepsPreparePodConfig_PodSelectorLabelIsPodName(t *testing.T) {
+	ex := newStepsTestExecutor(t)
+
+	opts := podConfigPrepareOpts{labels: map[string]string{"foo": "bar"}}
+	first, err := ex.stepsPreparePodConfig(opts)
+	require.NoError(t, err)
+	second, err := ex.stepsPreparePodConfig(opts)
+	require.NoError(t, err)
+
+	for _, pod := range []api.Pod{first, second} {
+		assert.Equal(t, "bar", pod.Labels["foo"])
+		assert.Equal(t, pod.Name, pod.Labels[podSelectorLabelKey])
+	}
+	assert.NotEqual(t, first.Labels[podSelectorLabelKey], second.Labels[podSelectorLabelKey])
+	assert.NotContains(t, opts.labels, podSelectorLabelKey, "the caller's labels must not be modified")
+}
+
 // The Concrete pod's InitContainers list must be exactly the opts
 // passed in — i.e., the single init-steps-bootstrap container — and
 // must not be augmented by init-permissions or init-logs.
@@ -367,6 +417,29 @@ func TestStepsPreparePodConfig_InitContainersFromOptsOnly(t *testing.T) {
 	names := containerNames(pod.Spec.InitContainers)
 	assert.Equal(t, []string{"init-steps-bootstrap"}, names,
 		"Concrete pod has exactly one init container: init-steps-bootstrap")
+}
+
+// stepsPreparePodConfig must propagate EnableServiceLinks from
+// s.Config.Kubernetes.EnableServiceLinks onto the Concrete pod's spec,
+// the same way preparePodConfig does for the non-steps pod builder.
+func TestStepsPreparePodConfig_EnableServiceLinks(t *testing.T) {
+	tests := map[string]*bool{
+		"unset by default":       nil,
+		"propagates true value":  func(b bool) *bool { return &b }(true),
+		"propagates false value": func(b bool) *bool { return &b }(false),
+	}
+
+	for name, value := range tests {
+		t.Run(name, func(t *testing.T) {
+			ex := newStepsTestExecutor(t)
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.EnableServiceLinks = value
+
+			pod, err := ex.stepsPreparePodConfig(podConfigPrepareOpts{})
+			require.NoError(t, err)
+
+			assert.Equal(t, value, pod.Spec.EnableServiceLinks)
+		})
+	}
 }
 
 // The Concrete pod's Volumes must always include the scripts emptyDir
@@ -445,6 +518,34 @@ func TestStepsPreparePodConfig_ServiceEnvUntouched(t *testing.T) {
 		"service container Env must be unchanged by Concrete pod assembly")
 }
 
+func TestStepsPreparePodConfig_PodResources(t *testing.T) {
+	t.Run("nil when no pod resources defined", func(t *testing.T) {
+		ex := newStepsTestExecutor(t)
+		ex.configurationOverwrites = &overwrites{
+			podLimits:   api.ResourceList{},
+			podRequests: api.ResourceList{},
+		}
+
+		pod, err := ex.stepsPreparePodConfig(podConfigPrepareOpts{})
+		require.NoError(t, err)
+		assert.Nil(t, pod.Spec.Resources, "pod.Spec.Resources must be nil when empty")
+	})
+
+	t.Run("set when pod resources defined", func(t *testing.T) {
+		ex := newStepsTestExecutor(t)
+		ex.configurationOverwrites = &overwrites{
+			podLimits:   mustCreateResourceList(t, "2.0", "4Gi", ""),
+			podRequests: mustCreateResourceList(t, "1.0", "2Gi", ""),
+		}
+
+		pod, err := ex.stepsPreparePodConfig(podConfigPrepareOpts{})
+		require.NoError(t, err)
+		require.NotNil(t, pod.Spec.Resources, "pod.Spec.Resources must not be nil when configured")
+		assert.Equal(t, mustCreateResourceList(t, "2.0", "4Gi", ""), pod.Spec.Resources.Limits)
+		assert.Equal(t, mustCreateResourceList(t, "1.0", "2Gi", ""), pod.Spec.Resources.Requests)
+	})
+}
+
 // stepsWaitForServices is the Concrete-owned service-health-check path. It
 // must short-circuit (no pod setup, no probe exec) when no service declares
 // a HEALTHCHECK_TCP_PORT, matching the legacy waitForServices early return.
@@ -457,6 +558,52 @@ func TestStepsWaitForServices_NoProbeWhenNoHealthCheckPort(t *testing.T) {
 
 	require.NoError(t, ex.stepsWaitForServices(t.Context()),
 		"with no HEALTHCHECK_TCP_PORT the Concrete probe must return nil early")
+}
+
+func TestStepsWaitForServices_RetriesImagePull(t *testing.T) {
+	ex, fakeClient := newStepsTestExecutorWithFakes(t)
+	ex.options.Services = map[string]*spec.Image{
+		"db": {
+			Name:      "postgres:15",
+			Variables: spec.Variables{{Key: "HEALTHCHECK_TCP_PORT", Value: "5432"}},
+		},
+	}
+	ex.pullManager = pull.NewPullManager(map[string][]api.PullPolicy{
+		buildContainerName: {api.PullAlways, api.PullAlways},
+	}, &ex.BuildLogger)
+
+	fakeClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, kuberuntime.Object, error) {
+		return true, &api.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      action.(k8stesting.GetAction).GetName(),
+				Namespace: action.GetNamespace(),
+			},
+			Status: api.PodStatus{
+				Phase: api.PodPending,
+				ContainerStatuses: []api.ContainerStatus{{
+					Name:  buildContainerName,
+					Image: ex.options.Image.Name,
+					State: api.ContainerState{Waiting: &api.ContainerStateWaiting{
+						Reason:  "ErrImagePull",
+						Message: "read: connection reset by peer",
+					}},
+				}},
+			},
+		}, nil
+	})
+
+	err := ex.stepsWaitForServices(t.Context())
+
+	var pullErr *pull.ImagePullError
+	require.ErrorAs(t, err, &pullErr)
+
+	var created int
+	for _, action := range fakeClient.Actions() {
+		if action.GetVerb() == "create" && action.GetResource().Resource == "pods" {
+			created++
+		}
+	}
+	assert.Equal(t, 2, created, "one pod per entry in pull_policy")
 }
 
 func containerNames(cs []api.Container) []string {

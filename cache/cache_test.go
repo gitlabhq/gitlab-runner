@@ -20,6 +20,7 @@ import (
 type cacheOperationTest struct {
 	key                string
 	configExists       bool
+	configType         string
 	adapterExists      bool
 	adapterCreateError error
 	adapterURL         PresignedURL
@@ -66,7 +67,7 @@ func prepareFakeConfig(tc cacheOperationTest) *cacheconfig.Config {
 		return nil
 	}
 
-	config := &cacheconfig.Config{}
+	config := &cacheconfig.Config{Type: tc.configType}
 	if tc.adapterExists {
 		config.Type = "test"
 	}
@@ -125,9 +126,18 @@ func TestCacheOperations(t *testing.T) {
 		"adapter-doesnt-exists": {
 			key:           "key",
 			configExists:  true,
+			configType:    "test",
 			adapterExists: false,
 			adapterURL:    PresignedURL{URL: exampleURL},
 			expectedURL:   nil,
+		},
+		"empty-cache-type": {
+			key:                "key",
+			configExists:       true,
+			adapterExists:      false,
+			adapterCreateError: fmt.Errorf("factory for cache adapter \"\" was not registered"),
+			expectedURL:        nil,
+			expectedOutput:     nil,
 		},
 		"adapter-error-on-factorization": {
 			key:                "key",

@@ -239,11 +239,11 @@ func InjectJobTokenFromEnv(t *testing.T, jobResponse *spec.Job, envVars ...strin
 		envVars = []string{"GITLAB_TEST_TOKEN", "CI_JOB_TOKEN", "OUTER_CI_JOB_TOKEN"}
 	}
 
-	var token string
+	var token, tokenVar string
 	for _, envVar := range envVars {
 		if tok, ok := os.LookupEnv(envVar); ok {
 			t.Log("using token from env var", envVar)
-			token = tok
+			token, tokenVar = tok, envVar
 			break
 		}
 	}
@@ -252,5 +252,11 @@ func InjectJobTokenFromEnv(t *testing.T, jobResponse *spec.Job, envVars ...strin
 	}
 
 	u := injectJobToken(t, jobResponse, token)
+	if jobURL := os.Getenv("OUTER_CI_JOB_URL"); tokenVar == "OUTER_CI_JOB_TOKEN" && jobURL != "" {
+		t.Logf(
+			"outer job %q in project %q, repository %s%s",
+			jobURL, os.Getenv("OUTER_CI_PROJECT_PATH"), u.Host, u.Path,
+		)
+	}
 	return token, u
 }

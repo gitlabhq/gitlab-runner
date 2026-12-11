@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 title: Configuring GitLab Runner on OpenShift
 ---
 
@@ -202,6 +202,7 @@ must use environment variables instead of configuration templates to modify the 
 | `runners.request_concurrency`    | `RUNNER_REQUEST_CONCURRENCY` | `1`           |
 | `runners.output_limit`           | `RUNNER_OUTPUT_LIMIT`        | `4096`        |
 | `kubernetes.runner.poll_timeout` | `KUBERNETES_POLL_TIMEOUT`    | `180`         |
+| `kubernetes.namespace`           | `KUBERNETES_NAMESPACE`       | The namespace of the `Runner` resource |
 
 ## Configure a custom TLS cert
 
@@ -527,7 +528,7 @@ Some jobs (for example, `buildah`) need the `SETFCAP` capability granted to run 
 
 1. Update your `config.toml` and add the `SETFCAP` capability under the `kubernetes` section:
 
-   ```yaml
+   ```toml
    [[runners]]
      [runners.kubernetes]
      [runners.kubernetes.pod_security_context]
@@ -548,7 +549,7 @@ Some jobs (for example, `buildah`) need the `SETFCAP` capability granted to run 
    oc patch runner my-runner --type merge -p '{"spec": {"config": "custom-config-toml"}}'
    ```
 
-For more information, see the [Red Hat documentation](https://access.redhat.com/solutions/7016013).
+For more information, see the [Red Hat documentation](https://access.redhat.com/kb/7016013).
 
 ### Register GitLab Runner by using a self-signed certificate
 
@@ -627,7 +628,7 @@ You cannot set both `patchFile` and `patch` in the same specification configurat
 
 ### Patching the runner pod template
 
-[Pod specification](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-template-v1/#PodTemplateSpec)
+[Pod specification](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-template-v1/#PodTemplateSpec)
 patching lets you customize how GitLab Runner is deployed by applying patches to the operator-generated Kubernetes deployment.
 Patches are applied to the pod template's specification (`deployment.spec.template.spec`).
 
@@ -643,7 +644,7 @@ You can control pod-level settings such as:
 
 ### Patching the runner deployment template
 
-[Deployment specification](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/deployment-v1/#Deployment)
+[Deployment specification](https://kubernetes.io/docs/reference/kubernetes-api/apps/deployment-v1/#Deployment)
 patching lets you customize how GitLab Runner is deployed by applying patches to the operator-generated Kubernetes deployment.
 Patches are applied to the deployment specification (`deployment.spec`).
 

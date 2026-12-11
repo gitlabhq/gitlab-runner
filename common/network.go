@@ -96,6 +96,13 @@ const (
 	// falls through to UnknownFailure.
 	RunnerInterrupted spec.JobFailureReason = "runner_interrupted"
 
+	// RuntimeEnvironmentUnavailable indicates that a job resuming a suspended
+	// environment found it gone: expired past the runner's TTL, released, or
+	// lost. It tells the orchestrator that the environment cannot be resumed.
+	// GitLab instances that do not support it get RunnerSystemFailure, which is
+	// how failed resumes were reported before.
+	RuntimeEnvironmentUnavailable spec.JobFailureReason = "runtime_environment_unavailable"
+
 	// When defining new job failure reasons, consider if its meaning is
 	// extracted from the scope of already existing one. If yes - update
 	// the failureReasonsCompatibilityMap variable below.
@@ -117,6 +124,7 @@ var (
 		ConfigurationError,
 		RunnerExternalDependencyFailure,
 		RunnerInterrupted,
+		RuntimeEnvironmentUnavailable,
 		JobCanceled,
 	}
 
@@ -129,6 +137,7 @@ var (
 		ImagePullFailure:                RunnerSystemFailure,
 		ConfigurationError:              ScriptFailure,
 		RunnerExternalDependencyFailure: RunnerSystemFailure,
+		RuntimeEnvironmentUnavailable:   RunnerSystemFailure,
 	}
 
 	// A small list of failure reasons that are supported by all
@@ -164,6 +173,7 @@ const (
 	UploadFailed
 	UploadServiceUnavailable
 	UploadRedirected
+	UploadConflict
 )
 
 const (
@@ -206,6 +216,7 @@ type FeaturesInfo struct {
 	NativeStepsIntegration  bool `json:"native_steps_integration"`
 	TwoPhaseJobCommit       bool `json:"two_phase_job_commit"`
 	JobInputs               bool `json:"job_inputs"`
+	JobScopedRunnerToken    bool `json:"job_scoped_runner_token"`
 
 	// NativeStepsViaConcreteOnly marks executors that run native steps solely
 	// through the concrete whole-job path, so a native-steps job without
@@ -317,15 +328,28 @@ type JobTraceOutput struct {
 }
 
 type JobCredentials struct {
-	ID          int64  `long:"id" env:"CI_JOB_ID" description:"The build ID to download and upload artifacts for"`
+	ID int64 `long:"id" env:"CI_JOB_ID" description:"The build ID to download and upload artifacts for"`
+	// JobURL is used only for logging and is populated by the runner from the job
+	// response. It deliberately has no long/env/description tags: those would expose it
+	// as a CLI flag of the artifact and cache helper commands, which don't need it.
+	JobURL      string
 	Token       string `long:"token" env:"CI_JOB_TOKEN" required:"true" description:"Build token"`
 	URL         string `long:"url" env:"CI_SERVER_URL" required:"true" description:"GitLab CI URL"`
 	TLSCAFile   string `long:"tls-ca-file" env:"CI_SERVER_TLS_CA_FILE" description:"File containing the certificates to verify the peer when using HTTPS"`
 	TLSCertFile string `long:"tls-cert-file" env:"CI_SERVER_TLS_CERT_FILE" description:"File containing certificate for TLS client auth with runner when using HTTPS"`
 	TLSKeyFile  string `long:"tls-key-file" env:"CI_SERVER_TLS_KEY_FILE" description:"File containing private key for TLS client auth with runner when using HTTPS"`
+	AllowHTTP2  *bool  `long:"allow-http2" env:"RUNNER_ALLOW_HTTP2" description:"Enable or disable HTTP/2 for GitLab API requests. Disabled by default."`
+
+	// JobScopedRunnerToken authenticates only job update and trace calls. Like JobURL,
+	// it has no long/env tags, so the helper commands can't take it.
+	JobScopedRunnerToken string
 }
 
 func (j *JobCredentials) GetURL() string {
+	return j.URL
+}
+
+func (j *JobCredentials) GetAPIURL() string {
 	return j.URL
 }
 
@@ -341,6 +365,10 @@ func (j *JobCredentials) GetTLSKeyFile() string {
 	return j.TLSKeyFile
 }
 
+func (j *JobCredentials) GetAllowHTTP2() *bool {
+	return j.AllowHTTP2
+}
+
 func (j *JobCredentials) GetToken() string {
 	return j.Token
 }
@@ -353,6 +381,14 @@ type UpdateJobInfo struct {
 	ExitCode              int
 	RuntimeEnvironmentKey string
 }
+
+// Schemes the router client can dial for a Job Router address.
+const (
+	JobRouterSchemeGRPC  = "grpc"
+	JobRouterSchemeGRPCS = "grpcs"
+	JobRouterSchemeWS    = "ws"
+	JobRouterSchemeWSS   = "wss"
+)
 
 type RouterDiscovery struct {
 	ServerURL string       `json:"server_url"`

@@ -9,13 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jpillora/backoff"
@@ -33,7 +31,7 @@ type PushOpts struct {
 	DryRun      bool     // DryRun enables dry-run mode (no actual commands executed).
 }
 
-func Push(ctx context.Context, opts PushOpts) error {
+func Push(opts PushOpts) error {
 	if err := validateInputs(opts.PkgType, opts.Branch); err != nil {
 		return err
 	}
@@ -75,28 +73,21 @@ func Push(ctx context.Context, opts PushOpts) error {
 	}
 
 	var p pusher
-	base := basePusher{dryrun: opts.DryRun, run: sh.Run, exec: sh.Exec, branch: opts.Branch, concurrency: opts.Concurrency}
+	base := basePusher{dryrun: opts.DryRun, exec: sh.Exec, branch: opts.Branch, concurrency: opts.Concurrency}
 	switch opts.PkgType {
 	case deb:
-		dp := &debPusher{basePusher: base}
-		if !opts.DryRun {
-			if dp.api, err = newAPIClientFromCLIConfig(); err != nil {
-				return err
-			}
-		}
-		p = dp
+		p = &debPusher{basePusher: base}
 	case rpm:
 		p = &rpmPusher{basePusher: base, archs: opts.Archs}
 	}
-	return p.Push(ctx, releases, packages)
+	return p.Push(releases, packages)
 }
 
 type (
-	shRun  = func(string, ...string) error
 	shExec = func(map[string]string, io.Writer, io.Writer, string, ...string) (bool, error)
 
 	pusher interface {
-		Push(ctx context.Context, releases, pkgFiles []string) error
+		Push([]string, []string) error
 	}
 
 	basePusher struct {
@@ -104,14 +95,12 @@ type (
 		branch      string
 		concurrency int
 
-		// testing hooks
+		// testing hook
 		exec shExec
-		run  shRun
 	}
 
 	debPusher struct {
 		basePusher
-		api contentAPI
 	}
 	rpmPusher struct {
 		basePusher
@@ -119,25 +108,54 @@ type (
 	}
 )
 
-func (p *basePusher) runPulpCmd(args ...string) error {
-	slog.Info("executing", "cmd", "pulp", "args", args)
-	if p.dryrun {
-		return nil
-	}
-	return p.run("pulp", args...)
-}
-
+// pulpRetryErrors matches stderr output of pulp commands that failed for a reason worth retrying.
 var pulpRetryErrors = []*regexp.Regexp{
-	regexp.MustCompile(`Artifact with sha256 checksum of '.*' already exists`),
+	// Two concurrent uploads of the same file race to create the artifact. The loser fails with this
+	// and succeeds on retry: the Pulp task then finds the artifact by its sha256 and reuses it. Pulp checks
+	// sha256, sha384 and sha512 for uniqueness, so the error can name any of them.
+	regexp.MustCompile(`Artifact with sha(256|384|512) checksum of '.*' already exists`),
+	// pulp.gitlab.com sits behind Cloudflare, which renders 5xx responses from the origin as an HTML
+	// error page carrying the status code.
+	regexp.MustCompile(`Error reference number: 5\d\d`),
+	regexp.MustCompile(`(?i)bad gateway|gateway time-?out|service unavailable|internal server error`),
+	// A Pulp task fails like this when the worker running it dies, for example when it runs out of memory.
+	regexp.MustCompile(`Worker has gone missing`),
+	// Connection-level failures between the pulp CLI and the API.
+	regexp.MustCompile(`(?i)connection (reset|aborted|refused)|remote end closed connection|read timed out|max retries exceeded`),
 }
 
-func (p *basePusher) retryPulpCmd(args []string, out io.Writer) error {
+// retryPulpCmd runs a pulp command, retrying it on transient failures. Once the command succeeds its
+// stdout is written to out. Waiting for a retry is abandoned when ctx is cancelled, which happens
+// when another upload of the same push has already failed for good.
+func (p *basePusher) retryPulpCmd(ctx context.Context, args []string, out io.Writer) error {
 	slog.Info("executing", "cmd", "pulp", "args", args)
 	if p.dryrun {
 		return nil
 	}
 
-	return newRetryCommand("pulp", args, pulpRetryErrors, out, p.exec).run()
+	return newRetryCommand("pulp", args, pulpRetryErrors, out, p.exec).run(ctx)
+}
+
+// newPool returns a pool that stops starting uploads as soon as one of them has failed for good.
+// All uploads of a push go to the same Pulp instance, so once one has exhausted its retries the
+// others will not fare any better, and failing right away turns hours of doomed uploads into
+// minutes. Uploads already in flight run to completion, since the pulp CLI is not interruptible.
+func (p *basePusher) newPool(ctx context.Context) *pool.ContextPool {
+	return pool.New().
+		WithMaxGoroutines(p.concurrency).
+		WithErrors().
+		WithContext(ctx).
+		WithCancelOnError()
+}
+
+// runUnlessAborted skips fn, described by what, when the push has already been aborted by a
+// failed upload.
+func runUnlessAborted(ctx context.Context, what string, fn func() error) error {
+	if ctx.Err() != nil {
+		slog.Warn("skipping, an earlier upload failed for good", "skipped", what)
+		return nil
+	}
+	return fn()
 }
 
 func (p *basePusher) execCmd(out io.Writer, cmd string, args ...string) error {
@@ -149,232 +167,94 @@ func (p *basePusher) execCmd(out io.Writer, cmd string, args ...string) error {
 	return err
 }
 
-// contentAPI is the part of the Pulp REST API used for deb content units pulp-cli cannot create.
-type contentAPI interface {
-	createContent(ctx context.Context, path string, body any) (string, error)
-	findContent(ctx context.Context, path string, query map[string]string) (string, error)
-}
-
-const (
-	debComponent                = "main"
-	debReleaseArchitecturesPath = "/pulp/api/v3/content/deb/release_architectures/"
-	debPackageReleaseCompsPath  = "/pulp/api/v3/content/deb/package_release_components/"
-)
-
-type debPackage struct {
-	PulpHref     string `json:"pulp_href"`
-	Architecture string `json:"architecture"`
-}
-
 // For deb packages, the pulp repo is configured such that:
-//   - There's a single repo per distribution (e.g. runner-unstable-ubuntu), handling all releases for that distribution.
-//   - A package is visible in a release when the repo contains a package_release_component unit linking
-//     the package to the release's component, plus a release_architecture unit for the package's arch.
-//   - Every new repository version triggers a publish of the whole repo, which is the expensive part.
-//
-// So each file is uploaded once, the link units are created without touching the repo, and everything
-// is added to the repo in a single modify call, giving one version and one publish per repo.
-func (p *debPusher) Push(ctx context.Context, releases, pkgFiles []string) error {
+//   - The arch will be auto-detected, so does not need to be specified.
+//   - There's a single repo per distribution, handling all releases for that distribution.
+//   - Every package must be uploaded once per distro/release/arch. Each upload creates a new
+//     repository version, which by itself takes seconds.
+//   - Publishing takes minutes and grows with the repo, so it is done once per repository after
+//     all uploads, unless the repository still autopublishes every version.
+//   - There's no special handling of the gitlab-runner-helper-images package; its arch is "all".
+func (p *debPusher) Push(releases, pkgFiles []string) error {
 	slog.Debug("Will push the following packages to pulp", "packages", pkgFiles, "releases", releases)
-
-	packages, err := p.uploadPackages(pkgFiles)
-	if err != nil {
+	ctx := context.Background()
+	pool := p.newPool(ctx)
+	for _, release := range releases {
+		for _, pkgFile := range pkgFiles {
+			pool.Go(func(ctx context.Context) error {
+				return runUnlessAborted(ctx, "upload of "+pkgFile+" to "+release, func() error {
+					return p.retryPulpCmd(ctx, p.pushArgs(release, pkgFile), io.Discard)
+				})
+			})
+		}
+	}
+	if err := pool.Wait(); err != nil {
 		return err
 	}
 
-	byRepo := map[string][]string{}
-	for _, release := range releases {
-		repo := p.pulpRepo(release)
-		byRepo[repo] = append(byRepo[repo], release)
-	}
-
-	for _, repo := range slices.Sorted(maps.Keys(byRepo)) {
-		if err := p.pushToRepo(ctx, repo, byRepo[repo], packages); err != nil {
-			return fmt.Errorf("pushing to repo %s: %w", repo, err)
+	for _, repo := range p.pulpRepos(releases) {
+		if err := p.publish(ctx, repo); err != nil {
+			return fmt.Errorf("publishing repo %s: %w", repo, err)
 		}
 	}
 	return nil
 }
 
-func (p *debPusher) uploadPackages(pkgFiles []string) ([]debPackage, error) {
-	var mu sync.Mutex
-	packages := make([]debPackage, 0, len(pkgFiles))
-
-	pool := pool.New().WithMaxGoroutines(p.concurrency).WithErrors()
-	for _, pkgFile := range pkgFiles {
-		pool.Go(func() error {
-			pkg, err := p.upload(pkgFile)
-			if err != nil {
-				return fmt.Errorf("uploading %s: %w", pkgFile, err)
-			}
-			mu.Lock()
-			packages = append(packages, pkg)
-			mu.Unlock()
-			return nil
-		})
-	}
-	if err := pool.Wait(); err != nil {
-		return nil, err
-	}
-
-	slices.SortFunc(packages, func(a, b debPackage) int { return strings.Compare(a.PulpHref, b.PulpHref) })
-	return packages, nil
-}
-
-func (p *debPusher) upload(pkgFile string) (debPackage, error) {
-	args := []string{deb, "content", "upload", "--file", pkgFile, "--chunk-size", "10MB"}
-	if p.dryrun {
-		slog.Info("executing", "cmd", "pulp", "args", args)
-		return debPackage{PulpHref: "dry-run:" + pkgFile, Architecture: "dry-run"}, nil
-	}
-
-	out := bytes.Buffer{}
-	if err := p.retryPulpCmd(args, &out); err != nil {
-		return debPackage{}, err
-	}
-
-	pkg := debPackage{}
-	if err := json.NewDecoder(&out).Decode(&pkg); err != nil {
-		return debPackage{}, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-	if pkg.PulpHref == "" || pkg.Architecture == "" {
-		return debPackage{}, fmt.Errorf("package upload response missing pulp_href or architecture: %+v", pkg)
-	}
-	return pkg, nil
-}
-
-// pushToRepo links every package to every release of the repo, then adds all units in one modify.
-func (p *debPusher) pushToRepo(ctx context.Context, repo string, releases []string, packages []debPackage) error {
-	archs := lo.Uniq(lo.Map(packages, func(pkg debPackage, _ int) string { return pkg.Architecture }))
-	slices.Sort(archs)
-
-	hrefs := lo.Map(packages, func(pkg debPackage, _ int) string { return pkg.PulpHref })
-	var mu sync.Mutex
-
-	pool := pool.New().WithMaxGoroutines(p.concurrency).WithErrors()
-	for _, release := range releases {
-		codename := strings.Split(release, "/")[1]
-		pool.Go(func() error {
-			units, err := p.linkRelease(ctx, codename, archs, packages)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			hrefs = append(hrefs, units...)
-			mu.Unlock()
-			return nil
-		})
-	}
-	if err := pool.Wait(); err != nil {
-		return err
-	}
-
-	return p.modify(repo, hrefs)
-}
-
-// linkRelease creates the units that make the packages part of a release: the release component,
-// one release architecture per arch, and one package/release-component link per package.
-func (p *debPusher) linkRelease(ctx context.Context, codename string, archs []string, packages []debPackage) ([]string, error) {
-	componentHref, err := p.createReleaseComponent(codename)
-	if err != nil {
-		return nil, err
-	}
-	units := []string{componentHref}
-
-	for _, arch := range archs {
-		href, err := p.createContent(ctx, debReleaseArchitecturesPath, map[string]string{
-			"distribution": codename,
-			"architecture": arch,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("creating release architecture %s/%s: %w", codename, arch, err)
-		}
-		units = append(units, href)
-	}
-
-	for _, pkg := range packages {
-		href, err := p.findOrCreateContent(ctx, debPackageReleaseCompsPath, map[string]string{
-			"package":           pkg.PulpHref,
-			"release_component": componentHref,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("linking %s to %s: %w", pkg.PulpHref, codename, err)
-		}
-		units = append(units, href)
-	}
-	return units, nil
-}
-
-// Pulp creates a new package_release_component on every POST, unlike release_component and
-// release_architecture which return the existing unit, so look it up first to keep retries idempotent.
-func (p *debPusher) findOrCreateContent(ctx context.Context, path string, body map[string]string) (string, error) {
-	if !p.dryrun {
-		href, err := p.api.findContent(ctx, path, body)
-		if err != nil {
-			return "", err
-		}
-		if href != "" {
-			return href, nil
-		}
-	}
-	return p.createContent(ctx, path, body)
-}
-
-func (p *debPusher) createReleaseComponent(codename string) (string, error) {
-	args := []string{deb, "content", "-t", "release_component", "create", "--distribution", codename, "--component", debComponent}
-	if p.dryrun {
-		slog.Info("executing", "cmd", "pulp", "args", args)
-		return "dry-run:release_component/" + codename, nil
-	}
-
-	out := bytes.Buffer{}
-	if err := p.execCmd(&out, "pulp", args...); err != nil {
-		return "", fmt.Errorf("creating release component for %s: %w", codename, err)
-	}
-
-	unit := contentUnit{}
-	if err := json.NewDecoder(&out).Decode(&unit); err != nil {
-		return "", fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-	if unit.PulpHref == "" {
-		return "", fmt.Errorf("release component response had empty 'pulp_href'")
-	}
-	return unit.PulpHref, nil
-}
-
-func (p *debPusher) createContent(ctx context.Context, path string, body map[string]string) (string, error) {
-	if p.dryrun {
-		slog.Info("creating pulp content", "path", path, "body", body)
-		return "dry-run:" + path, nil
-	}
-	return p.api.createContent(ctx, path, body)
-}
-
-func (p *debPusher) modify(repo string, hrefs []string) error {
-	slices.Sort(hrefs)
-	content, err := json.Marshal(lo.Map(hrefs, func(href string, _ int) contentUnit { return contentUnit{PulpHref: href} }))
-	if err != nil {
-		return err
-	}
-
-	f, err := os.CreateTemp("", "pulp-add-content-*.json")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err := f.Write(content); err != nil {
-		return errors.Join(err, f.Close())
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	slog.Info("adding content to repository", "repository", repo, "units", len(hrefs))
-	return p.runPulpCmd(deb, "repository", "content", "modify", "--repository", repo, "--add-content", "@"+f.Name())
-}
-
 func (p *debPusher) pulpRepo(release string) string {
 	return "runner-" + p.branch + "-" + strings.Split(release, "/")[0]
+}
+
+// pulpRepos returns the distinct repositories the releases live in, in a stable order.
+func (p *debPusher) pulpRepos(releases []string) []string {
+	repos := lo.Uniq(lo.Map(releases, func(release string, _ int) string { return p.pulpRepo(release) }))
+	slices.Sort(repos)
+	return repos
+}
+
+func (p *debPusher) pushArgs(release, pkg string) []string {
+	return []string{
+		deb, "content", "upload", "--file", pkg,
+		"--distribution", strings.Split(release, "/")[1],
+		"--component", "main",
+		"--repository", p.pulpRepo(release),
+		"--chunk-size", "10MB",
+	}
+}
+
+// publish creates one publication of the repository's latest version, which makes everything
+// uploaded by this push visible at once. A repository that still autopublishes every new version
+// is left alone: it has published already, and the CI user may not hold the publication
+// permission yet. Once autopublish is turned off on the Pulp side this takes over without any
+// further change here.
+func (p *debPusher) publish(ctx context.Context, repo string) error {
+	autopublish, err := p.autopublishes(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if autopublish {
+		slog.Info("repository autopublishes every version, not creating a publication", "repository", repo)
+		return nil
+	}
+	return p.retryPulpCmd(ctx, []string{deb, "publication", "create", "--repository", repo}, io.Discard)
+}
+
+func (p *debPusher) autopublishes(ctx context.Context, repo string) (bool, error) {
+	if p.dryrun {
+		return false, nil
+	}
+
+	out := bytes.Buffer{}
+	if err := p.retryPulpCmd(ctx, []string{deb, "repository", "show", "--name", repo}, &out); err != nil {
+		return false, err
+	}
+
+	var result struct {
+		Autopublish bool `json:"autopublish"`
+	}
+	if err := json.NewDecoder(&out).Decode(&result); err != nil {
+		return false, fmt.Errorf("failed to unmarshal repository %s: %w", repo, err)
+	}
+	return result.Autopublish, nil
 }
 
 const (
@@ -388,22 +268,24 @@ const (
 // * We can upload a package/file once, (to any repo), then link it to all the other relevant repos.
 // * All packages/files are handled this way, including the gitlab-runner-helper-images package.
 // * The only difference is that this same file is linked to repos for all archs.
-func (p *rpmPusher) Push(_ context.Context, releases, pkgFiles []string) error {
+func (p *rpmPusher) Push(releases, pkgFiles []string) error {
 	slog.Debug("Will push the following packages to pulp", "packages", pkgFiles, "releases", releases)
-	pool := pool.New().WithMaxGoroutines(p.concurrency).WithErrors()
+	pool := p.newPool(context.Background())
 	for _, pkgFile := range pkgFiles {
-		pool.Go(func() error {
-			pkgInfo, err := p.getRPMInfo(pkgFile)
-			if err != nil {
-				return fmt.Errorf("failed to get rpm package info from file %s: %w", pkgFile, err)
-			}
-			// for runner packages we only specify one arch, corresponding to the package's arch.
-			archs := []string{pkgInfo.arch}
-			if pkgInfo.name == helperImagePkg {
-				// for the helper images package we specify all the archs.
-				archs = p.archs
-			}
-			return p.pushPackage(pkgFile, pkgInfo, releases, archs)
+		pool.Go(func(ctx context.Context) error {
+			return runUnlessAborted(ctx, "push of "+pkgFile, func() error {
+				pkgInfo, err := p.getRPMInfo(pkgFile)
+				if err != nil {
+					return fmt.Errorf("failed to get rpm package info from file %s: %w", pkgFile, err)
+				}
+				// for runner packages we only specify one arch, corresponding to the package's arch.
+				archs := []string{pkgInfo.arch}
+				if pkgInfo.name == helperImagePkg {
+					// for the helper images package we specify all the archs.
+					archs = p.archs
+				}
+				return p.pushPackage(ctx, pkgFile, pkgInfo, releases, archs)
+			})
 		})
 	}
 
@@ -432,7 +314,7 @@ func (p *rpmPusher) linkArgs(repo, href string) []string {
 }
 
 // Push the specific package file to all the specified releases and architectures
-func (p *rpmPusher) pushPackage(pkgFile string, pkgInfo rpmInfo, releases, archs []string) error {
+func (p *rpmPusher) pushPackage(ctx context.Context, pkgFile string, pkgInfo rpmInfo, releases, archs []string) error {
 	archs = lo.Map(archs, func(a string, _ int) string {
 		return p.normalizeArch(a)
 	})
@@ -440,7 +322,7 @@ func (p *rpmPusher) pushPackage(pkgFile string, pkgInfo rpmInfo, releases, archs
 	// push the package to the fist release/arch
 	repo := p.pulpRepo(releases[0], archs[0])
 	slog.Debug("Pushing", "package", pkgFile, "release", releases[0], "arch", archs[0], "version", pkgInfo.version)
-	href, err := p.doPush(pkgFile, repo)
+	href, err := p.doPush(ctx, pkgFile, repo)
 	if err != nil {
 		return fmt.Errorf("failed to push file %s to repo %s: %w", pkgFile, repo, err)
 	}
@@ -450,9 +332,11 @@ func (p *rpmPusher) pushPackage(pkgFile string, pkgInfo rpmInfo, releases, archs
 	// link the package to all other relevant releases/archs
 	for _, release := range releases {
 		for _, arch := range archs {
-			slog.Debug("Linking", "package", pkgFile, "release", release, "arch", arch, "version", pkgInfo.version)
 			repo := p.pulpRepo(release, arch)
-			err = errors.Join(err, p.runPulpCmd(p.linkArgs(repo, href)...))
+			err = errors.Join(err, runUnlessAborted(ctx, "link of "+pkgFile+" to "+repo, func() error {
+				slog.Debug("Linking", "package", pkgFile, "release", release, "arch", arch, "version", pkgInfo.version)
+				return p.retryPulpCmd(ctx, p.linkArgs(repo, href), io.Discard)
+			}))
 		}
 	}
 	return err
@@ -462,11 +346,11 @@ type repoPushResult struct {
 	PulpHref string `json:"pulp_href,omitempty"`
 }
 
-func (p *rpmPusher) doPush(pkgFile, repo string) (string, error) {
+func (p *rpmPusher) doPush(ctx context.Context, pkgFile, repo string) (string, error) {
 	args := p.pushArgs(pkgFile, repo)
 
 	out := bytes.Buffer{}
-	if err := p.retryPulpCmd(args, &out); err != nil {
+	if err := p.retryPulpCmd(ctx, args, &out); err != nil {
 		return "", err
 	}
 
@@ -566,8 +450,10 @@ func newRetryCommand(cmd string, args []string, retryableErrs []*regexp.Regexp, 
 		cmd:  cmd,
 		args: args,
 		backoff: backoff.Backoff{
-			Min: time.Second,
-			Max: 5 * time.Second,
+			Min:    15 * time.Second,
+			Max:    2 * time.Minute,
+			Factor: 2,
+			Jitter: true,
 		},
 		out:           out,
 		retryableErrs: retryableErrs,
@@ -575,9 +461,22 @@ func newRetryCommand(cmd string, args []string, retryableErrs []*regexp.Regexp, 
 	}
 }
 
-func (c *retryCommand) run() error {
-	for i := range 5 {
-		slog.Info("attempting to run command", "attempt", i+1, "command", c.cmd, "args", c.args)
+const maxAttempts = 5
+
+func (c *retryCommand) run(ctx context.Context) error {
+	var lastStderr string
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			delay := c.backoff.Duration()
+			slog.Warn("command failed with a retryable error, waiting before retrying", "delay", delay, "attempt", attempt-1, "command", c.cmd, "args", c.args)
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("execution of command (%s %s) abandoned after attempt %d: %w", c.cmd, c.args, attempt-1, ctx.Err())
+			case <-time.After(delay):
+			}
+		}
+
+		slog.Info("attempting to run command", "attempt", attempt, "command", c.cmd, "args", c.args)
 
 		outBuf, errBuf := bytes.Buffer{}, bytes.Buffer{}
 		stdout := io.MultiWriter(&outBuf, os.Stdout)
@@ -589,14 +488,13 @@ func (c *retryCommand) run() error {
 			_, _ = io.Copy(c.out, &outBuf)
 			return nil
 		}
-		if c.isRetryable(errBuf.String()) {
-			time.Sleep(c.backoff.Duration())
-			continue
+		lastStderr = errBuf.String()
+		if !c.isRetryable(lastStderr) {
+			return fmt.Errorf("execution of command (%s %s) failed: %s", c.cmd, c.args, lastStderr)
 		}
-		return fmt.Errorf("execution of command (%s %s) failed: %s", c.cmd, c.args, errBuf.String())
 	}
 
-	return fmt.Errorf("execution of command (%s %s) failed after 5 retries ", c.cmd, c.args)
+	return fmt.Errorf("execution of command (%s %s) failed after %d attempts: %s", c.cmd, c.args, maxAttempts, lastStderr)
 }
 
 func (c *retryCommand) isRetryable(stderr string) bool {

@@ -1,7 +1,7 @@
 ---
 stage: Verify
 group: Runner Core
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments>
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see <https://handbook.gitlab.com/handbook/marketing/product-and-technical-marketing/technical-writing/#assignments>
 description: Prometheus metrics.
 title: Monitor GitLab Runner usage
 ---
@@ -56,11 +56,16 @@ To find a full list of all available metrics, `curl` the metrics endpoint after 
 ```shell
 $ curl -s "http://localhost:9252/metrics" | grep -E "# HELP"
 
-# HELP gitlab_runner_api_request_statuses_total The total number of api requests, partitioned by runner, endpoint and status.
+# HELP gitlab_runner_api_request_attempts_total The total number of HTTP attempts made by GitLab Runner while completing API requests, including retried attempts, partitioned by runner, runner_name, system_id, endpoint, status and method. Attempts that got no HTTP response have status="error".
+# HELP gitlab_runner_api_request_statuses_total The total number of API requests made by GitLab Runner, partitioned by runner, runner_name, system_id, endpoint, status and method.
 # HELP gitlab_runner_autoscaling_idle_target The number of available machines the autoscaler aims to keep after applying IdleScaleFactor and IdleCountMin.
 # HELP gitlab_runner_autoscaling_machine_creation_duration_seconds Histogram of machine creation time.
+# HELP gitlab_runner_autoscaling_machine_creation_phase_duration_seconds Histogram of machine creation time for each Docker Machine phase.
 # HELP gitlab_runner_autoscaling_machine_states The current number of machines per state in this provider.
 # HELP gitlab_runner_autoscaling_max_growth_rate The maximum number of machines that can be in the creation state at once (0 = unlimited).
+# HELP gitlab_runner_autoscaling_warmup 1 while the runner is in warm-up, 0 otherwise.
+# HELP gitlab_runner_autoscaling_warmup_ready_seconds Seconds from the start of warm-up until the pool reached the ready threshold. Absent until it does.
+# HELP gitlab_runner_autoscaling_warmup_timed_out 1 if warm-up ended before the pool reached the ready threshold, 0 otherwise.
 # HELP gitlab_runner_concurrent The current value of concurrent setting
 # HELP gitlab_runner_errors_total The number of caught errors.
 # HELP gitlab_runner_limit The current value of limit setting
@@ -76,11 +81,44 @@ For a list of available metrics that do not include Go-specific processes, see [
 ## `pprof` HTTP endpoints
 
 The internal state of the GitLab Runner process through metrics is valuable,
-but in some cases you must examine the Running process in real time.
-That's why we've introduced the `pprof` HTTP endpoints.
+but in some cases you must examine the running process in real time.
 
-`pprof` endpoints are available through an embedded HTTP server on `/debug/pprof/`
-path.
+The `pprof` endpoints are available at `/debug/pprof/` on the same HTTP server as the `/metrics`
+endpoint. To turn them on, [configure the metrics HTTP server](#configuration-of-the-metrics-http-server).
+
+> [!warning]
+> The `pprof` endpoints have no authentication. Anyone who can reach the metrics server can read
+> the runner's command line and collect profiles, which use CPU while they run.
+> Do not expose the metrics server outside a trusted network.
+
+The following endpoints are available:
+
+| Endpoint                    | Description |
+|-----------------------------|-------------|
+| `/debug/pprof/`             | Lists the available profiles and the number of entries in each profile. |
+| `/debug/pprof/allocs`       | A sampling of all past memory allocations. |
+| `/debug/pprof/block`        | Stack traces that led to blocking on synchronization primitives. |
+| `/debug/pprof/cmdline`      | The command line of the GitLab Runner process. |
+| `/debug/pprof/goroutine`    | Stack traces of all current goroutines. |
+| `/debug/pprof/heap`         | A sampling of memory allocations of live objects. |
+| `/debug/pprof/mutex`        | Stack traces of goroutines that hold contended locks. |
+| `/debug/pprof/profile`      | CPU profile. Set the duration with the `seconds` query parameter. Default is 30 seconds. |
+| `/debug/pprof/symbol`       | Maps program counters to function names. |
+| `/debug/pprof/threadcreate` | Stack traces that led to the creation of new operating system threads. |
+| `/debug/pprof/trace`        | Execution trace of the GitLab Runner process. Set the duration with the `seconds` query parameter. Default is 1 second. |
+
+GitLab Runner does not turn on block or mutex profiling, so the `block` and `mutex` profiles are empty.
+
+For the `allocs`, `block`, `goroutine`, `heap`, `mutex`, and `threadcreate` profiles,
+add `?debug=1` to the URL to get the profile as text instead of the binary format.
+For `goroutine`, use `?debug=2` to get full stack traces, which helps when the runner stops responding.
+
+For example, if Go is installed, to collect a 30-second CPU profile from a runner that listens on
+`localhost:9252` and open it in the `pprof` tool, run:
+
+```shell
+go tool pprof "http://localhost:9252/debug/pprof/profile?seconds=30"
+```
 
 You can read more about using `pprof` in its [documentation](https://pkg.go.dev/net/http/pprof).
 
@@ -192,23 +230,23 @@ spec:
   token: gitlab-runner-secret
   buildImage: alpine
   podSpec:
-    name: "metrics-config"
-    patch: |
-      {
-        "containers": [
-          {
-            "name": "runner",
-            "ports": [
-              {
-                "name": "metrics",
-                "containerPort": 9252,
-                "protocol": "TCP"
-              }
-            ]
-          }
-        ]
-      }
-    patchType: "strategic"
+    - name: "metrics-config"
+      patch: |
+        {
+          "containers": [
+            {
+              "name": "runner",
+              "ports": [
+                {
+                  "name": "metrics",
+                  "containerPort": 9252,
+                  "protocol": "TCP"
+                }
+              ]
+            }
+          ]
+        }
+      patchType: "strategic"
 ```
 
 This configuration:
@@ -278,7 +316,7 @@ The relabel configuration:
 The following is an example metrics with runner identification:
 
 ```prometheus
-gitlab_runner_concurrent{runner_name="my-gitlab-runner"} 10
+gitlab_runner_concurrent{runner_name="my-gitlab-runner",system_id="s_c2d3e4f5g6h7"} 10
 gitlab_runner_jobs_running_total{runner_name="my-gitlab-runner"} 3
 ```
 
@@ -333,7 +371,7 @@ scrape_configs:
 This configuration adds runner identification to your metrics:
 
 ```prometheus
-gitlab_runner_concurrent{runner_name="production-runner-1"} 10
+gitlab_runner_concurrent{runner_name="production-runner-1",system_id="s_a1b2c3d4e5f6"} 10
 gitlab_runner_jobs_running_total{runner_name="staging-runner-1"} 3
 ```
 
@@ -359,7 +397,7 @@ For a complete list of available metrics, see [Available metrics](#available-met
 When you configure the metrics collection for GitLab Runners managed by the GitLab Runner Operator:
 
 - Use Kubernetes `NetworkPolicies` to restrict access to authorized monitoring systems.
-- Consider using `mutal` TLS encryption for metric scraping in production environments.
+- Consider using `mutual` TLS encryption for metric scraping in production environments.
 
 ### Troubleshooting Operator managed GitLab Runner monitoring
 

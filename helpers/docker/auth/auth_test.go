@@ -5,8 +5,10 @@ package auth
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -240,7 +242,7 @@ func TestGetConfigForImage(t *testing.T) {
 
 				expectedResult := &RegistryInfo{
 					Path:       "registry2.domain.tld:5005",
-					Source:     configSourceNameUserVariable,
+					Source:     configSourceNameUserVariableHelper,
 					AuthConfig: authConfig,
 				}
 				assert.NoError(t, err)
@@ -248,7 +250,7 @@ func TestGetConfigForImage(t *testing.T) {
 				assert.Empty(t, logger.warningLogs)
 
 				logger.ExpectLogs(t, [][]any{
-					{`Loaded Docker credentials, source = "$DOCKER_AUTH_CONFIG", hostnames = [registry2.domain.tld:5005], error = <nil>`},
+					{`Loaded Docker credentials, source = "$DOCKER_AUTH_CONFIG credential helper", hostnames = [registry2.domain.tld:5005], error = <nil>`},
 				})
 			},
 		},
@@ -261,7 +263,7 @@ func TestGetConfigForImage(t *testing.T) {
 				authConfig.ServerAddress = "registry2.domain.tld:5005/image/name:version"
 				expectedResult := &RegistryInfo{
 					Path:       "registry2.domain.tld:5005/image/name",
-					Source:     configSourceNameUserVariable,
+					Source:     configSourceNameUserVariableHelper,
 					AuthConfig: authConfig,
 				}
 				assert.NoError(t, err)
@@ -269,7 +271,7 @@ func TestGetConfigForImage(t *testing.T) {
 				assert.Empty(t, logger.warningLogs)
 
 				logger.ExpectLogs(t, [][]any{
-					{`Loaded Docker credentials, source = "$DOCKER_AUTH_CONFIG", hostnames = [registry2.domain.tld:5005/image/name], error = <nil>`},
+					{`Loaded Docker credentials, source = "$DOCKER_AUTH_CONFIG credential helper", hostnames = [registry2.domain.tld:5005/image/name], error = <nil>`},
 				})
 			},
 		},
@@ -400,7 +402,7 @@ func TestGetConfigForImage(t *testing.T) {
 				authConfig.ServerAddress = "registry2.domain.tld:5005"
 				expectedResult := &RegistryInfo{
 					Path:       "registry2.domain.tld:5005",
-					Source:     configSourceNameUserVariable,
+					Source:     configSourceNameUserVariableHelper,
 					AuthConfig: authConfig,
 				}
 				assert.NoError(t, err)
@@ -408,7 +410,7 @@ func TestGetConfigForImage(t *testing.T) {
 				assert.Empty(t, logger.warningLogs)
 
 				logger.ExpectLogs(t, [][]any{
-					{`Loaded Docker credentials, source = "$DOCKER_AUTH_CONFIG", hostnames = [registry2.domain.tld:5005], error = <nil>`},
+					{`Loaded Docker credentials, source = "$DOCKER_AUTH_CONFIG credential helper", hostnames = [registry2.domain.tld:5005], error = <nil>`},
 				})
 			},
 		},
@@ -506,7 +508,7 @@ func TestGetConfigForImage(t *testing.T) {
 			checks: func(t *testing.T, result *RegistryInfo, err error, homeDir string, logger *fakeLogger) {
 				expectedResult := &RegistryInfo{
 					Path:   "registry2.domain.tld:5005",
-					Source: configSourceNameUserVariable,
+					Source: configSourceNameUserVariableHelper,
 					AuthConfig: types.AuthConfig{
 						Username:      "pinned_user_1",
 						Password:      "pinned_password_1",
@@ -635,7 +637,7 @@ func TestGetConfigForImage(t *testing.T) {
 			checks: func(t *testing.T, result *RegistryInfo, err error, homeDir string, logger *fakeLogger) {
 				expectedResult := &RegistryInfo{
 					Path:   "registry2.domain.tld:5005",
-					Source: configSourceNameUserVariable,
+					Source: configSourceNameUserVariableHelper,
 					AuthConfig: types.AuthConfig{
 						IdentityToken: "script_token_1",
 						ServerAddress: "registry2.domain.tld:5005",
@@ -760,6 +762,9 @@ func TestValidateAllowedHelpers(t *testing.T) {
 		"invalid glob":        {allowlist: map[string][]string{"ecr-login": {"registry[.example.com"}}, expectErrorSub: "invalid registry pattern"},
 		"empty pattern":       {allowlist: map[string][]string{"ecr-login": {""}}, expectErrorSub: "invalid registry pattern"},
 		"empty pattern list":  {allowlist: map[string][]string{"ecr-login": {}}, expectErrorSub: "at least one registry pattern"},
+		"escaped IPv6 literal pattern": {
+			allowlist: map[string][]string{"ipv6-helper": {`\[2001:db8::1\]:5000`}},
+		},
 		"same helper as bare name and pinned path": {
 			allowlist: map[string][]string{"ecr-login": {"**"}, pinned: {"**"}}, expectErrorSub: "configured more than once",
 		},
@@ -785,6 +790,19 @@ func TestCredHelperGateRegistryAllowedFailsClosed(t *testing.T) {
 	unconfigured, err := newAllowlistGate(nil, &fakeLogger{})
 	require.NoError(t, err)
 	assert.False(t, unconfigured.registryAllowed("helper", "registry.example.com"))
+}
+
+func TestMatchesAllowedRegistryIPv6Literal(t *testing.T) {
+	const registry = "[2001:db8::1]:5000"
+
+	// The glob syntax reads "[" and "]" as a character class, so an operator
+	// must escape them to name an IPv6 registry.
+	assert.True(t, matchesAllowedRegistry([]string{`\[2001:db8::1\]:5000`}, registry))
+	assert.True(t, matchesAllowedRegistry([]string{`\[2001:db8::1\]:5000`}, "https://[2001:db8::1]:5000/v1/"))
+	assert.True(t, matchesAllowedRegistry([]string{`\[2001:db8::1\]:5000/team/**`}, registry+"/team/img"))
+
+	// The escaped pattern is exact: it admits no other name of the same shape.
+	assert.False(t, matchesAllowedRegistry([]string{`\[2001:db8::1\]:5000`}, "d:5000"))
 }
 
 func TestConvertToRegistryPath(t *testing.T) {
@@ -842,6 +860,14 @@ func TestCredsForImagesWithDifferentPaths(t *testing.T) {
 			},
 		},
 		"registry.local/ns/some/image:l": {
+			expectedSource:   "$DOCKER_AUTH_CONFIG",
+			expectedUsername: "test_user_3",
+			expectedPassword: "test_password_3",
+			expectedLogs: [][]any{
+				{`Loaded Docker credentials, source = "$DOCKER_AUTH_CONFIG", hostnames = [registry.local registry.local/ns registry.local/ns/some/image], error = <nil>`},
+			},
+		},
+		"registry.local/ns/some/image@sha256:" + strings.Repeat("a", 64): {
 			expectedSource:   "$DOCKER_AUTH_CONFIG",
 			expectedUsername: "test_user_3",
 			expectedPassword: "test_password_3",
@@ -1040,6 +1066,26 @@ func TestDockerImagePathNormalization(t *testing.T) {
 	for imageRef, expected := range tests {
 		actual := normalizeImageRef(imageRef)
 		assert.Equal(t, expected, actual)
+	}
+}
+
+func TestDockerImagePathNormalizationWithDigest(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	tests := map[string]string{
+		"registry.local/ns/image@" + digest:                       "registry.local/ns/image",
+		"registry.local/ns/image:latest@" + digest:                "registry.local/ns/image",
+		"REGISTRY.local:5000/With/Case@" + digest:                 "registry.local:5000/With/Case",
+		"localhost:5000/image@" + digest:                          "localhost:5000/image",
+		"ubuntu@" + digest:                                        "docker.io/ubuntu",
+		"user/ubuntu@" + digest:                                   "docker.io/user/ubuntu",
+		"index.DOCKER.io/user/ubuntu@" + digest:                   "docker.io/user/ubuntu",
+		"registry.local/image@sha512:" + strings.Repeat("a", 128): "registry.local/image",
+	}
+
+	for imageRef, expected := range tests {
+		t.Run(imageRef, func(t *testing.T) {
+			assert.Equal(t, expected, normalizeImageRef(imageRef))
+		})
 	}
 }
 
@@ -1276,4 +1322,161 @@ func (l *fakeLogger) ExpectLogs(t *testing.T, expectedLogs [][]any) {
 	for i := 0; i < min(le, la); i++ {
 		assert.Equal(t, expectedLogs[i], l.debugLogs[i], "debug log line %d", i)
 	}
+}
+
+func TestRegistryInfoVisibleToJob(t *testing.T) {
+	tests := map[string]bool{
+		configSourceNameUserVariable:       true,
+		configSourceNameJobPayload:         true,
+		configSourceNameUserVariableHelper: false,
+		"/home/runner/.docker/config.json": false,
+	}
+	for source, want := range tests {
+		assert.Equal(t, want, RegistryInfo{Source: source}.VisibleToJob(), source)
+	}
+}
+
+func TestAllConfigs_HomeDirCorruptedConfigSurfacesWarning(t *testing.T) {
+	home := t.TempDir()
+	dockerDir := filepath.Join(home, ".docker")
+	require.NoError(t, os.MkdirAll(dockerDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dockerDir, "config.json"), []byte("invalid json"), 0o600))
+
+	resolver := Resolver{
+		homeDir: func() string { return home },
+	}
+	logger := &fakeLogger{}
+
+	result, err := resolver.AllConfigs("", "", nil, logger)
+	assert.NoError(t, err)
+	assert.Empty(t, result)
+
+	require.Len(t, logger.warningLogs, 1)
+	assert.Contains(t, logger.warningLogs[0][0], "Failed to resolve credentials from")
+	assert.Contains(t, logger.warningLogs[0][0], filepath.Join(dockerDir, "config.json"))
+}
+
+func TestAllConfigs_UnknownUserDoesNotSurfaceWarning(t *testing.T) {
+	resolver := Resolver{
+		homeDir: func() string { return t.TempDir() },
+	}
+	logger := &fakeLogger{}
+
+	result, err := resolver.AllConfigs("", "non-existent-user-gitlab-runner-12345", nil, logger)
+	assert.NoError(t, err)
+	assert.Empty(t, result)
+	assert.Empty(t, logger.warningLogs)
+}
+
+func TestAllConfigs_UnreadableConfigSurfacesWarningWithFilePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping file permission test on windows")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root bypasses the read permission bit, so an unreadable file cannot be simulated")
+	}
+	home := t.TempDir()
+	dockerDir := filepath.Join(home, ".docker")
+	require.NoError(t, os.MkdirAll(dockerDir, 0o700))
+	configFile := filepath.Join(dockerDir, "config.json")
+	require.NoError(t, os.WriteFile(configFile, []byte("{}"), 0o000))
+
+	resolver := Resolver{
+		homeDir: func() string { return home },
+	}
+	logger := &fakeLogger{}
+
+	result, err := resolver.AllConfigs("", "", nil, logger)
+	assert.NoError(t, err)
+	assert.Empty(t, result)
+
+	require.Len(t, logger.warningLogs, 1)
+	assert.Contains(t, logger.warningLogs[0][0], "Failed to resolve credentials from "+configFile)
+}
+
+func TestAllConfigs_UnreadableConfigFallsBackToDockercfg(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping file permission test on windows")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root bypasses the read permission bit, so an unreadable file cannot be simulated")
+	}
+	home := t.TempDir()
+	dockerDir := filepath.Join(home, ".docker")
+	require.NoError(t, os.MkdirAll(dockerDir, 0o700))
+	configFile := filepath.Join(dockerDir, "config.json")
+	require.NoError(t, os.WriteFile(configFile, []byte("{}"), 0o000))
+
+	dockercfgFile := filepath.Join(home, ".dockercfg")
+	require.NoError(t, os.WriteFile(dockercfgFile, []byte(testFileAuthConfigs), 0o600))
+
+	resolver := Resolver{
+		homeDir: func() string { return home },
+	}
+	logger := &fakeLogger{}
+
+	result, err := resolver.AllConfigs("", "", nil, logger)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, result)
+	assert.Empty(t, logger.warningLogs)
+
+	expectedResult := RegistryInfos{
+		{
+			Path:   "registry.domain.tld:5005",
+			Source: dockercfgFile,
+			AuthConfig: types.AuthConfig{
+				Username:      "test_user_1",
+				Password:      "test_password_1",
+				ServerAddress: "https://registry.domain.tld:5005/v1/",
+			},
+		},
+		{
+			Path:   "registry2.domain.tld:5005",
+			Source: dockercfgFile,
+			AuthConfig: types.AuthConfig{
+				Username:      "test_user_2",
+				Password:      "test_password_2",
+				ServerAddress: "registry2.domain.tld:5005",
+			},
+		},
+	}
+	assert.Equal(t, expectedResult, result)
+}
+
+func TestRegistryInfos_add(t *testing.T) {
+	infos := RegistryInfos{}
+
+	info1 := RegistryInfo{
+		Path:   "registry.example.com",
+		Source: "source1",
+	}
+	existingSource, ok := infos.add(info1)
+	assert.True(t, ok)
+	assert.Empty(t, existingSource)
+	assert.Len(t, infos, 1)
+
+	// Duplicated path returns the existing source and does not overwrite
+	info2 := RegistryInfo{
+		Path:   "registry.example.com",
+		Source: "source2",
+	}
+	existingSource, ok = infos.add(info2)
+	assert.False(t, ok)
+	assert.Equal(t, "source1", existingSource)
+	assert.Len(t, infos, 1)
+
+	// Distinct path appends cleanly
+	info3 := RegistryInfo{
+		Path:   "other.example.com",
+		Source: "source2",
+	}
+	existingSource, ok = infos.add(info3)
+	assert.True(t, ok)
+	assert.Empty(t, existingSource)
+	assert.Len(t, infos, 2)
+}
+
+func TestIsUnknownUserError(t *testing.T) {
+	assert.True(t, isUnknownUserError(user.UnknownUserError("missing")))
+	assert.False(t, isUnknownUserError(errors.New("unexpected lookup error")))
 }

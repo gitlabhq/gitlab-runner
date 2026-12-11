@@ -47,7 +47,7 @@ export PATH := $(localBin):$(PATH)
 # Development Tools
 GOCOVER_COBERTURA = gocover-cobertura
 
-MOCKERY_VERSION ?= 3.7.3
+MOCKERY_VERSION ?= 3.9.2
 MOCKERY = mockery
 
 PROTOC := $(localBin)/protoc
@@ -63,9 +63,8 @@ SPLITIC = splitic
 MAGE = $(localBin)/mage
 
 GOLANGLINT ?= golangci-lint
-GOLANGLINT_GOARGS ?= $(localBin)/goargs.so
 # Labkit validate-log-fields version
-LABKIT_VALIDATE_VERSION     := v2.26.1
+LABKIT_VALIDATE_VERSION     := v2.86.1
 
 GENERATED_FILES_TOOLS = $(MOCKERY) $(PROTOC) $(PROTOC_GEN_GO) $(PROTOC_GEN_GO_GRPC)
 DEVELOPMENT_TOOLS = $(MOCKERY) $(MAGE)
@@ -100,9 +99,7 @@ help:
 	# make lint - run code quality analysis
 	# make lint-docs - run documentation linting
 	# make lint-shell - run shell script linting
-	# make lint-shell-report - run shell script linting and produce a Code Climate report
 	# make lint-dockerfiles - run Dockerfile linting
-	# make lint-dockerfiles-report - run Dockerfile linting and produce a Code Climate report
 	#
 	# Deployment commands:
 	# make deps - install all dependencies
@@ -144,6 +141,14 @@ lint:
 	@$(MAKE) check_test_directives >/dev/stderr
 	@$(GOLANGLINT) run $(OUT_FORMAT) $(LINT_FLAGS) ./...
 
+.PHONY: check_deadcode
+check_deadcode:
+	@scripts/check-deadcode check
+
+.PHONY: update_deadcode_baseline
+update_deadcode_baseline:
+	@scripts/check-deadcode update
+
 .PHONY: lint-docs
 lint-docs:
 	@scripts/lint-docs
@@ -160,31 +165,16 @@ format-ci-yaml:
 lint-ci-yaml:
 	prettier --check ".gitlab/ci/**/*.{yml,yaml}" --log-level warn
 
-SHELLCHECK_REPORT_FILE ?= gl-shellcheck-report.json
-
 .PHONY: lint-shell
 lint-shell:
 	@git grep -Pl '\A#\!.*(bash|[^a-z]sh)' | xargs shellcheck -x
 
-.PHONY: lint-shell-report
-lint-shell-report:
-	@# Execute the functionality of lint-shell and generate a Code Climate report.
-	@# Mainly for use in CI; requires https://gitlab.com/gitlab-org/language-tools/go/linters/linter2cc.
-	@git grep -Pl '\A#\!.*(bash|[^a-z]sh)' | xargs linter2cc shellcheck -x > $(SHELLCHECK_REPORT_FILE)
-	@# linter2cc produces an empty file when there are no findings; ensure valid JSON for the codequality artifact
-	@[ -s $(SHELLCHECK_REPORT_FILE) ] || echo "[]" > $(SHELLCHECK_REPORT_FILE)
-
-HADOLINT_REPORT_FILE ?= gl-hadolint-report.json
+# Match file names only. A plain '*dockerfile*' pattern also matches every file under a dockerfiles/ directory.
+DOCKERFILE_PATHSPECS := ':(glob)**/Dockerfile*' ':(glob)**/dockerfile*'
 
 .PHONY: lint-dockerfiles
 lint-dockerfiles:
-	@git ls-files -- '*Dockerfile*' '*dockerfile*' | xargs hadolint
-
-.PHONY: lint-dockerfiles-report
-lint-dockerfiles-report:
-	@# Execute the functionality of lint-dockerfiles and generate a Code Climate report.
-	@# Mainly for use in CI; requires https://gitlab.com/gitlab-org/language-tools/go/linters/linter2cc.
-	@git ls-files -- '*Dockerfile*' '*dockerfile*' | xargs linter2cc hadolint > $(HADOLINT_REPORT_FILE)
+	@git ls-files -- $(DOCKERFILE_PATHSPECS) | xargs hadolint --failure-threshold style
 
 .PHONY: test
 test: development_setup simple-test
@@ -346,11 +336,8 @@ check_test_directives:
 		ARGS="$(shell pwd)" \
 		run_go_script
 
-update_feature_flags_docs:
-	@$(MAKE) \
-		SCRIPT_NAME=update-feature-flags-docs \
-		ARGS="$(shell pwd)" \
-		run_go_script
+update_feature_flags_docs: $(MAGE)
+	@$(MAGE) updateFeatureFlagsDocs
 
 generate_changelog: export CHANGELOG_RELEASE ?= $(VERSION)
 generate_changelog: $(GITLAB_CHANGELOG)
@@ -360,16 +347,6 @@ generate_changelog: $(GITLAB_CHANGELOG)
 		-starting-point-matcher "v[0-9]*.[0-9]*.[0-9]*" \
 		-config-file .gitlab/changelog.yml \
 		-changelog-file CHANGELOG.md
-
-check-tags-in-changelog:
-	# Looking for tags in CHANGELOG
-	@git status | grep "On branch main" 2>&1 >/dev/null || echo "Check should be done on main branch only. Skipping."
-	@for tag in $$(git tag | grep -E "^v[0-9]+\.[0-9]+\.[0-9]+$$" | sed 's|v||' | sort -g); do \
-		state="MISSING"; \
-		grep "^v $$tag" CHANGELOG.md 2>&1 >/dev/null; \
-		[ "$$?" -eq 1 ] || state="OK"; \
-		echo "$$tag:   \t $$state"; \
-	done
 
 development_setup:
 	test -d tmp/gitlab-test || git clone https://gitlab.com/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/gitlab-test tmp/gitlab-test
@@ -418,15 +395,6 @@ $(MAGE): .tmp
 	# Go intentionally makes module cache directories read-only to prevent accidental modifications
 	GOPATH=$(local) go clean -modcache
 	rm -rf .tmp/mage .tmp/pkg
-
-
-$(GOLANGLINT_GOARGS): TOOL_BUILD_DIR := .tmp/build/goargs
-$(GOLANGLINT_GOARGS):
-	rm -rf $(TOOL_BUILD_DIR)
-	git clone https://gitlab.com/gitlab-org/language-tools/go/linters/goargs.git --no-tags --depth 1 $(TOOL_BUILD_DIR)
-	cd $(TOOL_BUILD_DIR) && \
-	CGO_ENABLED=1 go build --trimpath --buildmode=plugin -o $(GOLANGLINT_GOARGS) plugin/analyzer.go
-	rm -rf $(TOOL_BUILD_DIR)
 
 .PHONY: $(MOCKERY)
 $(MOCKERY):
@@ -492,10 +460,11 @@ print_image_tags:
 		[ "$(CI_COMMIT_BRANCH)" = "$(CI_DEFAULT_BRANCH)" ] || \
 		echo "$(CI_COMMIT_REF_NAME)" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$$' \
 	) && tags="$$tags bleeding"; \
+	[ "$(CI_PROJECT_PATH)" = "gitlab-org/gitlab-runner" ] && [ "$(CI_COMMIT_BRANCH)" = "$(CI_DEFAULT_BRANCH)" ] && tags="$$tags $(subst ~,-,$(VERSION))"; \
 	echo "$$tags"
 
 .PHONY: tools # Install dev tool and dependency binaries for local development.
-tools: $(GITLAB_CHANGELOG) $(GOCOVER_COBERTURA) $(GOLANGLINT_GOARGS) $(MAGE) $(MOCKERY) $(PROTOC) $(PROTOC_GEN_GO) $(PROTOC_GEN_GO_GRPC) $(RELEASE_INDEX_GENERATOR)
+tools: $(GITLAB_CHANGELOG) $(GOCOVER_COBERTURA) $(MAGE) $(MOCKERY) $(PROTOC) $(PROTOC_GEN_GO) $(PROTOC_GEN_GO_GRPC) $(RELEASE_INDEX_GENERATOR)
 
 .PHONY: sync-updated-go-version # Sync the go version in CI files to development docs and scripts
 sync-updated-go-version:
