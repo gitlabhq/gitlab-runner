@@ -395,6 +395,10 @@
     - <<: *if-default-branch
       variables:
         GO_CACHE_POLICY: pull-push
+    # A security fork sync brings in old history, and danger-review lints wrong commits in a shallow clone.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^sync-(security|public-main)/
+      variables:
+        GIT_DEPTH: "0"
     # A full clone fetches every branch and tag. MR pipelines publish no packages, so
     # they clone shallow and ci/version uses the revision instead of a commit count.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
