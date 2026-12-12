@@ -2,6 +2,5 @@
 
 package virtualbox
 
-// prepareVBoxManageEnv is a no-op off Windows, where VBoxManage is already on
-// PATH; only the Windows build augments PATH to find it.
-func prepareVBoxManageEnv() {}
+// resolveVBoxManage returns exe unchanged; off Windows VBoxManage is on PATH.
+func resolveVBoxManage(exe string) string { return exe }

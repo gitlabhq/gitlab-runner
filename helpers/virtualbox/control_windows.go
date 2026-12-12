@@ -1,45 +1,31 @@
 package virtualbox
 
 import (
-	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strings"
-
-	"github.com/sirupsen/logrus"
 )
 
-// prepareVBoxManageEnv makes VBoxManage.exe discoverable on Windows, where it is
-// not on PATH by default. It runs before a VBoxManage command rather than from
-// init(), so importing this package — for example through the blank import of
-// the virtualbox executor that every runner build carries — does not alter the
-// PATH of jobs run by other executors, such as shell.
-func prepareVBoxManageEnv() {
-	addDirectoryToPATH(os.Getenv("ProgramFiles"))
-	addDirectoryToPATH(os.Getenv("ProgramFiles(X86)"))
-}
-
-func addDirectoryToPATH(programFilesPath string) {
-	if programFilesPath == "" {
-		return
+// resolveVBoxManage returns the VBoxManage executable to run. The VirtualBox
+// installer does not add its directory to PATH, so look in the default install
+// directories. The runner's PATH is left unchanged because shell and custom
+// executor jobs inherit it.
+func resolveVBoxManage(exe string) string {
+	if path, err := exec.LookPath(exe); err == nil {
+		return path
 	}
 
-	virtualBoxPath := filepath.Join(programFilesPath, "Oracle", "VirtualBox")
+	for _, env := range []string{"ProgramFiles", "ProgramFiles(X86)"} {
+		dir := os.Getenv(env)
+		if dir == "" {
+			continue
+		}
 
-	currentPath := os.Getenv("PATH")
-	if strings.Contains(currentPath, virtualBoxPath) {
-		return
+		candidate := filepath.Join(dir, "Oracle", "VirtualBox", exe+".exe")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
 	}
 
-	newPath := fmt.Sprintf("%s;%s", currentPath, virtualBoxPath)
-	err := os.Setenv("PATH", newPath)
-	if err != nil {
-		logrus.Warnf(
-			"Failed to add path to VBoxManage.exe (%q) to end of local PATH: %v",
-			virtualBoxPath,
-			err)
-		return
-	}
-
-	logrus.Debugf("Added path to VBoxManage.exe to end of local PATH: %q", virtualBoxPath)
+	return exe
 }

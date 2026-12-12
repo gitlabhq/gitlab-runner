@@ -4,24 +4,27 @@ package virtualbox
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestPrepareVBoxManageEnv(t *testing.T) {
-	t.Setenv("ProgramFiles", `C:\PF`)
-	t.Setenv("ProgramFiles(X86)", `C:\PFx86`)
-	t.Setenv("PATH", `C:\existing`)
+func TestResolveVBoxManage(t *testing.T) {
+	pf := t.TempDir()
+	vboxDir := filepath.Join(pf, "Oracle", "VirtualBox")
+	require.NoError(t, os.MkdirAll(vboxDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(vboxDir, "VBoxManage.exe"), nil, 0o755))
 
-	prepareVBoxManageEnv()
+	t.Setenv("ProgramFiles", pf)
+	t.Setenv("ProgramFiles(X86)", "")
+	emptyPath := t.TempDir()
+	t.Setenv("PATH", emptyPath)
 
-	path := os.Getenv("PATH")
-	assert.Contains(t, path, `C:\PF\Oracle\VirtualBox`)
-	assert.Contains(t, path, `C:\PFx86\Oracle\VirtualBox`)
+	got := resolveVBoxManage("vboxmanage")
 
-	// A second call must not append the directories again.
-	prepareVBoxManageEnv()
-	assert.Equal(t, 1, strings.Count(os.Getenv("PATH"), `C:\PF\Oracle\VirtualBox`))
+	assert.True(t, strings.EqualFold(filepath.Join(vboxDir, "VBoxManage.exe"), got), got)
+	assert.Equal(t, emptyPath, os.Getenv("PATH"))
 }
