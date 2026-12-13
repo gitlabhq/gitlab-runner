@@ -252,6 +252,10 @@ func (r *RunSingleCommand) Execute(c *cli.Context) {
 		executorProvider.Release(&r.RunnerConfig, data)
 	}
 
+	// Wait before doneSignal, so the shutdown timeout and a second signal
+	// still end a wait that takes too long.
+	r.network.WaitForFinalUpdates()
+
 	doneSignal <- 0
 
 	providerShutdownCtx, shutdownProvider := context.WithTimeout(context.Background(), r.getShutdownTimeout())

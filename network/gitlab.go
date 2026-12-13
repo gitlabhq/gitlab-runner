@@ -58,6 +58,14 @@ type GitLabClient struct {
 	executorProviderFunc func(string) common.ExecutorProvider
 
 	httpClientOptions HttpClientOptions
+
+	finalUpdates sync.WaitGroup
+}
+
+// WaitForFinalUpdates blocks until the final job updates sent in the
+// background are done.
+func (n *GitLabClient) WaitForFinalUpdates() {
+	n.finalUpdates.Wait()
 }
 
 func (n *GitLabClient) getClient(credentials requestCredentials) (*client, error) {
@@ -1553,17 +1561,22 @@ func (n *GitLabClient) ProcessJob(
 	config common.RunnerConfig,
 	jobCredentials *common.JobCredentials,
 ) (common.JobTrace, error) {
-	l := logrus.New().WithFields(logrus.Fields{
+	fields := logrus.Fields{
 		"runner":      config.ShortDescription(),
 		"runner_name": config.Name,
 		"job":         jobCredentials.ID,
 		"job_url":     jobCredentials.JobURL,
-	})
+	}
+	l := logrus.New().WithFields(fields)
 
 	trace, err := newJobTrace(n, config, jobCredentials, l)
 	if err != nil {
 		return nil, fmt.Errorf("create job trace: %w", err)
 	}
+	trace.finalUpdates = &n.finalUpdates
+	// The caller no longer gets the error of a background final update, so
+	// log it where the caller would have: on the standard logger.
+	trace.finalUpdateErrorLog = logrus.WithFields(fields)
 
 	trace.start()
 	return trace, nil
