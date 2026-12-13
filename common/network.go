@@ -405,6 +405,9 @@ type SupportedFailureReasonMapper interface {
 
 type JobTrace interface {
 	io.Writer
+	// Success and Fail send the final job update. An implementation may send
+	// it in the background and return nil; a failed background update is
+	// logged, not returned.
 	Success() error
 	Fail(err error, failureData JobFailureData) error
 	Finish()
@@ -463,4 +466,8 @@ type Network interface {
 	DownloadArtifacts(config JobCredentials, artifactsFile io.WriteCloser, directDownload *bool) DownloadState
 	UploadRawArtifacts(config JobCredentials, bodyProvider ContentProvider, options ArtifactsOptions) (UploadState, string, error)
 	ProcessJob(config RunnerConfig, buildCredentials *JobCredentials) (JobTrace, error)
+	// WaitForFinalUpdates blocks until the final job updates sent in the
+	// background by the job traces from ProcessJob are done. Call it only
+	// once no job can start any more.
+	WaitForFinalUpdates()
 }

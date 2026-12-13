@@ -87,6 +87,105 @@ func TestIgnoreStatusChange(t *testing.T) {
 	assert.NoError(t, b.Fail(errors.New("test"), common.JobFailureData{Reason: "script_failure"}))
 }
 
+// With finalUpdates set (as ProcessJob does), Success returns before GitLab
+// accepts the final update, WaitForFinalUpdates waits for it, and a later
+// Fail sends nothing more.
+func TestClientJobTrace_FinalUpdateInBackground(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sending := make(chan struct{})
+		unblock := make(chan struct{})
+
+		mockNetwork := common.NewMockNetwork(t)
+		ignoreOptionalTouchJob(mockNetwork)
+		mockNetwork.On("UpdateJob", jobConfig, jobCredentials, generateJobInfoMatcher(jobCredentials.ID, common.Success, "")).
+			Run(func(mock.Arguments) {
+				close(sending)
+				<-unblock
+			}).
+			Return(common.UpdateJobResult{State: common.UpdateSucceeded}).Once()
+
+		var client GitLabClient
+		trace, err := newTestJobTrace(mockNetwork, jobConfig)
+		require.NoError(t, err)
+		trace.finalUpdates = &client.finalUpdates
+		trace.start()
+
+		require.NoError(t, trace.Success())
+		<-sending
+
+		waited := make(chan struct{})
+		go func() {
+			defer close(waited)
+			client.WaitForFinalUpdates()
+		}()
+
+		// Every goroutine is now blocked: the update on unblock, the wait on it.
+		synctest.Wait()
+		select {
+		case <-waited:
+			require.FailNow(t, "WaitForFinalUpdates returned while the final update was in progress")
+		default:
+		}
+
+		close(unblock)
+		<-waited
+
+		require.NoError(t, trace.Fail(errors.New("late"), common.JobFailureData{Reason: common.RunnerSystemFailure}))
+		synctest.Wait()
+	})
+}
+
+// Writes after the final status, such as the runner's error line, are
+// dropped, also while the final update is still in progress.
+func TestClientJobTrace_DropsWritesAfterFinalStatus(t *testing.T) {
+	for name, background := range map[string]bool{"in the background": true, "synchronous": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sending := make(chan struct{})
+				unblock := make(chan struct{})
+
+				mockNetwork := common.NewMockNetwork(t)
+				ignoreOptionalTouchJob(mockNetwork)
+				mockNetwork.On("PatchTrace", jobConfig, jobCredentials, []byte("before\n"), 0, false).
+					Return(common.NewPatchTraceResult(7, common.PatchSucceeded, 0)).Once()
+				mockNetwork.On("UpdateJob", jobConfig, jobCredentials, generateJobInfoMatcher(jobCredentials.ID, common.Success, "")).
+					Run(func(mock.Arguments) {
+						close(sending)
+						if background {
+							<-unblock
+						}
+					}).
+					Return(common.UpdateJobResult{State: common.UpdateSucceeded}).Once()
+
+				var client GitLabClient
+				trace, err := newTestJobTrace(mockNetwork, jobConfig)
+				require.NoError(t, err)
+				if background {
+					trace.finalUpdates = &client.finalUpdates
+				}
+				trace.start()
+
+				n, err := trace.Write([]byte("before\n"))
+				require.NoError(t, err)
+				require.Equal(t, 7, n)
+
+				require.NoError(t, trace.Success())
+				<-sending
+				size, checksum := trace.bytesize(), trace.checksum()
+
+				n, err = trace.Write([]byte("late\n"))
+				require.NoError(t, err)
+				assert.Equal(t, 5, n)
+				assert.Equal(t, size, trace.bytesize(), "late write reached the job log")
+				assert.Equal(t, checksum, trace.checksum(), "late write reached the job log")
+
+				close(unblock)
+				client.WaitForFinalUpdates()
+			})
+		})
+	}
+}
+
 func TestClientJobTrace_RuntimeEnvironmentKey_InFinalUpdate(t *testing.T) {
 	tests := map[string]struct {
 		envKey     string

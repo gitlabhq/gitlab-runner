@@ -3432,6 +3432,39 @@ func (_c *MockNetwork_VerifyRunner_Call) RunAndReturn(run func(ctx context.Conte
 	return _c
 }
 
+// WaitForFinalUpdates provides a mock function for the type MockNetwork
+func (_mock *MockNetwork) WaitForFinalUpdates() {
+	_mock.Called()
+	return
+}
+
+// MockNetwork_WaitForFinalUpdates_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'WaitForFinalUpdates'
+type MockNetwork_WaitForFinalUpdates_Call struct {
+	*mock.Call
+}
+
+// WaitForFinalUpdates is a helper method to define mock.On call
+func (_e *MockNetwork_Expecter) WaitForFinalUpdates() *MockNetwork_WaitForFinalUpdates_Call {
+	return &MockNetwork_WaitForFinalUpdates_Call{Call: _e.mock.On("WaitForFinalUpdates")}
+}
+
+func (_c *MockNetwork_WaitForFinalUpdates_Call) Run(run func()) *MockNetwork_WaitForFinalUpdates_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockNetwork_WaitForFinalUpdates_Call) Return() *MockNetwork_WaitForFinalUpdates_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockNetwork_WaitForFinalUpdates_Call) RunAndReturn(run func()) *MockNetwork_WaitForFinalUpdates_Call {
+	_c.Run(run)
+	return _c
+}
+
 // newMockLogger creates a new instance of mockLogger. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func newMockLogger(t interface {

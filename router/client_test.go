@@ -948,3 +948,16 @@ func TestParseJobResponse_JobScopedRunnerToken(t *testing.T) {
 		})
 	}
 }
+
+// run and run-single wait for the final job updates through the router
+// client, so it must forward the wait to the client that sends them.
+func TestClient_WaitForFinalUpdatesForwardsToDelegate(t *testing.T) {
+	delegate := NewMockDelegate(t)
+	delegate.EXPECT().WaitForFinalUpdates().Once()
+
+	certDir := t.TempDir()
+	rc := NewClient(delegate, certDir, "runner-test")
+	t.Cleanup(rc.Shutdown)
+
+	rc.WaitForFinalUpdates()
+}

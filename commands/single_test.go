@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -52,6 +53,35 @@ func TestSingleRunnerMaxBuilds(t *testing.T) {
 	maxBuilds := 7
 
 	single := mockingExecutionStack(t, "test-max-build", maxBuilds, nil)
+
+	single.Execute(nil)
+}
+
+// run-single waits for the final job updates while its signal handler still
+// runs, so the shutdown timeout ends a wait that takes too long.
+func TestSingleRunnerShutdownTimeoutCoversFinalUpdates(t *testing.T) {
+	exited := make(chan struct{})
+	logger := logrus.StandardLogger()
+	exitFunc := logger.ExitFunc
+	logger.ExitFunc = func(int) { close(exited) }
+	t.Cleanup(func() { logger.ExitFunc = exitFunc })
+
+	single := mockingExecutionStack(t, "test-final-update-timeout", 1, nil)
+	single.shutdownTimeout = 1
+
+	for _, call := range single.network.(*common.MockNetwork).ExpectedCalls {
+		if call.Method != "WaitForFinalUpdates" {
+			continue
+		}
+		call.Run(func(mock.Arguments) {
+			single.interruptSignals <- syscall.SIGTERM
+			select {
+			case <-exited:
+			case <-time.After(5 * time.Second):
+				t.Error("shutdown timeout did not end the wait for final job updates")
+			}
+		})
+	}
 
 	single.Execute(nil)
 }
@@ -124,6 +154,7 @@ func mockingExecutionStack(
 	// Mock UpdateJob to return success for existing tests
 	mockNetwork.On("UpdateJob", mock.Anything, mock.Anything, mock.Anything).Return(common.UpdateJobResult{State: common.UpdateSucceeded}).Times(maxBuilds)
 	processJob := mockNetwork.On("ProcessJob", mock.Anything, mock.Anything).Return(&jobTrace, nil).Times(maxBuilds)
+	mockNetwork.On("WaitForFinalUpdates").Once()
 	if job != nil {
 		processJob.Run(job)
 	}

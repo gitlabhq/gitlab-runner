@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 	. "gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
+	"gitlab.com/gitlab-org/gitlab-runner/log"
 	logtest "gitlab.com/gitlab-org/gitlab-runner/log/test"
 )
 
@@ -4507,6 +4509,75 @@ func TestGitLabClient_JobScopedRunnerTokenHeader(t *testing.T) {
 				assert.Equal(t, "job-token", requests[method].Get(JobToken), method)
 				assert.Equal(t, tc.expectedHeader, requests[method].Values(JobScopedRunnerToken), method)
 			}
+		})
+	}
+}
+
+// A final update that fails in the background is logged on the standard
+// logger (the runner's log format, Sentry and Prometheus hooks) with the
+// message and error field that common.logTerminationError used before.
+func TestProcessJob_BackgroundFinalUpdateFailureIsLogged(t *testing.T) {
+	standard := fields.Deprecated[logrus.ErrorKey].Standard
+	require.NotEmpty(t, standard)
+
+	tests := map[string]struct {
+		complete      func(JobTrace) error
+		message       string
+		standardField bool
+	}{
+		"Success, legacy error field": {
+			complete: func(tr JobTrace) error { return tr.Success() },
+			message:  `Job trace termination "Success" failed`,
+		},
+		"Fail, standard error field": {
+			complete:      func(tr JobTrace) error { return tr.Fail(errors.New("job failed"), JobFailureData{}) },
+			message:       `Job trace termination "Fail" failed`,
+			standardField: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			errorField := logrus.ErrorKey
+			if tc.standardField {
+				errorField = standard
+				log.SetFieldMapping(fields.VariantVersion[standard], 0)
+				t.Cleanup(func() { log.SetFieldMapping(0, 0) })
+			}
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut && r.URL.Path == "/api/v4/jobs/1" {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(server.Close)
+
+			hook := test.NewGlobal()
+			t.Cleanup(hook.Reset)
+
+			config := RunnerConfig{
+				RunnerCredentials:              RunnerCredentials{URL: server.URL, Token: "runner-token"},
+				JobStatusFinalUpdateRetryLimit: 1,
+			}
+			client := NewGitLabClient()
+			trace, err := client.ProcessJob(config, &JobCredentials{ID: 1, Token: "job-token"})
+			require.NoError(t, err)
+
+			require.NoError(t, tc.complete(trace))
+			client.WaitForFinalUpdates()
+
+			var entry *logrus.Entry
+			for _, e := range hook.AllEntries() {
+				if e.Message == tc.message {
+					entry = e
+				}
+			}
+			require.NotNil(t, entry, "background final update error not logged on the standard logger")
+			assert.Equal(t, logrus.ErrorLevel, entry.Level)
+			assert.Equal(t, int64(1), entry.Data["job"])
+			assert.Contains(t, entry.Data, errorField)
 		})
 	}
 }
