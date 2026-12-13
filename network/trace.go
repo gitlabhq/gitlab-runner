@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/mathutil"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/retry"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/trace"
+	"gitlab.com/gitlab-org/gitlab-runner/log"
 )
 
 var (
@@ -37,6 +39,9 @@ type clientJobTrace struct {
 	lock     sync.RWMutex
 	state    common.JobState
 	finished chan bool
+	// completed is set once the job's final status is known. Later writes
+	// are dropped, so the job log GitLab receives matches the final update.
+	completed bool
 
 	failureReason                spec.JobFailureReason
 	supportedFailureReasonMapper common.SupportedFailureReasonMapper
@@ -55,15 +60,23 @@ type clientJobTrace struct {
 	environmentKey string
 
 	finalUpdateRetryLimit int
+
+	// finalUpdates, when set, sends the final job update in the background,
+	// so the job's slot and worker are free while GitLab answers it with 202.
+	finalUpdates *sync.WaitGroup
+	// finalUpdateErrorLog logs a failed background final update.
+	finalUpdateErrorLog logrus.FieldLogger
 }
 
 // Success marks the job as Success and cleans up the trace. Either Success, Fail or Finish must be called
 // and only once.
+// When the final update is sent in the background, it returns nil and a
+// failed update is logged.
 func (c *clientJobTrace) Success() error {
-	return c.complete(nil, common.JobFailureData{})
+	return c.complete("Success", nil, common.JobFailureData{})
 }
 
-func (c *clientJobTrace) complete(err error, failureData common.JobFailureData) error {
+func (c *clientJobTrace) complete(name string, err error, failureData common.JobFailureData) error {
 	c.lock.Lock()
 
 	if c.state != common.Running {
@@ -76,18 +89,42 @@ func (c *clientJobTrace) complete(err error, failureData common.JobFailureData) 
 	} else {
 		c.setFailure(failureData)
 	}
+	c.completed = true
 
 	c.lock.Unlock()
-	return c.finishWithFinalUpdate()
+
+	if c.finalUpdates == nil {
+		return c.finishWithFinalUpdate()
+	}
+
+	c.finalUpdates.Go(func() {
+		if err := c.finishWithFinalUpdate(); err != nil {
+			// Same message as the logTerminationError helpers in common and
+			// commands. The error field follows the LabKit field migration.
+			c.finalUpdateErrorLog.WithFields(log.DeprecatedField("error", err)).
+				Errorln(fmt.Sprintf("Job trace termination %q failed", name))
+		}
+	})
+
+	return nil
 }
 
 // Fail marks the job as a Failure and cleans up the trace. Either Success, Fail or Finish must be called
 // and only once.
+// When the final update is sent in the background, it returns nil and a
+// failed update is logged.
 func (c *clientJobTrace) Fail(err error, failureData common.JobFailureData) error {
-	return c.complete(err, failureData)
+	return c.complete("Fail", err, failureData)
 }
 
 func (c *clientJobTrace) Write(data []byte) (n int, err error) {
+	c.lock.RLock()
+	completed := c.completed
+	c.lock.RUnlock()
+	if completed {
+		return len(data), nil
+	}
+
 	return c.buffer.Write(data)
 }
 
@@ -517,6 +554,7 @@ func newJobTrace(
 
 	return &clientJobTrace{
 		log:                   log,
+		finalUpdateErrorLog:   log,
 		client:                client,
 		config:                config,
 		buffer:                buffer,
