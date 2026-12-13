@@ -49,7 +49,7 @@ func (c Client) GetSecret(ctx context.Context, secret *spec.GCPSecretManagerSecr
 		return "", fmt.Errorf("failed to get secret: %w", err)
 	}
 
-	if accessSecretVersionResponse.Payload == nil {
+	if accessSecretVersionResponse == nil || accessSecretVersionResponse.Payload == nil {
 		return "", common.ErrSecretNotFound
 	}
 
@@ -95,10 +95,21 @@ func stsAudience(secret *spec.GCPSecretManagerSecret) string {
 type accessSecretFunc func(ctx context.Context, secret *spec.GCPSecretManagerSecret, source oauth2.TokenSource) (*smpb.AccessSecretVersionResponse, error)
 
 func access(ctx context.Context, secret *spec.GCPSecretManagerSecret, source oauth2.TokenSource) (*smpb.AccessSecretVersionResponse, error) {
-	smClient, err := sm.NewClient(ctx, option.WithTokenSource(source))
+	return accessWithOptions(ctx, secret, source)
+}
+
+func accessWithOptions(
+	ctx context.Context,
+	secret *spec.GCPSecretManagerSecret,
+	source oauth2.TokenSource,
+	opts ...option.ClientOption,
+) (*smpb.AccessSecretVersionResponse, error) {
+	clientOpts := append([]option.ClientOption{option.WithTokenSource(source)}, opts...)
+	smClient, err := sm.NewClient(ctx, clientOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create secrets manager client: %w", err)
 	}
+	defer func() { _ = smClient.Close() }()
 
 	smAccessSecretVersionRequest := &smpb.AccessSecretVersionRequest{
 		Name: secretVersionResourceName(secret),
@@ -129,6 +140,10 @@ func secretVersionResourceName(secret *spec.GCPSecretManagerSecret) string {
 }
 
 func validChecksum(payload *smpb.SecretPayload) bool {
+	if payload == nil || payload.DataCrc32C == nil {
+		return false
+	}
+
 	return *calculateCrc32C(payload.Data) == *payload.DataCrc32C
 }
 
