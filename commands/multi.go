@@ -806,6 +806,9 @@ func (mr *RunCommand) run() {
 	mr.shutdownUsedExecutorProviders()
 	mr.log().Info("All executor providers shut down.")
 
+	mr.network.WaitForFinalUpdates()
+	mr.log().Info("All final job updates sent.")
+
 	close(mr.runFinished)
 
 	mr.log().Info("Can exit now!")
