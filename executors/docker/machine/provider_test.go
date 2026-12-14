@@ -1046,6 +1046,61 @@ func TestIntermediateMachineList(t *testing.T) {
 	assert.Equal(t, expectedIntermediateMachines, intermediateMachine)
 }
 
+// listingMachine runs duringList after taking its listing, like a slow `docker-machine ls`.
+type listingMachine struct {
+	*testMachine
+	duringList func()
+}
+
+func (m *listingMachine) List() ([]string, error) {
+	machines, err := m.testMachine.List()
+	m.duringList()
+	return machines, err
+}
+
+func TestLoadMachinesIncludesMachineCreatedDuringListing(t *testing.T) {
+	p, m := testMachineProvider()
+	config := createMachineConfig(t, 1, 5)
+
+	name := newMachineName(config)
+	details := &machineDetails{Name: name, State: machineStateCreating}
+	p.details[name] = details
+
+	p.machine = &listingMachine{
+		testMachine: m,
+		duringList: func() {
+			details.Lock()
+			details.State = machineStateIdle
+			details.Unlock()
+		},
+	}
+
+	machines, err := p.loadMachines(config)
+	require.NoError(t, err)
+	assert.Equal(t, []string{name}, machines)
+}
+
+func TestLoadMachinesSkipsMachineRemovedDuringListing(t *testing.T) {
+	p, m := testMachineProvider()
+	config := createMachineConfig(t, 1, 5)
+
+	name := newMachineName(config)
+	p.details[name] = &machineDetails{Name: name, State: machineStateCreating}
+
+	p.machine = &listingMachine{
+		testMachine: m,
+		duringList: func() {
+			p.lock.Lock()
+			delete(p.details, name)
+			p.lock.Unlock()
+		},
+	}
+
+	machines, err := p.loadMachines(config)
+	require.NoError(t, err)
+	assert.Empty(t, machines)
+}
+
 func TestMachineOptionsWithName(t *testing.T) {
 	provisionRetryInterval = 0
 
