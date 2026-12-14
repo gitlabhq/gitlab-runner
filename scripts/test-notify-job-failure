@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs scripts/notify-pulp-failure against a fake curl. Needs jq.
+# Runs scripts/notify-job-failure against a fake curl. Needs jq.
 set -eu
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -95,11 +95,15 @@ run_script() {
   env -i PATH="$tmp/bin:$PATH" \
     CI_API_V4_URL=https://example.test/api/v4 CI_PROJECT_ID=1 CI_PIPELINE_ID=2 CI_JOB_TOKEN=token \
     CI_COMMIT_REF_NAME=main CI_PIPELINE_URL=https://example.test/pipelines/2 \
-    PULP_ALERT_SLACK_WEBHOOK_URL=https://example.test/webhook \
+    NOTIFY_WEBHOOK_URL=https://example.test/webhook \
+    NOTIFY_JOB_REGEX="^(unstable|stable) pulp" NOTIFY_SUMMARY="A pulp release job failed" NOTIFY_IMPACT="Runner packages are not being published." \
+    NOTIFY_LIST_LABEL="Failed pulp jobs" NOTIFY_PULP_TASK_COUNTS=true \
     PULP_ALERT_GITLAB_TOKEN=trace-token FAKE_TRACE_CALLS="$tmp/$name.calls" \
     FAKE_SLACK_BODY="$tmp/$name.body" \
-    "$@" sh "$script_dir/notify-pulp-failure" > "$tmp/$name.out" 2> "$tmp/$name.err" || return 1
-  jq -r .text "$tmp/$name.body" > "$tmp/$name.text"
+    "$@" sh "$script_dir/notify-job-failure" > "$tmp/$name.out" 2> "$tmp/$name.err" || return 1
+  if [ -f "$tmp/$name.body" ]; then
+    jq -r .text "$tmp/$name.body" > "$tmp/$name.text"
+  fi
 }
 
 expect() {
@@ -179,10 +183,53 @@ expect "falls back to the failures page when no pulp job is listed" has "$tmp/em
 run_script apifail
 expect "falls back to the failures page when the jobs API fails" has "$tmp/apifail.text" "https://example.test/pipelines/2/failures"
 expect "says in the job log that the API call failed" has "$tmp/apifail.err" "Could not list the failed jobs"
+expect "keeps the generic heading on the failures page link" has "$tmp/apifail.text" "Failed jobs: https://example.test/pipelines/2/failures"
 
 expect "names the branch" has "$tmp/listed.text" "failed on \`main\`"
+expect "keeps the pulp list heading" has "$tmp/listed.text" "Failed pulp jobs:"
 
-if run_script nohook FAKE_JOBS_FILE="$tmp/jobs.json" PULP_ALERT_SLACK_WEBHOOK_URL=; then
+cat > "$tmp/bridge-jobs.json" <<'JSON'
+[
+  {"name": "hosted runners bridge stable", "id": 50, "web_url": "https://example.test/jobs/50"},
+  {"name": "unstable pulp: [debian]", "id": 2, "web_url": "https://example.test/jobs/2"}
+]
+JSON
+run_script bridge FAKE_JOBS_FILE="$tmp/bridge-jobs.json" FAKE_TRACE_DIR="$tmp/traces" \
+  NOTIFY_LIST_LABEL= NOTIFY_PULP_TASK_COUNTS= NOTIFY_JOB_REGEX="^hosted runners bridge stable$" \
+  NOTIFY_SUMMARY="The stable hosted runners bridge job failed" \
+  NOTIFY_IMPACT="The wiki version table is not updated. Retry the job."
+expect "uses the summary it is given" has "$tmp/bridge.text" "The stable hosted runners bridge job failed on \`main\`"
+expect "lists the bridge job" has "$tmp/bridge.text" "- <https://example.test/jobs/50|hosted runners bridge stable>"
+expect "uses the default list heading when none is set" has "$tmp/bridge.text" "Failed jobs:"
+expect "leaves out a job its regex does not match" lacks "$tmp/bridge.text" "pulp"
+expect "adds a button for the bridge job" has "$tmp/bridge.body" '"url": "https://example.test/jobs/50"'
+expect "does not read job logs without pulp task counts" test ! -e "$tmp/bridge.calls"
+
+run_script quiet FAKE_JOBS_FILE="$tmp/jobs.json" NOTIFY_ONLY_IF_MATCH=true NOTIFY_JOB_REGEX="^hosted runners bridge stable$"
+expect "sends nothing when only-if-match is set and no job matches" test ! -e "$tmp/quiet.body"
+run_script quietapi NOTIFY_ONLY_IF_MATCH=true \
+  NOTIFY_UNCHECKED_SUMMARY="Could not check whether the stable hosted runners bridge job failed"
+expect "still sends when only-if-match is set and the jobs API fails" has "$tmp/quietapi.text" "/failures"
+expect "says it could not check the jobs when the jobs API fails" has "$tmp/quietapi.text" "Could not check whether the stable hosted runners bridge job failed on \`main\`."
+expect "does not say the job failed when the jobs API fails" lacks "$tmp/quietapi.text" "A pulp release job failed"
+expect "leaves out the impact when the jobs API fails" lacks "$tmp/quietapi.text" "Runner packages are not being published."
+
+run_script quietapidefault NOTIFY_ONLY_IF_MATCH=true
+expect "has a default text for an unchecked job" has "$tmp/quietapidefault.text" "Could not check whether a job matching ^(unstable|stable) pulp failed on \`main\`."
+
+if run_script quietnohook FAKE_JOBS_FILE="$tmp/jobs.json" NOTIFY_ONLY_IF_MATCH=true NOTIFY_JOB_REGEX="^hosted runners bridge stable\$" NOTIFY_WEBHOOK_URL=; then
+  echo "ok: needs no webhook when only-if-match is set and no job matches"
+else
+  echo "FAIL: needs no webhook when only-if-match is set and no job matches"
+  failures=$((failures + 1))
+fi
+
+echo "<html>login</html>" > "$tmp/html.txt"
+run_script badbody FAKE_JOBS_FILE="$tmp/html.txt" NOTIFY_ONLY_IF_MATCH=true
+expect "sends the failures page link when the jobs API answers with a body that is not JSON" has "$tmp/badbody.text" "/failures"
+expect "says it could not check the jobs when the jobs API answer is not JSON" has "$tmp/badbody.text" "Could not check whether"
+
+if run_script nohook FAKE_JOBS_FILE="$tmp/jobs.json" NOTIFY_WEBHOOK_URL=; then
   echo "FAIL: exits with an error when the webhook is not set"
   failures=$((failures + 1))
 else

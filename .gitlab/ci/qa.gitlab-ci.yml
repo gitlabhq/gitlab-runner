@@ -103,7 +103,7 @@ shell:lint:
   script:
     - make lint-shell
 
-pulp alert script test:
+notify job failure script test:
   stage: qa
   extends:
     - .rules:merge_request_pipelines
@@ -114,7 +114,7 @@ pulp alert script test:
   before_script:
     - apk add --no-cache jq
   script:
-    - sh scripts/test-notify-pulp-failure
+    - sh scripts/test-notify-job-failure
 
 dockerfile:lint:
   stage: qa

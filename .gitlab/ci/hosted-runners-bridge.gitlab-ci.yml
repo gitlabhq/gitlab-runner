@@ -48,3 +48,39 @@ hosted runners bridge stable:
       artifacts: false
     - job: stable pulp
       artifacts: false
+
+# One Slack message when the stable bridge job fails. This job runs always and checks the jobs API,
+# because when: on_failure counts a failed allow_failure job as successful. Needs GENERAL_ALERT_SLACK_WEBHOOK_URL.
+notify hosted runners bridge failure:
+  stage: postrelease
+  extends:
+    - .kubernetes runner
+    - .no_cache_and_dependencies
+  image: alpine:latest
+  allow_failure: true
+  interruptible: false
+  variables:
+    GIT_STRATEGY: fetch
+    GIT_DEPTH: "1"
+    NOTIFY_WEBHOOK_URL: $GENERAL_ALERT_SLACK_WEBHOOK_URL
+    NOTIFY_JOB_REGEX: "^hosted runners bridge stable$$"
+    NOTIFY_SUMMARY: "The stable hosted runners bridge job failed"
+    NOTIFY_IMPACT: "The wiki version table is not updated. Retry the job."
+    NOTIFY_ONLY_IF_MATCH: "true"
+    NOTIFY_UNCHECKED_SUMMARY: "Could not check whether the stable hosted runners bridge job failed"
+  needs:
+    - job: hosted runners bridge stable
+      optional: true
+      artifacts: false
+  rules:
+    - if: !reference [.if-not-canonical-namespace, if]
+      when: never
+    - if: !reference [.if-not-web-or-push-pipeline, if]
+      when: never
+    - if: !reference [.if-runner-stable-release-ref, if]
+      changes: !reference [.code-backstage-patterns]
+      when: always
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - scripts/notify-job-failure
