@@ -1,13 +1,20 @@
 #!/bin/sh
-# Sends one Slack message when a pulp release job failed. It names the failed pulp jobs, says how many
-# pulp tasks each job finished, and adds one button per job that opens the job, where it can be
-# retried. If the jobs API does not answer, it links the pipeline failures page instead.
+# Sends one Slack message when a pipeline job failed. It names the failed jobs whose name matches
+# NOTIFY_JOB_REGEX and adds one button per job that opens the job, where it can be retried. If the
+# jobs API does not answer, it links the pipeline failures page instead.
+# Needs NOTIFY_WEBHOOK_URL, NOTIFY_JOB_REGEX, NOTIFY_SUMMARY and NOTIFY_IMPACT. NOTIFY_LIST_LABEL
+# (default "Failed jobs") is the heading of the list of matched jobs.
+# With NOTIFY_ONLY_IF_MATCH=true it sends nothing, and does not need the webhook, when the jobs API
+# answers and no failed job matches. Use it for a job that runs with when: always, because GitLab
+# counts a failed allow_failure job as successful for when: on_failure. If the jobs API does not
+# answer, it sends NOTIFY_UNCHECKED_SUMMARY instead of NOTIFY_SUMMARY and NOTIFY_IMPACT, because the
+# job may have passed.
+# With NOTIFY_PULP_TASK_COUNTS=true it also says how many pulp tasks each job finished.
 set -eu
 
-if [ -z "${PULP_ALERT_SLACK_WEBHOOK_URL:-}" ]; then
-  echo "PULP_ALERT_SLACK_WEBHOOK_URL is not set, cannot send the notification" >&2
-  exit 1
-fi
+: "${NOTIFY_JOB_REGEX:?NOTIFY_JOB_REGEX is not set}"
+: "${NOTIFY_SUMMARY:?NOTIFY_SUMMARY is not set}"
+: "${NOTIFY_IMPACT:?NOTIFY_IMPACT is not set}"
 
 api="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}"
 tmp=$(mktemp -d)
@@ -15,14 +22,28 @@ trap 'rm -rf "$tmp"' EXIT
 
 # The failures page also lists unrelated failed jobs, for example allowed-to-fail lint jobs.
 jobs_url="${api}/pipelines/${CI_PIPELINE_ID}/jobs?scope[]=failed&per_page=100"
+api_ok=true
 jobs_json=$(curl --fail --silent --show-error --globoff --max-time 30 --retry 3 \
-  --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "$jobs_url") || {
+  --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "$jobs_url") || api_ok=false
+: > "$tmp/jobs"
+if $api_ok; then
+  printf '%s' "$jobs_json" |
+    jq -c --arg re "$NOTIFY_JOB_REGEX" '.[] | select(.name | test($re)) | {id, name, web_url}' \
+      > "$tmp/jobs" || { api_ok=false; : > "$tmp/jobs"; }
+fi
+if ! $api_ok; then
   echo "Could not list the failed jobs, linking the failures page instead" >&2
-  jobs_json="[]"
-}
-printf '%s' "$jobs_json" |
-  jq -c '.[] | select(.name | test("^(unstable|stable) pulp")) | {id, name, web_url}' \
-    > "$tmp/pulp_jobs" || : > "$tmp/pulp_jobs"
+fi
+
+if [ "${NOTIFY_ONLY_IF_MATCH:-}" = "true" ] && $api_ok && [ ! -s "$tmp/jobs" ]; then
+  echo "No matching failed job, nothing to send"
+  exit 0
+fi
+
+if [ -z "${NOTIFY_WEBHOOK_URL:-}" ]; then
+  echo "NOTIFY_WEBHOOK_URL is not set, cannot send the notification" >&2
+  exit 1
+fi
 
 # The job token cannot read job logs, so the counts need PULP_ALERT_GITLAB_TOKEN, a project access
 # token with the read_api scope. Without it the counts are left out.
@@ -36,6 +57,7 @@ printf '%s' "$jobs_json" |
 # "skipping, an earlier upload failed for good" for each upload it does not start. Those uploads
 # never start a task, so they are counted separately. Prints nothing when the job log cannot be read.
 task_counts() {
+  [ "${NOTIFY_PULP_TASK_COUNTS:-}" = "true" ] || return 0
   [ -n "${PULP_ALERT_GITLAB_TOKEN:-}" ] || return 0
   status=$(curl --silent --show-error --max-time 20 --retry 1 --output "$tmp/trace" \
     --write-out '%{http_code}' \
@@ -67,15 +89,19 @@ while IFS= read -r job; do
     counts=$(task_counts "$(printf '%s' "$job" | jq -r .id)")
   fi
   printf '%s' "$job" | jq -c --arg counts "$counts" '. + {counts: $counts}' >> "$tmp/enriched"
-done < "$tmp/pulp_jobs"
+done < "$tmp/jobs"
 
-prefix=":warning: A pulp release job failed on \`${CI_COMMIT_REF_NAME}\`. Runner packages are not being published."
-if [ -s "$tmp/enriched" ]; then
-  failed_pulp_jobs=$(jq -rs '.[] |
+list_label="${NOTIFY_LIST_LABEL:-Failed jobs}"
+prefix=":warning: ${NOTIFY_SUMMARY} on \`${CI_COMMIT_REF_NAME}\`. ${NOTIFY_IMPACT}"
+if [ "${NOTIFY_ONLY_IF_MATCH:-}" = "true" ] && ! $api_ok; then
+  unchecked="${NOTIFY_UNCHECKED_SUMMARY:-Could not check whether a job matching ${NOTIFY_JOB_REGEX} failed}"
+  text=":warning: ${unchecked} on \`${CI_COMMIT_REF_NAME}\`. Failed jobs: ${CI_PIPELINE_URL}/failures"
+elif [ -s "$tmp/enriched" ]; then
+  failed_jobs=$(jq -rs '.[] |
     "- <\(.web_url)|\(.name)>" + (if .counts != "" then ": \(.counts)" else "" end)' \
     "$tmp/enriched")
-  text="${prefix} Failed pulp jobs:
-${failed_pulp_jobs}"
+  text="${prefix} ${list_label}:
+${failed_jobs}"
 else
   text="${prefix} Failed jobs: ${CI_PIPELINE_URL}/failures"
 fi
@@ -92,4 +118,4 @@ jq -n --arg text "$text" --slurpfile jobs "$tmp/enriched" '
        {type: "button", text: {type: "plain_text", text: ("Open " + .name + " to retry")[0:75]}, url: .web_url})})))}' |
   curl --fail --silent --show-error --max-time 30 --retry 3 \
     --header "Content-Type: application/json" \
-    --data @- "$PULP_ALERT_SLACK_WEBHOOK_URL"
+    --data @- "$NOTIFY_WEBHOOK_URL"
