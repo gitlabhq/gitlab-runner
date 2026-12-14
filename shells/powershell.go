@@ -544,7 +544,8 @@ func (p *PsWriter) DotEnvVariables(baseFilename string, variables map[string]str
 	p.MkDir(p.TemporaryPath)
 	dotEnvFile := p.TmpFile(baseFilename)
 
-	p.Linef("[System.IO.File]::WriteAllText(%s, @\"\n%s\n\"@)", p.resolvePath(dotEnvFile), helpers.DotEnvEscape(variables))
+	// A single-quoted here-string keeps PowerShell from expanding the values.
+	p.Linef("[System.IO.File]::WriteAllText(%s, @'\n%s\n'@)", p.resolvePath(dotEnvFile), helpers.DotEnvEscape(variables))
 
 	return dotEnvFile
 }

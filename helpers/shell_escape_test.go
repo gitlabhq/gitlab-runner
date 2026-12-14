@@ -7,7 +7,9 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/joho/godotenv"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkEscaping(b *testing.B) {
@@ -167,7 +169,7 @@ func TestDotEnvEscape(t *testing.T) {
 		{
 			name:      "Value with dollar signs",
 			variables: map[string]string{"KEY": "value with $dollar signs"},
-			expected:  "KEY=\"value with $dollar signs\"\n",
+			expected:  "KEY=\"value with \\$dollar signs\"\n",
 		},
 		{
 			name:      "Empty map",
@@ -187,4 +189,22 @@ func TestDotEnvEscape(t *testing.T) {
 			assert.Equal(t, test.expected, output, "variables=%v", test.variables)
 		})
 	}
+}
+
+// TestDotEnvEscapeRoundTrip checks that godotenv, which the cache helpers use
+// to read the env file, gives back the exact values that were escaped.
+func TestDotEnvEscapeRoundTrip(t *testing.T) {
+	variables := map[string]string{
+		"DOLLAR":    "pa$$word $HOME ${HOME} $lower_case",
+		"SUBSHELL":  "a$(echo x)b",
+		"BACKTICK":  "a`echo x`b",
+		"BACKSLASH": `C:\new\path \$HOME \\server \n`,
+		"QUOTES":    `say "hi" and 'bye'`,
+		"NEWLINE":   "one\ntwo\r\nthree",
+		"TAB":       "one\ttwo",
+	}
+
+	got, err := godotenv.Unmarshal(DotEnvEscape(variables))
+	require.NoError(t, err)
+	assert.Equal(t, variables, got)
 }

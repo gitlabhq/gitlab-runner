@@ -139,9 +139,12 @@ func isValidDotEnvKey(key string) bool {
 // The gotdotenv parser unescapes newlines and other characters:
 // https://github.com/joho/godotenv/blob/3a7a19020151b45a29896c9142723efe5b11a061/parser.go#L193-L206
 // Note that \t is not on the list.
+// It also expands $NAME and ${NAME} in double-quoted values, unless the dollar
+// sign is escaped.
 var escapeDotEnvValue = strings.NewReplacer(
 	"\\", "\\\\", // Escape backslashes
 	"\"", "\\\"", // Escape double quotes
+	"$", "\\$", // Escape dollar signs
 	"\n", "\\n", // Escape newlines
 	"\r", "\\r", // Escape carriage returns
 ).Replace
