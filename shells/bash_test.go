@@ -283,7 +283,7 @@ func Test_BashWriter_DotEnvVariables(t *testing.T) {
 				"KEY": "the secret",
 			},
 			writer: BashWriter{TemporaryPath: "foo/bar"},
-			want: `cat << EOF > $PWD/foo/bar/test
+			want: `cat << 'EOF' > $PWD/foo/bar/test
 KEY="the secret"
 EOF
 
@@ -295,7 +295,7 @@ EOF
 				"FOO": "test",
 			},
 			writer: BashWriter{TemporaryPath: "foo/bar"},
-			want: `cat << EOF > $PWD/foo/bar/test
+			want: `cat << 'EOF' > $PWD/foo/bar/test
 FOO="test"
 KEY="one\ntwo"
 EOF
@@ -310,8 +310,8 @@ EOF
 				"TEST": `some \ / thing`,
 			},
 			writer: BashWriter{TemporaryPath: "foo/bar"},
-			want: `cat << EOF > $PWD/foo/bar/test
-BAR="the $DOLLAR_STORE"
+			want: `cat << 'EOF' > $PWD/foo/bar/test
+BAR="the \$DOLLAR_STORE"
 BAZ="some	\r\nthing"
 FOO="the \"right\" stuff"
 TEST="some \\ / thing"

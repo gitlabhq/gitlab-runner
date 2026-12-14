@@ -5247,7 +5247,7 @@ func TestAbstractShell_writeBootVerifyProbesScript(t *testing.T) {
 			runnerCommand: "runner-command",
 			wantContains: []string{
 				"mkdir -p /tmp-dir/boot-verify",
-				"cat << EOF > /tmp-dir/boot-verify/canary.env\nBOOT_VERIFY=\"1\"\nEOF",
+				"cat << 'EOF' > /tmp-dir/boot-verify/canary.env\nBOOT_VERIFY=\"1\"\nEOF",
 				"cd /tmp-dir/boot-verify",
 				"cache-archiver --file canary-upload.zip --timeout 1 --path /tmp-dir/boot-verify/canary.env",
 				"--url $'test://upload/project/0/boot-verify/" + shortToken + "/",

@@ -272,7 +272,8 @@ func (b *BashWriter) DotEnvVariables(baseFilename string, variables map[string]s
 	dotEnvFile := b.TmpFile(baseFilename)
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "cat << EOF > %s\n", dotEnvFile)
+	// The quoted delimiter keeps the shell from expanding the values.
+	fmt.Fprintf(&sb, "cat << 'EOF' > %s\n", dotEnvFile)
 	sb.WriteString(helpers.DotEnvEscape(variables))
 	sb.WriteString("EOF\n")
 

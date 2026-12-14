@@ -1102,8 +1102,8 @@ func Test_PsWriter_Variable_EnvironmentLimit(t *testing.T) {
 }
 
 func Test_PsWriter_DotEnvVariables(t *testing.T) {
-	templateLinux := "New-Item -ItemType directory -Force -Path \"foo/bar\" | out-null$CurrentDirectory = (Resolve-Path ./).Path[System.IO.File]::WriteAllText(\"$CurrentDirectory/foo/bar/test\", @\"\n%s\n\"@)"
-	templateWindows := "New-Item -ItemType directory -Force -Path \"foo\\bar\" | out-null$CurrentDirectory = (Resolve-Path .\\).Path[System.IO.File]::WriteAllText(\"$CurrentDirectory\\foo\\bar\\test\", @\"\n%s\n\"@)"
+	templateLinux := "New-Item -ItemType directory -Force -Path \"foo/bar\" | out-null$CurrentDirectory = (Resolve-Path ./).Path[System.IO.File]::WriteAllText(\"$CurrentDirectory/foo/bar/test\", @'\n%s\n'@)"
+	templateWindows := "New-Item -ItemType directory -Force -Path \"foo\\bar\" | out-null$CurrentDirectory = (Resolve-Path .\\).Path[System.IO.File]::WriteAllText(\"$CurrentDirectory\\foo\\bar\\test\", @'\n%s\n'@)"
 
 	tests := map[string]struct {
 		variables map[string]string

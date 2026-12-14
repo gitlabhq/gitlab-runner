@@ -13,11 +13,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/joho/godotenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/test"
 	"gitlab.com/gitlab-org/gitlab-runner/shells"
@@ -596,4 +598,47 @@ func assertReadGuardDiscriminates(t *testing.T, shell string, w shells.ShellWrit
 	output := runShell(t, shell, t.TempDir(), w, os.Environ())
 	assert.Contains(t, output, readMarker, "the guard must run its block for a readable file")
 	assert.NotContains(t, output, denyMarker, "the guard must skip its block for a file that cannot be read")
+}
+
+// TestDotEnvVariables checks that the shell writes the env file the cache
+// helpers read through --env-file exactly as helpers.DotEnvEscape produced it,
+// without expanding variables, command substitutions or escape sequences, and
+// that godotenv reads the original values back from it.
+func TestDotEnvVariables(t *testing.T) {
+	variables := map[string]string{
+		"DOLLAR":      "pa$$word $HOME ${HOME} $lower_case",
+		"SUBSHELL":    "a$(echo x)b",
+		"BACKTICK":    "a`echo x`b",
+		"BACKSLASH":   `C:\new\path \$HOME \\server`,
+		"QUOTES":      `say "hi" and 'bye'`,
+		"NEWLINE":     "one\ntwo",
+		"TERMINATORS": "EOF \"@ '@",
+	}
+
+	shellstest.OnEachShellWithWriter(t, func(t *testing.T, shell string, writer shells.ShellWriter) {
+		// A job always has a temporary directory, and the env file goes there.
+		switch w := writer.(type) {
+		case *shells.BashWriter:
+			w.TemporaryPath = "tmp"
+		case *shells.PsWriter:
+			w.TemporaryPath = "tmp"
+		}
+
+		tmpDir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(tmpDir, "tmp"), 0o755))
+
+		envFile := writer.DotEnvVariables("test.env", variables)
+		require.True(t, strings.HasSuffix(envFile, "test.env"), "unexpected env file path %q", envFile)
+
+		runShell(t, shell, tmpDir, writer, os.Environ())
+
+		envFilePath := filepath.Join(tmpDir, "tmp", "test.env")
+		content, err := os.ReadFile(envFilePath)
+		require.NoError(t, err)
+		assert.Equal(t, helpers.DotEnvEscape(variables), strings.ReplaceAll(string(content), "\r\n", "\n"))
+
+		got, err := godotenv.Read(envFilePath)
+		require.NoError(t, err)
+		assert.Equal(t, variables, got)
+	})
 }
