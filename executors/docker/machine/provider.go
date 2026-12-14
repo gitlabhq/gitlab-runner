@@ -868,14 +868,42 @@ func (m *machineProvider) intermediateMachineList(excludedMachines []string) []s
 }
 
 func (m *machineProvider) loadMachines(config *common.RunnerConfig) (machines []string, err error) {
+	// Also note the machines being created before listing: one that finishes
+	// while `docker-machine ls` runs is otherwise in neither list.
+	creating := m.intermediateMachineList(nil)
+
 	machines, err = m.machine.List()
 	if err != nil {
 		return nil, err
 	}
 
 	machines = append(machines, m.intermediateMachineList(machines)...)
+	machines = append(machines, m.stillTracked(creating, machines)...)
 	machines = filterMachineList(machines, machineFilter(config))
 	return
+}
+
+// stillTracked returns the names the provider still tracks, except excludedMachines.
+// intermediateMachineList can't be reused: these machines may have finished creating.
+func (m *machineProvider) stillTracked(names, excludedMachines []string) []string {
+	excluded := make(map[string]struct{}, len(excludedMachines))
+	for _, name := range excludedMachines {
+		excluded[name] = struct{}{}
+	}
+
+	m.lock.RLock()
+	defer m.lock.RUnlock()
+
+	var tracked []string
+	for _, name := range names {
+		if _, ok := excluded[name]; ok {
+			continue
+		}
+		if _, ok := m.details[name]; ok {
+			tracked = append(tracked, name)
+		}
+	}
+	return tracked
 }
 
 func (m *machineProvider) Acquire(config *common.RunnerConfig) (common.ExecutorData, error) {
