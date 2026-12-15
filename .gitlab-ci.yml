@@ -7,7 +7,6 @@ stages:
   - release
   - test kubernetes integration
   - postrelease
-  - deploy
   - rebase
   - docs
 
@@ -32,7 +31,6 @@ include:
   - local: /.gitlab/ci/package.gitlab-ci.yml
   - local: /.gitlab/ci/release.gitlab-ci.yml
   - local: /.gitlab/ci/postrelease.gitlab-ci.yml
-  - local: /.gitlab/ci/deploy.gitlab-ci.yml
   # Uses `secrets`, which dev.gitlab.org rejects and fork MR pipelines can't use.
   - local: /.gitlab/ci/docs.gitlab-ci.yml
     rules:
