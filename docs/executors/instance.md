@@ -122,14 +122,9 @@ When `use_static_credentials` in `[runners.autoscaler.connector_config]` is `fal
 
 ## Preemptive mode
 
-With fleeting and taskscaler:
-
-- When turned on, the runner manager does not request new CI/CD jobs until idle instances are available.
-  In this mode, CI/CD jobs run almost immediately.
-- If preemptive mode is turned off, the runner manager requests new CI/CD jobs regardless of whether idle instances are available to run those jobs.
-  The number of jobs is based on `max_instances` and `capacity_per_instance`.
-  In this mode, start times for CI/CD jobs are slower.
-  You might be unable to provision new instances and so CI/CD jobs might not run.
+Preemptive mode controls whether the runner requests jobs only when idle capacity is available.
+Preemptive mode is turned on by default when `idle_count` is greater than `0`. For more information,
+see [preemptive mode](../configuration/advanced-configuration.md#preemptive-mode).
 
 ## AWS autoscaling group configuration examples
 

@@ -1752,7 +1752,11 @@ Consider the following information when enabling the state storage feature:
 
 ## The `[[runners.autoscaler.policy]]` sections
 
-**Note** - `idle_count` in this context refers to the number of jobs, not the number of autoscaled machines as in the legacy autoscaling method.
+> [!note]
+> In this context, `idle_count` is the number of jobs, not the number of autoscaled machines as in
+> the legacy autoscaling method. For example, with `capacity_per_instance = 4` and `idle_count = 4`,
+> the runner keeps capacity for at least four more jobs. This capacity fits on one instance,
+> so the runner does not keep four idle instances.
 
 | Parameter            | Description |
 |----------------------|-------------|
@@ -1762,7 +1766,7 @@ Consider the following information when enabling the state storage feature:
 | `idle_time`          | The amount of time that an instance can be idle before it is terminated. |
 | `scale_factor`       | The target idle capacity we want to be immediately available for jobs, on top of the `idle_count`, as a factor of the current in use capacity. Defaults to `0.0`. |
 | `scale_factor_limit` | The maximum capacity the `scale_factor` calculation can yield. |
-| `preemptive_mode`    | With preemptive mode turned on, jobs are requested only when an instance is confirmed to be available. This action allows jobs to start almost immediately without provisioning delays. When preemptive mode is turned off, jobs are requested first, and then the system attempts to find or provision the necessary capacity. |
+| `preemptive_mode`    | When turned on, the runner requests jobs only when idle capacity is available. Takes effect only when `idle_count` is greater than `0`. Default: `true` when `idle_count` is greater than `0`, otherwise `false`. For more information, see [preemptive mode](#preemptive-mode). |
 
 To decide whether to remove an idle instance, the taskscaler compares `idle_time` against the instance's idle duration.
 The idle period of each instance is calculated from the time the instance:
@@ -1789,6 +1793,28 @@ In the following example, the idle count `1` is used between 08:00 and 15:59, Mo
   idle_time         = "30m0s"
   periods           = ["* 8-15 * * mon-fri"]
 ```
+
+### Preemptive mode
+
+Preemptive mode controls when the runner requests jobs from GitLab:
+
+- When preemptive mode is turned on, the runner requests a job only when idle capacity is already available.
+  Jobs start almost immediately. When all idle capacity is in use, the runner stops requesting jobs
+  until new instances are ready. During this time, jobs stay pending in GitLab unless another runner picks them up.
+- When preemptive mode is turned off, the runner requests jobs while `max_instances` and `capacity_per_instance` allow more capacity.
+  If no idle capacity is available, the runner creates an instance for the job, and the job waits for it to start.
+  If the instance is not ready within the `instance_acquire_timeout` period (default: `15m`), the runner logs a
+  `Preparation failed: unable to acquire instance` message and tries again. Each new attempt waits another full
+  `instance_acquire_timeout` period. The runner makes up to three attempts, so with the default settings the job fails after about 45 minutes.
+  If [`prepare_timeout`](#prepare-stage-timeout) or the job timeout is shorter, the job fails when that timeout is reached instead.
+
+The active policy's `idle_count` and `preemptive_mode` settings decide whether preemptive mode is turned on:
+
+| `idle_count`     | `preemptive_mode`  | Description |
+|------------------|--------------------|-------------|
+| `0`              | Any value          | Turned off. The runner requests jobs without waiting for idle capacity. If no idle capacity is available, jobs wait for an instance to start. |
+| Greater than `0` | Not set, or `true` | Turned on. |
+| Greater than `0` | `false`            | Turned off. |
 
 ### Periods syntax
 
