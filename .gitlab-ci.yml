@@ -7,7 +7,6 @@ stages:
   - release
   - test kubernetes integration
   - postrelease
-  - deploy
   - rebase
   - docs
 
@@ -32,7 +31,6 @@ include:
   - local: /.gitlab/ci/package.gitlab-ci.yml
   - local: /.gitlab/ci/release.gitlab-ci.yml
   - local: /.gitlab/ci/postrelease.gitlab-ci.yml
-  - local: /.gitlab/ci/deploy.gitlab-ci.yml
   - local: /.gitlab/ci/docs.gitlab-ci.yml
   - local: /.gitlab/ci/rebase.gitlab-ci.yml
   - local: /.gitlab/ci/hosted-runners-bridge.gitlab-ci.yml
