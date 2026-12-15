@@ -304,6 +304,60 @@ concurrent = 10
       idle_time = "20m0s"
 ```
 
+## Pull images with Docker credential helpers
+
+The runner manager resolves registry credentials, not the autoscaled instances. Before the runner manager asks
+the Docker daemon on the instance to pull the job, service, or helper image, it looks up the credentials for
+the registry. It then passes them to the daemon as part of the image pull. As a result:
+
+- Install the `docker-credential-<name>` binary on the runner manager host, in the `PATH` of the
+  user that runs GitLab Runner. You do not need to install it on the instances.
+- The helper uses the cloud identity of the runner manager host, for example, the instance profile.
+  GitLab Runner does not use the identity of the instances for these pulls.
+- GitLab Runner does not use credential helpers configured in a Docker configuration file on the
+  instances for these pulls.
+
+A job can reference a credential helper in its `DOCKER_AUTH_CONFIG` variable only if the helper is
+listed in [`allowed_docker_credential_helpers`](../configuration/advanced-configuration.md#restrict-docker-credential-helpers).
+Helpers referenced in the `~/.docker/config.json` file of the runner manager do not need to be listed.
+
+This behavior applies only to images that GitLab Runner pulls. Commands in the job script, such as
+`docker pull` with Docker-in-Docker, run on the instance and use the credentials available in the
+job environment.
+
+### Example: Pull images from Amazon Elastic Container Registry
+
+To pull images from Amazon Elastic Container Registry (Amazon ECR) with the
+[`amazon-ecr-credential-helper`](https://github.com/awslabs/amazon-ecr-credential-helper):
+
+1. On the runner manager host, install the `docker-credential-ecr-login` binary in the `PATH` of the
+   user that runs GitLab Runner.
+1. Give the runner manager host AWS credentials that can pull from the repository. For example,
+   attach an instance profile with the `AmazonEC2ContainerRegistryReadOnly` managed policy.
+1. In the `config.toml`, allow the helper for your registry:
+
+   ```toml
+   [[runners]]
+     executor = "docker-autoscaler"
+     [runners.allowed_docker_credential_helpers]
+       "ecr-login" = ["<aws_account_id>.dkr.ecr.<region>.amazonaws.com"]
+   ```
+
+1. In the project, set the `DOCKER_AUTH_CONFIG` CI/CD variable:
+
+   ```json
+   {
+     "credHelpers": {
+       "<aws_account_id>.dkr.ecr.<region>.amazonaws.com": "ecr-login"
+     }
+   }
+   ```
+
+Alternatively, add the same `credHelpers` entry to `~/.docker/config.json` for the user that runs
+GitLab Runner on the runner manager host. You can then skip the last two steps, and every job the
+runner runs can pull from the registry. On shared runners, see
+[usage of Docker credential helpers](../security/_index.md#usage-of-docker-credential-helpers).
+
 ## Suspend and resume job environments
 
 {{< details >}}
