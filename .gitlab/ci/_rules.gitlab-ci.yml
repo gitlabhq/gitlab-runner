@@ -370,14 +370,6 @@
 # Tags rules #
 ##############
 
-.instance-runner-tags: &instance-runner-tags
-  RUNNER_TAG_DEFAULT: "gitlab-org"
-  RUNNER_TAG_DOCKER: "gitlab-org-docker"
-  RUNNER_TAG_2XLARGE: "saas-linux-2xlarge-amd64"
-  RUNNER_TAG_MEDIUM: "saas-linux-medium-amd64"
-  RUNNER_TAG_WINDOWS_2019: "windows-1809"
-  RUNNER_TAG_WINDOWS_2022: "windows-21h1"
-
 .rules:kubernetes:tag:if-not-canonical:
   rules:
     - <<: *if-not-canonical-namespace
@@ -386,12 +378,6 @@
         KUBERNETES_RUNNER_TAG: gitlab-org
         # forks share one Go cache across branches instead of pulling a main cache that nothing fills
         GO_CACHE_POLICY: pull-push
-    - if: '$USE_PILOT_RUNNERS == "false" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-      variables:
-        <<: *instance-runner-tags
-        GO_CACHE_POLICY: pull-push
-    - if: '$USE_PILOT_RUNNERS == "false"'
-      variables: *instance-runner-tags
     - <<: *if-default-branch
       variables:
         GO_CACHE_POLICY: pull-push
