@@ -2252,7 +2252,7 @@ func TestRequestBottleneckWarning(t *testing.T) {
 	}
 }
 
-func TestRunCommand_requestJob_HandlesUpdateAbort(t *testing.T) {
+func TestRunCommand_prepareJob_HandlesUpdateAbort(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
 			Token: "test-token",
@@ -2281,18 +2281,19 @@ func TestRunCommand_requestJob_HandlesUpdateAbort(t *testing.T) {
 		network: network,
 	}
 
-	trace, response, _, err := cmd.requestJob(runner, nil)
+	response, _ := cmd.fetchJob(runner, nil)
+	require.Equal(t, jobData, response)
+	trace, err := cmd.prepareJob(runner, response)
 
-	// When UpdateJob returns UpdateAbort, requestJob should return nil
+	// When UpdateJob returns UpdateAbort, prepareJob should return nil
 	assert.Nil(t, trace, "Should return nil trace when update is aborted")
-	assert.Nil(t, response, "Should return nil response when update is aborted")
 	assert.Nil(t, err, "Should return nil error when update is aborted")
 
 	network.AssertExpectations(t)
 	mockTrace.AssertExpectations(t)
 }
 
-func TestRunCommand_requestJob_PassesJobCredentialsToProcessJob(t *testing.T) {
+func TestRunCommand_prepareJob_PassesJobCredentialsToProcessJob(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
 			Token: "test-token",
@@ -2316,7 +2317,7 @@ func TestRunCommand_requestJob_PassesJobCredentialsToProcessJob(t *testing.T) {
 
 	network.On("RequestJob", mock.Anything, *runner, mock.Anything).Return(jobData, true)
 	network.On("ProcessJob", *runner, jobCredentials).Return(mockTrace, nil)
-	// UpdateAbort ends requestJob once the credentials have been passed on
+	// UpdateAbort ends prepareJob once the credentials have been passed on
 	network.On("UpdateJob", *runner, jobCredentials, mock.Anything).
 		Return(common.UpdateJobResult{State: common.UpdateAbort})
 
@@ -2324,14 +2325,15 @@ func TestRunCommand_requestJob_PassesJobCredentialsToProcessJob(t *testing.T) {
 		network: network,
 	}
 
-	trace, response, _, err := cmd.requestJob(runner, nil)
+	response, _ := cmd.fetchJob(runner, nil)
+	require.Equal(t, jobData, response)
+	trace, err := cmd.prepareJob(runner, response)
 
 	assert.Nil(t, trace)
-	assert.Nil(t, response)
 	assert.NoError(t, err)
 }
 
-func TestRunCommand_requestJob_HandlesCancelRequested(t *testing.T) {
+func TestRunCommand_prepareJob_HandlesCancelRequested(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
 			Token: "test-token",
@@ -2366,18 +2368,19 @@ func TestRunCommand_requestJob_HandlesCancelRequested(t *testing.T) {
 		configfile: configfile.New(configName),
 	}
 
-	trace, response, _, err := cmd.requestJob(runner, nil)
+	response, _ := cmd.fetchJob(runner, nil)
+	require.Equal(t, jobData, response)
+	trace, err := cmd.prepareJob(runner, response)
 
-	// When UpdateJob has CancelRequested=true, requestJob should return nil
+	// When UpdateJob has CancelRequested=true, prepareJob should return nil
 	assert.Nil(t, trace, "Should return nil trace when job is being canceled")
-	assert.Nil(t, response, "Should return nil response when job is being canceled")
 	assert.Nil(t, err, "Should return nil error when job is being canceled")
 
 	network.AssertExpectations(t)
 	mockTrace.AssertExpectations(t)
 }
 
-func TestRunCommand_requestJob_ContinuesWhenUpdateSucceeds(t *testing.T) {
+func TestRunCommand_prepareJob_ContinuesWhenUpdateSucceeds(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
 			Token: "test-token",
@@ -2405,18 +2408,19 @@ func TestRunCommand_requestJob_ContinuesWhenUpdateSucceeds(t *testing.T) {
 		network: network,
 	}
 
-	trace, response, _, err := cmd.requestJob(runner, nil)
+	response, _ := cmd.fetchJob(runner, nil)
+	require.Equal(t, jobData, response)
+	trace, err := cmd.prepareJob(runner, response)
 
-	// When UpdateJob succeeds, requestJob should continue and return the job
+	// When UpdateJob succeeds, prepareJob should continue and return the trace
 	assert.Equal(t, mockTrace, trace, "Should return the job trace when update succeeds")
-	assert.Equal(t, jobData, response, "Should return the job response when update succeeds")
 	assert.Nil(t, err, "Should return no error when update succeeds")
 
 	network.AssertExpectations(t)
 	mockTrace.AssertExpectations(t)
 }
 
-func TestRunCommand_requestJob_ReturnsNilWhenNoJob(t *testing.T) {
+func TestRunCommand_fetchJob_ReturnsNilWhenNoJob(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
 			Token: "test-token",
@@ -2431,12 +2435,10 @@ func TestRunCommand_requestJob_ReturnsNilWhenNoJob(t *testing.T) {
 		network: network,
 	}
 
-	trace, response, _, err := cmd.requestJob(runner, nil)
+	response, _ := cmd.fetchJob(runner, nil)
 
-	// When no job is available, requestJob should return nil without calling UpdateJob
-	assert.Nil(t, trace, "Should return nil trace when no job available")
+	// When no job is available, fetchJob should return nil without calling UpdateJob
 	assert.Nil(t, response, "Should return nil response when no job available")
-	assert.Nil(t, err, "Should return nil error when no job available")
 
 	network.AssertExpectations(t)
 }
@@ -2535,7 +2537,7 @@ func TestUsageLoggerStoreLoadNil(t *testing.T) {
 	assert.Nil(t, mr.loadUsageLogger())
 }
 
-func TestRunCommand_requestJob_CancelRequestedReportsFinalState(t *testing.T) {
+func TestRunCommand_prepareJob_CancelRequestedReportsFinalState(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
 			Token: "test-token",
@@ -2569,17 +2571,18 @@ func TestRunCommand_requestJob_CancelRequestedReportsFinalState(t *testing.T) {
 		configfile: configfile.New(configName),
 	}
 
-	trace, response, _, err := cmd.requestJob(runner, nil)
+	response, _ := cmd.fetchJob(runner, nil)
+	require.Equal(t, jobData, response)
+	trace, err := cmd.prepareJob(runner, response)
 
 	assert.Nil(t, trace, "Should return nil trace when cancel was requested")
-	assert.Nil(t, response, "Should return nil response when cancel was requested")
 	assert.Nil(t, err, "Should return nil error when cancel was requested")
 
 	network.AssertExpectations(t)
 	mockTrace.AssertExpectations(t)
 }
 
-func TestRunCommand_requestJob_UpdateAbortStillFinishesWithoutFinalState(t *testing.T) {
+func TestRunCommand_prepareJob_UpdateAbortStillFinishesWithoutFinalState(t *testing.T) {
 	runner := &common.RunnerConfig{
 		RunnerCredentials: common.RunnerCredentials{
 			Token: "test-token",
@@ -2609,11 +2612,134 @@ func TestRunCommand_requestJob_UpdateAbortStillFinishesWithoutFinalState(t *test
 		configfile: configfile.New(configName),
 	}
 
-	trace, response, _, err := cmd.requestJob(runner, nil)
+	response, _ := cmd.fetchJob(runner, nil)
+	require.Equal(t, jobData, response)
+	trace, err := cmd.prepareJob(runner, response)
 
 	assert.Nil(t, trace, "Should return nil trace when update is aborted")
-	assert.Nil(t, response, "Should return nil response when update is aborted")
 	assert.Nil(t, err, "Should return nil error when update is aborted")
+
+	network.AssertExpectations(t)
+	mockTrace.AssertExpectations(t)
+}
+
+func TestRunCommand_processBuildOnRunner_ReleasesRequestSlotBeforeUpdateJob(t *testing.T) {
+	runner := &common.RunnerConfig{
+		RequestConcurrency: 1,
+		RunnerCredentials: common.RunnerCredentials{
+			Token: "test-token",
+		},
+	}
+
+	jobData := &spec.Job{
+		ID:    123,
+		Token: "job-token",
+	}
+
+	updateStarted := make(chan struct{})
+	releaseUpdate := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseUpdate:
+		default:
+			close(releaseUpdate)
+		}
+	})
+
+	network := common.NewMockNetwork(t)
+	mockTrace := common.NewMockJobTrace(t)
+	mockTrace.On("SetFailuresCollector", mock.Anything).Return()
+	mockTrace.On("Finish").Return().Once()
+
+	provider := common.NewMockExecutorProvider(t)
+	provider.On("GetFeatures", mock.Anything).Return(nil).Once()
+	provider.On("Acquire", runner).Return(nil, nil).Maybe()
+	provider.On("Release", runner, mock.Anything).Return().Maybe()
+
+	network.On("RequestJob", mock.Anything, *runner, mock.Anything).Return(jobData, true).Once()
+	network.On("ProcessJob", *runner, mock.AnythingOfType("*common.JobCredentials")).Return(mockTrace, nil).Once()
+	network.On("UpdateJob", *runner, mock.AnythingOfType("*common.JobCredentials"), mock.AnythingOfType("common.UpdateJobInfo")).
+		Run(func(mock.Arguments) {
+			close(updateStarted)
+			<-releaseUpdate
+		}).
+		Return(common.UpdateJobResult{State: common.UpdateAbort}).Once()
+
+	configName := filepath.Join(t.TempDir(), "config-release-request")
+	cmd := &RunCommand{
+		network:      network,
+		ConfigFile:   configName,
+		configfile:   configfile.New(configName),
+		buildsHelper: newBuildsHelper(),
+	}
+
+	require.True(t, cmd.buildsHelper.acquireRequest(runner))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.processBuildOnRunner(runner, nil, provider, nil, func() {})
+	}()
+
+	select {
+	case <-updateStarted:
+	case err := <-done:
+		require.FailNow(t, "processBuildOnRunner returned before UpdateJob", "err: %v", err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "timed out waiting for UpdateJob")
+	}
+	assert.True(t, cmd.buildsHelper.acquireRequest(runner), "request slot should be released before UpdateJob runs")
+	close(releaseUpdate)
+
+	require.NoError(t, <-done)
+	network.AssertExpectations(t)
+	mockTrace.AssertExpectations(t)
+}
+
+func TestRunCommand_processBuildOnRunner_AdaptiveConcurrencyUsesFetchJobOutcome(t *testing.T) {
+	runner := &common.RunnerConfig{
+		RequestConcurrency: 4,
+		RunnerCredentials: common.RunnerCredentials{
+			Token: "test-token",
+		},
+		RunnerSettings: common.RunnerSettings{
+			FeatureFlags: map[string]bool{
+				featureflags.UseAdaptiveRequestConcurrency: true,
+			},
+		},
+	}
+
+	jobData := &spec.Job{
+		ID:    124,
+		Token: "job-token",
+	}
+
+	network := common.NewMockNetwork(t)
+	mockTrace := common.NewMockJobTrace(t)
+	mockTrace.On("SetFailuresCollector", mock.Anything).Return()
+	mockTrace.On("Finish").Return().Once()
+
+	provider := common.NewMockExecutorProvider(t)
+	provider.On("GetFeatures", mock.Anything).Return(nil).Once()
+
+	network.On("RequestJob", mock.Anything, *runner, mock.Anything).Return(jobData, true).Once()
+	network.On("ProcessJob", *runner, mock.AnythingOfType("*common.JobCredentials")).Return(mockTrace, nil).Once()
+	network.On("UpdateJob", *runner, mock.AnythingOfType("*common.JobCredentials"), mock.AnythingOfType("common.UpdateJobInfo")).
+		Return(common.UpdateJobResult{State: common.UpdateAbort}).Once()
+
+	configName := filepath.Join(t.TempDir(), "config-adaptive-signal")
+	cmd := &RunCommand{
+		network:      network,
+		ConfigFile:   configName,
+		configfile:   configfile.New(configName),
+		buildsHelper: newBuildsHelper(),
+	}
+
+	require.True(t, cmd.buildsHelper.acquireRequest(runner))
+	counter := cmd.buildsHelper.getRunnerCounter(runner)
+	counter.adaptiveConcurrencyLimit = 2
+
+	require.NoError(t, cmd.processBuildOnRunner(runner, nil, provider, nil, func() {}))
+	assert.InDelta(t, 2.2, counter.adaptiveConcurrencyLimit, 0.001)
 
 	network.AssertExpectations(t)
 	mockTrace.AssertExpectations(t)
