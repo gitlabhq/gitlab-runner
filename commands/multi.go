@@ -1326,10 +1326,16 @@ func (mr *RunCommand) processBuildOnRunner(
 	}
 
 	// Receive a new build
-	trace, jobData, retried, err := mr.requestJob(runner, sessionInfo)
-	// Release job request
+	jobData, retried := mr.fetchJob(runner, sessionInfo)
+	// Release job request before ProcessJob and mark-running UpdateJob so a
+	// rate-limited (429) PUT /jobs/:id cannot stall new job pickup.
 	mr.buildsHelper.releaseRequest(runner, jobData != nil, retried)
-	if err != nil || jobData == nil {
+	if jobData == nil {
+		return nil
+	}
+
+	trace, err := mr.prepareJob(runner, jobData)
+	if err != nil || trace == nil {
 		return err
 	}
 	defer func() { mr.traceOutcome(trace, err) }()
@@ -1478,26 +1484,29 @@ func (mr *RunCommand) createSession(provider common.ExecutorProvider) (*session.
 	return sess, sessionInfo, err
 }
 
-// requestJob will check if the runner can send another concurrent request to
-// GitLab, if not the return value is nil.
+// fetchJob sends one job request to GitLab and returns the job, or nil if
+// GitLab returned none.
 //
-// The returned `retried` flag covers only the initial job pickup: it is
-// snapshotted before any post-pickup network calls so ProcessJob/UpdateJob
-// retries cannot pollute the adaptive-concurrency signal.
-func (mr *RunCommand) requestJob(
+// The returned `retried` flag covers only this job request. ProcessJob and
+// UpdateJob run later in prepareJob, so their retries cannot pollute the
+// adaptive-concurrency signal.
+func (mr *RunCommand) fetchJob(
 	runner *common.RunnerConfig,
 	sessionInfo *common.SessionInfo,
-) (common.JobTrace, *spec.Job, bool, error) {
+) (*spec.Job, bool) {
 	reqCtx, retriedFlag := network.WithRetryTracker(context.Background())
 
 	jobData, healthy := mr.doJobRequest(reqCtx, runner, sessionInfo)
 	retried := retriedFlag.Load()
 	mr.healthHelper.markHealth(runner, healthy)
 
-	if jobData == nil {
-		return nil, nil, retried, nil
-	}
+	return jobData, retried
+}
 
+func (mr *RunCommand) prepareJob(
+	runner *common.RunnerConfig,
+	jobData *spec.Job,
+) (common.JobTrace, error) {
 	// Inject metrics collector into JobInputs
 	jobData.Inputs.SetMetricsCollector(mr.inputsMetricsCollector)
 
@@ -1519,7 +1528,7 @@ func (mr *RunCommand) requestJob(
 
 		// send failure once
 		mr.network.UpdateJob(*runner, jobCredentials, jobInfo)
-		return nil, nil, retried, err
+		return nil, err
 	}
 
 	if err := errors.Join(jobData.UnsupportedOptions(),
@@ -1532,7 +1541,7 @@ func (mr *RunCommand) requestJob(
 		})
 		logTerminationError(mr.log(), "Fail", err)
 
-		return nil, nil, retried, err
+		return nil, err
 	}
 
 	trace.SetFailuresCollector(mr.failuresCollector)
@@ -1544,16 +1553,16 @@ func (mr *RunCommand) requestJob(
 
 	if updateResult.State == common.UpdateAbort {
 		trace.Finish()
-		return nil, nil, retried, nil
+		return nil, nil
 	}
 
 	if updateResult.CancelRequested {
 		err := trace.Fail(common.ErrJobCanceled, common.JobFailureData{Reason: common.JobCanceled})
 		logTerminationError(mr.log(), "Fail", err)
-		return nil, nil, retried, nil
+		return nil, nil
 	}
 
-	return trace, jobData, retried, nil
+	return trace, nil
 }
 
 func (mr *RunCommand) executorSupportsNativeSteps(runnerConfig *common.RunnerConfig) bool {
