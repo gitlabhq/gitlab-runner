@@ -1721,9 +1721,20 @@ func TestRunCommand_configReloadingRegression(t *testing.T) {
 	require.NoError(t, c.reloadConfig())
 	require.NoError(t, c.reloadConfig())
 
+	// the counting goroutine also runs the automatic reload, so it must
+	// drain both forced reloads before the mtime changes
+	require.Eventually(t, func() bool {
+		return configReloadedCount.Load() >= 2
+	}, 3*time.Second, 10*time.Millisecond)
+
 	// trigger automatic reload (by changing time of config file) and wait
 	update := time.Now().Add(time.Second)
 	require.NoError(t, os.Chtimes(configName, update, update))
+
+	// wait for automatic reload to land
+	require.Eventually(t, func() bool {
+		return configReloadedCount.Load() >= 3
+	}, 3*time.Second, 10*time.Millisecond)
 
 	// sleep for 5 times the reload config interval to make sure we don't reload
 	// more than we should
