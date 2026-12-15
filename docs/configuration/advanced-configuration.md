@@ -1702,11 +1702,25 @@ the empty values that the plugin cannot determine.
 | `protocol_port`          | The port used to establish connection based on the specified protocol. Defaults to `ssh:22`, `winrm+http:5985`, `winrm+https:5986`. |
 | `username`               | The username used to connect with. |
 | `password`               | The password used to connect with. |
-| `key_path`               | The path to a private key file. The key is used to connect to instances over SSH, or by the plugin to dynamically provision credentials. |
-| `use_static_credentials` | Disabled automatic credential provisioning. Default: `false`. |
+| `key_path`               | The path to a private key file. The key is used to connect to instances over SSH, or by the plugin to dynamically provision credentials, such as to decrypt the AWS Windows password. |
+| `use_static_credentials` | Disables automatic credential provisioning. Default: `false`. |
 | `keepalive`              | The connection keepalive duration. |
 | `timeout`                | The connection timeout duration. |
 | `use_external_addr`      | Whether to use the external address provided by the plugin. If the plugin only returns an internal address, it is used regardless of this setting. Default: `false`. |
+
+### Connection credentials for each plugin
+
+When `use_static_credentials` is `false`, which is the default, the plugin provides the credentials
+for each instance. The official plugins do this in different ways:
+
+| Plugin | SSH (Linux and macOS) | WinRM (Windows) |
+|--------|-----------------------|-----------------|
+| [AWS](https://gitlab.com/gitlab-org/fleeting/plugins/aws) | Sends an SSH public key to the instance through EC2 Instance Connect. Uses the key in `key_path`, or generates a key. The default username is `ec2-user`. Requires the `ec2-instance-connect:SendSSHPublicKey` permission. | Gets the password that AWS provisions, and decrypts it with the key in `key_path`. Set `key_path` to the RSA private key of the EC2 key pair that the instances launch with, for example, in the launch template. Requires the `ec2:GetPasswordData` permission. |
+| [Google Cloud](https://gitlab.com/gitlab-org/fleeting/plugins/googlecloud) | Adds an SSH public key to the `ssh-keys` metadata of the instance. Uses the key in `key_path`, or generates a key. The default username is `fleeting`. Requires the `compute.instances.setMetadata` permission. | Generates a key, adds it to the `windows-keys` metadata of the instance, and reads the encrypted password that Google Cloud writes to the serial port. The plugin does not use `key_path` and has no default username, so set `username`, for example, to `Administrator`. For `winrm+https`, the plugin provides no password, so set `password` and `use_static_credentials = true`. Requires the `compute.instances.setMetadata` and `compute.instances.getSerialPortOutput` permissions. |
+| [Azure](https://gitlab.com/gitlab-org/fleeting/plugins/azure) | Does not provide SSH keys. Set `key_path` and `use_static_credentials = true`, and add the matching public key to the instances, for example, in the scale set OS profile. | Provides no password, because Azure does not return the scale set admin password. Set `password` and `use_static_credentials = true`. |
+
+When `use_static_credentials` is `true`, the plugin does not provide credentials.
+Set `username`, and set `password` or `key_path`, in `[runners.autoscaler.connector_config]`.
 
 ## The `[runners.autoscaler.state_storage]` section
 
