@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
 )
 
@@ -209,4 +210,32 @@ func TestTerminateViaConsole(t *testing.T) {
 			assert.Equal(t, tt.expectedCalls, calls)
 		})
 	}
+}
+
+// TestKillerSharesJobObjectCloseWithCommand checks that the killer closes the
+// job object through the command's own sync.Once. ForceKill closes it after
+// killing the process and the caller's Wait closes it again, so a killer
+// holding a copy of the command closed the handle twice. The second close can
+// destroy a handle Windows has given to something else in the meantime, which
+// crashed test binaries with "fatal error: runtime.semawakeup".
+func TestKillerSharesJobObjectCloseWithCommand(t *testing.T) {
+	jobObject, err := CreateJobObject()
+	require.NoError(t, err)
+
+	cmd := &osCmd{
+		options:   CommandOptions{UseWindowsJobObject: true},
+		jobObject: jobObject,
+	}
+
+	k, ok := newKiller(NewMockLogger(t), cmd).(*windowsKiller)
+	require.True(t, ok)
+	require.Same(t, cmd, k.cmd, "the killer must share the caller's command, so one sync.Once guards the close")
+
+	// The close ForceKill makes once taskkill has run. Calling it directly
+	// keeps the test free of a real process.
+	k.cmd.closeJobObject()
+
+	cmd.once.Do(func() {
+		t.Error("Wait would close the job object again after the killer closed it")
+	})
 }

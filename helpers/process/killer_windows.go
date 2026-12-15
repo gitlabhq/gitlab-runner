@@ -13,7 +13,11 @@ import (
 
 type windowsKiller struct {
 	logger Logger
-	cmd    osCmd
+	// cmd is shared with the caller, not copied: ForceKill and the caller's
+	// Wait both close the job object, and only the command's sync.Once keeps
+	// that to a single CloseHandle. A second close can destroy a handle that
+	// Windows has since given to something else, such as a Go runtime event.
+	cmd *osCmd
 }
 
 func newKiller(logger Logger, cmd Commander) killer {
@@ -24,7 +28,7 @@ func newKiller(logger Logger, cmd Commander) killer {
 
 	return &windowsKiller{
 		logger: logger,
-		cmd:    *osCmd,
+		cmd:    osCmd,
 	}
 }
 
