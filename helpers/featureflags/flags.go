@@ -278,10 +278,13 @@ var flags = []FeatureFlag{
 			"(../executors/kubernetes/_index.md#overwrite-generated-pod-specifications).",
 	},
 	{
-		Name:         EnableSecretResolvingFailsIfMissing,
-		DefaultValue: true,
-		Deprecated:   false,
-		Description:  "When enabled, secret resolving fails if the value cannot be found.",
+		Name:            EnableSecretResolvingFailsIfMissing,
+		DefaultValue:    true,
+		Deprecated:      true,
+		ToBeRemovedWith: "20.0",
+		Description: "When enabled, secret resolving fails if the value cannot be found. " +
+			"Deprecated: This flag will be removed in GitLab Runner 20.0, " +
+			"after which secret resolution always fails if the value cannot be found.",
 	},
 	{
 		Name:         PrintPodEvents,
