@@ -60,6 +60,12 @@ provider's autoscaling resource. When multiple systems attempt to manage the sam
 resource, they might issue conflicting scaling commands, resulting in unpredictable behavior, job
 failures, and potentially higher costs.
 
+### Preemptive mode
+
+Preemptive mode controls whether the runner requests jobs only when idle capacity is available.
+Preemptive mode is turned on by default when `idle_count` is greater than `0`. For more information,
+see [preemptive mode](../configuration/advanced-configuration.md#preemptive-mode).
+
 ### Configure an AWS Auto Scaling group
 
 The Docker Autoscaler manages all scaling for an AWS Auto Scaling group.
