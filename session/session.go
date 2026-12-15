@@ -124,7 +124,7 @@ func (s *Session) proxyHandler(w http.ResponseWriter, r *http.Request) {
 	logger := s.log.WithField("uri", r.RequestURI)
 	logger.Debug("Proxy session request")
 
-	serviceProxy := s.proxyPool[serviceName]
+	serviceProxy := s.proxy(serviceName)
 	if serviceProxy == nil {
 		logger.Warn("Proxy not found")
 		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
@@ -243,6 +243,12 @@ func (s *Session) SetProxyPool(pooler proxy.Pooler) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.proxyPool = pooler.Pool()
+}
+
+func (s *Session) proxy(serviceName string) *proxy.Proxy {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.proxyPool[serviceName]
 }
 
 //nolint:staticcheck
