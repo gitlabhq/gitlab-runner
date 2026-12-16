@@ -1,6 +1,7 @@
 check version definition:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines
     - .kubernetes runner
   needs: []
@@ -10,6 +11,7 @@ check version definition:
 check modules:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:no_docs
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -21,6 +23,7 @@ check modules:
 check generated files:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:no_docs
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -33,6 +36,7 @@ check generated files:
 check magefiles:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:no_docs
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -44,6 +48,7 @@ check magefiles:
 check test directives:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:no_docs
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -55,6 +60,7 @@ check test directives:
 go:lint:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:no_docs
     - .no_dependencies
     # Use GOCACHE instead of GOLANGCI_LINT_CACHE
@@ -81,6 +87,7 @@ go:lint:
 
 go:lint windows:
   extends:
+    - .shallow clone
     - go:lint
   variables:
     REPORT_FILE: gl-golangci-lint-windows-report.json
@@ -91,6 +98,7 @@ go:lint windows:
 go:deadcode:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:no_docs
     - .no_dependencies
     - .go-cache
@@ -104,6 +112,7 @@ go:deadcode:
 shell:lint:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -115,6 +124,7 @@ shell:lint:
 notify job failure script test:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -128,6 +138,7 @@ notify job failure script test:
 dockerfile:lint:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:dockerfile
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -138,6 +149,7 @@ dockerfile:lint:
 
 build script tests:
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:no_docs
     - .kubernetes runner
   stage: qa
@@ -152,6 +164,7 @@ docs:lint markdown:
   image: $DOCS_LINT_IMAGE
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:docs
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -166,6 +179,7 @@ docs:lint i18n markdown:
   image: $DOCS_LINT_IMAGE
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:docs-i18n
     - .no_cache_and_dependencies
   needs: []
@@ -185,6 +199,7 @@ docs:report i18n links:
   image: $DOCS_LINT_IMAGE
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:docs-i18n
     - .no_cache_and_dependencies
   needs: []
@@ -201,6 +216,7 @@ docs:report i18n links:
 docs:check feature flags:
   stage: qa
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -219,6 +235,7 @@ docs:check feature flags:
 
 check Go version consistency:
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:go-version-consistency
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -229,6 +246,7 @@ check Go version consistency:
 
 docs:check Kubernetes API docs:
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:docs
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -266,6 +284,7 @@ docs:check supported distros package docs:
 docs:check Hugo build:
   image: $DOCS_HUGO_IMAGE
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines:docs-all
     - .no_cache_and_dependencies
     - .kubernetes runner
@@ -321,6 +340,7 @@ yaml:lint:
   image: node:alpine
   needs: []
   extends:
+    - .shallow clone
     - .rules:merge_request_pipelines
     - .kubernetes runner
   script:
