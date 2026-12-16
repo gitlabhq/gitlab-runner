@@ -145,6 +145,9 @@ func setupProcessMocks(t *testing.T) (*process.MockKillWaiter, *process.MockComm
 	}
 
 	newCommander = func(executable string, args []string, options process.CommandOptions) process.Commander {
+		// The Windows job object code logs through options.Logger, so a
+		// nil Logger would panic there.
+		assert.NotNil(t, options.Logger)
 		return mCmd
 	}
 

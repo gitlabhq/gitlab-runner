@@ -82,6 +82,7 @@ After making changes, always run these in order before pushing. All must pass:
 - `go vet ./...` — must pass clean
 - `go test -race ./... -count=1 -timeout 30m` — fix any failures your changes introduced; `-race` adds ~10× overhead so the timeout must be generous
 - `make lint` — runs golangci-lint from `PATH` (mise locally, the runner-linters image in CI and Duo sessions); `GOLANGLINT_VERSION` in `.gitlab/ci/_common.gitlab-ci.yml` sets the version and `mise.toml` must match
+- `make lint-windows` — the same lint with `GOOS=windows`, for files that build only on Windows (`*_windows.go`). CI runs it as `go:lint windows`
 - If you change the Go version, run `scripts/check-go-version-consistency`.
 - For changes under `docs/`, run `make lint-docs`. It runs vale, markdownlint-cli2, rumdl, and lychee,
   with versions pinned in `mise.toml`. If a tool is not installed, the script skips it, prints

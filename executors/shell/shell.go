@@ -82,6 +82,7 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 		Env:                 os.Environ(),
 		Stdout:              stdout,
 		Stderr:              stderr,
+		Logger:              common.NewProcessLoggerAdapter(s.BuildLogger),
 		UseWindowsJobObject: s.Build.IsFeatureFlagOn(featureflags.UseWindowsJobObject),
 	}
 

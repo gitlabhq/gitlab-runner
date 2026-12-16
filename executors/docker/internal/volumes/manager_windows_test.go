@@ -3,7 +3,6 @@
 package volumes
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -89,10 +88,10 @@ func TestDefaultManager_CreateUserVolumes_CacheVolume_VolumeBased_Windows(t *tes
 					Once()
 			}
 
-			err := m.Create(context.Background(), existingBinding)
+			err := m.Create(t.Context(), existingBinding)
 			require.NoError(t, err)
 
-			err = m.Create(context.Background(), testCase.volume)
+			err = m.Create(t.Context(), testCase.volume)
 			if testCase.expectedError != nil {
 				assert.True(
 					t,

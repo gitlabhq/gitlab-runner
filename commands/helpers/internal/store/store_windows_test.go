@@ -21,8 +21,8 @@ func TestDeleteOpenFile(t *testing.T) {
 
 	require.NoError(t, os.WriteFile(keyPath, nil, 0o640))
 	db, err := Open(dir)
-	defer db.Close()
 	require.NoError(t, err)
+	defer db.Close()
 
 	require.NoError(t, os.Remove(pathname))
 }

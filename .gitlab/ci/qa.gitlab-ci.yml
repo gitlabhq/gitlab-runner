@@ -79,6 +79,15 @@ go:lint:
     when: always
     expire_in: 7d
 
+go:lint windows:
+  extends:
+    - go:lint
+  variables:
+    REPORT_FILE: gl-golangci-lint-windows-report.json
+    OUT_FORMAT: "--output.code-climate.path=gl-golangci-lint-windows-report.json"
+  script:
+    - make --silent lint-windows
+
 go:deadcode:
   stage: qa
   extends:
