@@ -201,10 +201,37 @@ Prerequisites:
 
 ## Docker images
 
-In GitLab Runner 18.8.0, the Docker image based on Alpine uses Alpine 3.21. These multi-platform Docker images are available:
+These multi-platform Docker images are available:
 
 - `gitlab/gitlab-runner:latest` based on Ubuntu, approximately 470 MB.
 - `gitlab/gitlab-runner:alpine` based on Alpine, approximately 270 MB.
+
+These tags move to the image of the newest GitLab Runner release.
+A patch release for an older version does not move them:
+
+- `latest`
+- `ubuntu`
+- `alpine`
+- `ubi-fips`
+
+These tags move to the newest build of the `main` branch and of release candidates:
+
+- `bleeding`
+- `ubuntu-bleeding`
+- `alpine-bleeding`
+- `ubi-fips-bleeding`
+
+The Alpine Linux version in an image changes only in a new GitLab Runner release.
+The GitLab Runner release process does not replace or re-release a tag that includes a GitLab Runner version,
+for example, `alpine-v19.7.0`.
+A registry does technically allow a tag to be overwritten. Using a pinned digest provides a client-side guarantee that the image never changes.
+To pin the image, use the digest,
+for example, `gitlab/gitlab-runner:alpine-v19.7.0@sha256:<digest>`.
+To find the digest, run `docker buildx imagetools inspect gitlab/gitlab-runner:alpine-v19.7.0`.
+A pinned image does not receive any security fixes and does not change when you upgrade GitLab Runner.
+To get the fixes, upgrade GitLab Runner and change the tag and digest to the image of the same release.
+For the same steps for the helper image, see
+[pin the helper image](../configuration/advanced-configuration.md#pin-the-helper-image).
 
 See the [GitLab Runner](https://gitlab.com/gitlab-org/gitlab-runner/tree/main/dockerfiles)
 source for possible build instructions for both Ubuntu and Alpine images.

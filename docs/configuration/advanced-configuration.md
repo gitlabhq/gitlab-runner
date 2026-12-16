@@ -2711,8 +2711,16 @@ Using `helper_image_flavor = "ubuntu"` selects the `ubuntu` flavor of the helper
 In GitLab Runner 16.1 to 17.1, the `alpine` flavor is an alias for `alpine3.18`. In GitLab Runner 17.2 to 17.6, it's an alias for `alpine3.19`. In GitLab Runner 17.7 and later, it's an alias for `alpine3.21`.
 In GitLab Runner 18.4 and later, it's an alias for `alpine-latest`.
 
-The `alpine-latest` flavor uses `alpine:latest` as its base image, and will naturally increment versions as new upstream
-versions are released.
+The `alpine-latest` flavor is built on the Alpine Linux release in the base image of each GitLab Runner release.
+The Alpine version changes only in a new GitLab Runner release, including a patch release.
+A tag that includes the GitLab Runner version, for example, `alpine-latest-x86_64-v19.7.0`,
+keeps the Alpine version it was built with.
+Even though the tag says `alpine-latest`, it means `alpine-latest` at the time of the build.
+The Alpine image is pinned at the point in time of the release.
+A tag with `latest` in place of the version, for example, `x86_64-latest`, points to the newest GitLab Runner release.
+A patch release for an older version does not change what this tag points to.
+To keep using the same helper image, including its Alpine version,
+[pin the helper image](#pin-the-helper-image).
 
 GitLab Runner 19.7 and later do not publish `alpine3.21` images, because Alpine 3.21 reached end of life on November 1, 2026.
 If you set `helper_image_flavor = "alpine3.21"`, jobs fail because the helper image does not exist, and the job log shows a warning. Set `helper_image_flavor` to `alpine-latest` instead.
@@ -2862,6 +2870,59 @@ Windows version. On an older Windows host, use a tag with an explicit Windows ve
 
 An additional version of the helper image for Linux,
 which contains PowerShell Core, is published with the `registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:XYZ-pwsh` tag.
+
+### Pin the helper image
+
+When you set `helper_image`, the Docker executor pulls that image.
+It does not use the helper image that is packaged with GitLab Runner.
+
+The GitLab Runner release process does not replace or re-release a tag that includes a GitLab Runner version,
+for example, `x86_64-v19.7.0`. A registry does technically allow a tag to be overwritten. Using a pinned digest provides a client-side guarantee that the image never changes.
+
+> [!warning]
+> A pinned image does not receive security fixes and does not change when you upgrade GitLab Runner.
+> To get the fixes, upgrade GitLab Runner and change the tag and digest to the helper image of the same release.
+
+To pin the helper image:
+
+1. Find the digest of the helper image. Run this command and use the top-level value of `Digest`:
+
+   ```shell
+   docker buildx imagetools inspect registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.7.0
+   ```
+
+1. In the `config.toml` file, add the image tag and digest to `helper_image`:
+
+   ```toml
+   [[runners]]
+     (...)
+     executor = "docker"
+     [runners.docker]
+       (...)
+       helper_image = "registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.7.0@sha256:<digest>"
+   ```
+
+   For the Kubernetes executor, set `helper_image` in the `[runners.kubernetes]` section.
+
+The container runtime pulls the image by digest and ignores the tag. When you pin the image:
+
+- Match the GitLab Runner version in the tag to the GitLab Runner version that you use.
+- Use the tag and digest for the architecture of your host. Each architecture has its own tag and digest.
+  For example, use `arm64-v19.7.0` on an `arm64` host. The `x86_64` tag does not run on `arm64` hosts.
+- To use one digest for all architectures, use a multi-architecture tag, for example, `alpine-latest-v19.7.0`.
+  Run the command in step 1 with this tag, not an architecture tag. Its digest is the digest of the image index,
+  and the container runtime picks the image for the host architecture.
+- Use the digest from the registry that you pull the image from. If you copy the image to your own
+  registry, the digest can be different.
+
+If you do not have `buildx`, use `crane digest` instead. The `docker manifest inspect` command does not
+print the top-level digest.
+
+To find the Alpine Linux version of an image, run:
+
+```shell
+docker run --rm --entrypoint cat registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.7.0 /etc/alpine-release
+```
 
 ## The `[runners.custom_build_dir]` section
 
