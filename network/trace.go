@@ -305,14 +305,14 @@ func (c *clientJobTrace) finalUpdate(ignoreTraceFailure bool) error {
 // Finish cleans up the trace without sending updates. Either Success, Fail or Finish must be called
 // and only once.
 func (c *clientJobTrace) Finish() {
-	c.buffer.Finish()
 	c.finished <- true
+	c.buffer.Finish()
 	c.buffer.Close()
 }
 
 func (c *clientJobTrace) finishWithFinalUpdate() error {
-	c.buffer.Finish()
 	c.finished <- true
+	c.buffer.Finish()
 	err := c.retryFinalUpdate(false)
 	if errors.Is(err, ErrInvalidPatchTraceResponse) {
 		// The trace could not be sent within the retry limit. Send the final

@@ -1085,3 +1085,73 @@ func TestDynamicForceSendUpdate(t *testing.T) {
 		})
 	}
 }
+
+func TestClientJobTrace_FinishDuringWatch(t *testing.T) {
+	for range 20 {
+		mockNetwork := common.NewMockNetwork(t)
+
+		var (
+			mu       sync.Mutex
+			received []byte
+		)
+		mockNetwork.On("PatchTrace", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) {
+				content := args.Get(2).([]byte)
+				offset := args.Int(3)
+				mu.Lock()
+				if offset == len(received) {
+					received = append(received, content...)
+				}
+				mu.Unlock()
+			}).
+			Return(func(_ common.RunnerConfig, _ *common.JobCredentials, content []byte, startOffset int, _ bool) common.PatchTraceResult {
+				return common.NewPatchTraceResult(startOffset+len(content), common.PatchSucceeded, 0)
+			}).
+			Maybe()
+
+		touched := make(chan struct{}, 1)
+		mockNetwork.On("UpdateJob", jobConfig, jobCredentials, mock.MatchedBy(func(info common.UpdateJobInfo) bool {
+			return info.State == common.Running
+		})).
+			Run(func(args mock.Arguments) {
+				info := args.Get(2).(common.UpdateJobInfo)
+				assert.Equal(t, len("hello "), info.Output.Bytesize)
+				select {
+				case touched <- struct{}{}:
+				default:
+				}
+			}).
+			Return(common.UpdateJobResult{State: common.UpdateSucceeded}).
+			Maybe()
+
+		var finalInfo common.UpdateJobInfo
+		mockNetwork.On("UpdateJob", jobConfig, jobCredentials, mock.MatchedBy(func(info common.UpdateJobInfo) bool {
+			return info.State == common.Success
+		})).
+			Run(func(args mock.Arguments) {
+				finalInfo = args.Get(2).(common.UpdateJobInfo)
+			}).
+			Return(common.UpdateJobResult{State: common.UpdateSucceeded}).
+			Once()
+
+		jobTrace, err := newTestJobTrace(mockNetwork, jobConfig)
+		require.NoError(t, err)
+		jobTrace.updateInterval = 0
+		jobTrace.forceSendInterval = 0
+
+		// End with an incomplete 3-byte UTF-8 sequence so Finish() flushes
+		// U+FFFD into the trace buffer while watch() is actively calling touchJob().
+		_, err = jobTrace.Write([]byte("hello \xe2\x82"))
+		require.NoError(t, err)
+
+		jobTrace.start()
+		<-touched
+		require.NoError(t, jobTrace.Success())
+
+		mu.Lock()
+		gotTrace := string(received)
+		mu.Unlock()
+		assert.Equal(t, "hello \ufffd\ufffd", gotTrace)
+		assert.Equal(t, len("hello \ufffd\ufffd"), finalInfo.Output.Bytesize)
+	}
+}
