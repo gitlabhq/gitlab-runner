@@ -94,3 +94,25 @@ func TestJob_JobScopedRunnerTokenIsNotEncoded(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "gljsrt-test")
 }
+
+func TestJobInfo_Retry(t *testing.T) {
+	var withRetry JobInfo
+	require.NoError(t, json.Unmarshal(
+		[]byte(`{"retry":{"count":1,"max":2,"when":["runner_system_failure"],"exit_codes":[137]},`+
+			`"interruptible":true,"allow_failure":false}`),
+		&withRetry,
+	))
+	require.Equal(t, new(true), withRetry.Interruptible)
+	require.Equal(t, new(false), withRetry.AllowFailure)
+	require.Equal(
+		t,
+		&JobRetry{Count: 1, Max: 2, When: []string{"runner_system_failure"}, ExitCodes: []int64{137}},
+		withRetry.Retry,
+	)
+
+	var withoutRetry JobInfo
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"rspec"}`), &withoutRetry))
+	require.Nil(t, withoutRetry.Retry)
+	require.Nil(t, withoutRetry.Interruptible)
+	require.Nil(t, withoutRetry.AllowFailure)
+}

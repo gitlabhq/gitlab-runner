@@ -25,6 +25,10 @@ type JobInfo struct {
 	Stage   string   `json:"stage"`
 	TagList []string `json:"tag_list"`
 
+	Retry         *JobRetry `json:"retry,omitempty"`
+	Interruptible *bool     `json:"interruptible,omitempty"`
+	AllowFailure  *bool     `json:"allow_failure,omitempty"`
+
 	PipelineID int64 `json:"pipeline_id"`
 
 	ProjectID       int64  `json:"project_id"`
@@ -45,6 +49,13 @@ type JobInfo struct {
 	ProjectJobsRunningOnInstanceRunnersCount string  `json:"project_jobs_running_on_instance_runners_count"`
 	QueueSize                                int64   `json:"queue_size"`
 	QueueDepth                               int64   `json:"queue_depth"`
+}
+
+type JobRetry struct {
+	Count     int64    `json:"count"`
+	Max       int64    `json:"max"`
+	When      []string `json:"when"`
+	ExitCodes []int64  `json:"exit_codes"`
 }
 
 type GitInfoRefType string
