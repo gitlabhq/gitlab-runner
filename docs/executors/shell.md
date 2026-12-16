@@ -20,7 +20,7 @@ The Shell executor is the simplest executor configuration for GitLab Runner. It 
 builds locally on the machine where GitLab Runner is installed, so all dependencies must
 be installed on the same machine. It supports all systems on which the Runner can be
 installed. That means that it's possible to use scripts generated for Bash, PowerShell
-Core, Windows PowerShell, and Windows Batch (deprecated).
+Core, and Windows PowerShell.
 
 While ideal for builds with minimal dependencies, the Shell executor provides limited
 isolation between jobs.
