@@ -273,6 +273,51 @@ fuzz variable mask:
   stage: test
   parallel: 6
   before_script:
+    - |
+      # Each job runs on a new VM, so it has no use for updates, but Windows Update can still restart
+      # the VM in the middle of the job: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39596.
+      # Record the boot time, so after_script can tell whether the host restarted, then stop Windows
+      # Update from installing or restarting for the rest of the job.
+      (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') |
+        Set-Content -Path (Join-Path $env:TEMP "job-$env:CI_JOB_ID-boot.txt")
+      $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+      if (-not (Test-Path $au)) { New-Item -Path $au -Force > $null }
+      Set-ItemProperty -Path $au -Name NoAutoUpdate -Value 1 -Type DWord
+      # Disable, then stop, the Update Orchestrator before Windows Update: while UsoSvc runs it can have
+      # the Update Medic service set wuauserv back to Manual and start it. UsoSvc refuses to stop while
+      # it is starting, so check again for up to 30 seconds. Don't wait for a stop to finish: wuauserv
+      # can take minutes to finish a download.
+      $deadline = (Get-Date).AddSeconds(30)
+      $serviceErrors = @()
+      do {
+        $settled = $true
+        foreach ($name in 'UsoSvc', 'wuauserv') {
+          $service = Get-Service -Name $name
+          if ($service.StartType -ne 'Disabled') {
+            $settled = $false
+            Set-Service -Name $name -StartupType Disabled -ErrorAction SilentlyContinue -ErrorVariable +serviceErrors
+          }
+          if ($service.Status -in 'Running', 'StartPending') {
+            $settled = $false
+            Stop-Service -Name $name -Force -NoWait -ErrorAction SilentlyContinue -ErrorVariable +serviceErrors
+          }
+        }
+        if (-not $settled) { Start-Sleep -Seconds 2 }
+      } while (-not $settled -and (Get-Date) -lt $deadline)
+      Write-Host ("Update services: {0}" -f ((Get-Service -Name UsoSvc, wuauserv | ForEach-Object { "$($_.Name) $($_.Status)/$($_.StartType)" }) -join ', '))
+      if (-not $settled -and $serviceErrors.Count -gt 0) { Write-Host ("Update services did not settle in 30 seconds. Last error: {0}" -f ($serviceErrors | Select-Object -Last 1)) }
+      # Also disable the Update Orchestrator tasks, in case the UsoSvc change fails. Administrators
+      # can't disable some of them, so list those on one line rather than warn once for each.
+      $refused = @(foreach ($task in @(Get-ScheduledTask -TaskPath '\Microsoft\Windows\UpdateOrchestrator\' -ErrorAction SilentlyContinue)) {
+        try {
+          Disable-ScheduledTask -InputObject $task -ErrorAction Stop > $null
+        } catch {
+          "$($task.TaskName) ($($_.Exception.Message.Trim()))"
+        }
+      })
+      if ($refused) {
+        Write-Host ("Could not disable these UpdateOrchestrator tasks: {0}" -f ($refused -join ', '))
+      }
     - !reference [.go-cache-windows, before_script]
     - start-service docker
     - |
@@ -317,12 +362,24 @@ fuzz variable mask:
         $failed | Select-Object -First 50 | ForEach-Object { Write-Host "FAILED $_" }
         $os = Get-CimInstance Win32_OperatingSystem
         Write-Host ("Memory MB: free {0} of {1}. Last boot: {2}" -f [math]::Round($os.FreePhysicalMemory / 1KB), [math]::Round($os.TotalVisibleMemorySize / 1KB), $os.LastBootUpTime)
-        if ($env:CI_JOB_STARTED_AT) {
-          $jobAge = (Get-Date).ToUniversalTime() - [datetime]::Parse($env:CI_JOB_STARTED_AT, [cultureinfo]::InvariantCulture).ToUniversalTime()
-          if (((Get-Date) - $os.LastBootUpTime) -lt $jobAge) {
-            Write-Host "The host restarted during this job. The data below describes the host after the restart."
+        # The VM boots after the job is created, so compare with the boot time before_script recorded,
+        # not with CI_JOB_STARTED_AT.
+        $bootFile = Join-Path $env:TEMP "job-$env:CI_JOB_ID-boot.txt"
+        if (Test-Path $bootFile) {
+          $bootAtStart = [datetime]::Parse((Get-Content $bootFile), [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+          if (($os.LastBootUpTime.ToUniversalTime() - $bootAtStart).TotalMinutes -gt 1) {
+            Write-Host ("The host restarted during this job: it booted at {0:u} and again at {1:u}. The data below describes the host after the restart." -f $bootAtStart, $os.LastBootUpTime.ToUniversalTime())
+            $updateRestart = Get-WinEvent -FilterHashtable @{LogName = 'System'; Id = 1074; StartTime = $bootAtStart.ToLocalTime()} -ErrorAction SilentlyContinue |
+              Where-Object { $_.Message -match '0x80020010' } | Select-Object -First 1
+            if ($updateRestart) {
+              Write-Host ("A planned OS update restarted the host at {0:u}, started by {1}: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39596" -f $updateRestart.TimeCreated.ToUniversalTime(), $updateRestart.Properties[0].Value)
+            }
           }
+        } else {
+          Write-Host "before_script did not record the boot time, so a restart during this job can't be detected."
         }
+        Write-Host ("Windows Update: NoAutoUpdate={0}" -f (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue).NoAutoUpdate)
+        Get-Service -Name wuauserv, UsoSvc -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType | Out-String | Write-Host
         $showEvent = {
           $text = ($_.Message -replace '\s+', ' ')
           "{0:u} {1} id={2} {3}" -f $_.TimeCreated, $_.ProviderName, $_.Id, $text.Substring(0, [math]::Min(600, $text.Length))
