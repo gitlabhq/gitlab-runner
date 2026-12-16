@@ -47,6 +47,12 @@ trigger UBI images build:
     variables: false
   extends:
     - .trigger-downstream-pipeline-ref
+  # A bridge runs as the user who started the pipeline. Creating the downstream
+  # pipeline needs Maintainer access on gitlab-runner-ubi-images.
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - !reference [.trigger-downstream-pipeline-ref, rules]
   needs:
     - job: "development S3"
       optional: true
