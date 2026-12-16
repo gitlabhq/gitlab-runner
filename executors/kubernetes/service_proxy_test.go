@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -503,4 +504,99 @@ func mockKubernetesClientWithHost(version string, host string, httpClient *http.
 	kube.ExtensionsV1beta1().RESTClient().(*restclient.RESTClient).Client = fakeClient.Client
 
 	return kube
+}
+
+func TestPoolReturnsClone(t *testing.T) {
+	ex := newExecutor()
+	ex.AbstractExecutor.ProxyPool = proxy.Pool{
+		"svc-a": &proxy.Proxy{Settings: fakeProxySettings()},
+	}
+
+	snapshot := ex.Pool()
+	ex.AbstractExecutor.ProxyPool["svc-b"] = &proxy.Proxy{Settings: fakeProxySettings()}
+
+	assert.Contains(t, snapshot, "svc-a")
+	assert.NotContains(t, snapshot, "svc-b")
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+type failingResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *failingResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failingResponseWriter) WriteHeader(statusCode int) {
+	w.status = statusCode
+}
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("client disconnected")
+}
+
+func TestProxyHTTPRequestClosesStreamBody(t *testing.T) {
+	version, codec := testVersionAndCodec()
+	objectInfo := metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}
+	endpointURI := "/api/" + version + "/namespaces/" + objectInfo.Namespace + "/services/http:service-name:80/proxy"
+
+	tests := map[string]struct {
+		newWriter func() http.ResponseWriter
+	}{
+		"successful response copy": {
+			newWriter: func() http.ResponseWriter { return httptest.NewRecorder() },
+		},
+		"downstream write error": {
+			newWriter: func() http.ResponseWriter { return &failingResponseWriter{} },
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			streamBody := &trackingReadCloser{Reader: bytes.NewReader([]byte("ACK"))}
+
+			ex := newExecutor()
+			ex.AbstractExecutor.Context = t.Context()
+			ex.pod = &api.Pod{ObjectMeta: objectInfo}
+			ex.kubeClient = testKubernetesClient(
+				version,
+				fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == endpointURI && req.Method == http.MethodGet {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       streamBody,
+						}, nil
+					}
+					return mockPodRunningStatus(req, version, codec, objectInfo, api.PodRunning, true)
+				}),
+			)
+
+			settings := &proxy.Settings{
+				ServiceName: "service-name",
+				Ports: []proxy.Port{
+					{Number: 80, Protocol: "http"},
+				},
+			}
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+			require.NoError(t, err)
+
+			ex.ProxyRequest(tc.newWriter(), req, "", "80", settings)
+			assert.True(t, streamBody.closed.Load(), "expected Kubernetes API stream body to be closed")
+		})
+	}
 }

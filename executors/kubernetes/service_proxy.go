@@ -3,6 +3,7 @@ package kubernetes
 import (
 	"context"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 
@@ -20,7 +21,7 @@ import (
 const runningState = "Running"
 
 func (s *executor) Pool() proxy.Pool {
-	return s.ProxyPool
+	return maps.Clone(s.ProxyPool)
 }
 
 func (s *executor) newProxy(serviceName string, ports []proxy.Port) *proxy.Proxy {
@@ -163,6 +164,7 @@ func proxyHTTPRequest(
 		}
 		return
 	}
+	defer body.Close()
 
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, body)

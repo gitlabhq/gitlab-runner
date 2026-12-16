@@ -3580,7 +3580,14 @@ func (s *executor) makePodProxyServices(
 ) ([]api.Service, error) {
 	s.BuildLogger.Debugln("Creating pod proxy services")
 
-	ch := make(chan serviceCreateResponse)
+	if len(s.ProxyPool) == 0 {
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan serviceCreateResponse, len(s.ProxyPool))
 	var wg sync.WaitGroup
 	wg.Add(len(s.ProxyPool))
 
@@ -3601,14 +3608,13 @@ func (s *executor) makePodProxyServices(
 		go s.createKubernetesService(ctx, &serviceConfig, serviceProxy.Settings, ch, &wg)
 	}
 
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
-
 	var proxyServices []api.Service
-	for res := range ch {
+	for range len(s.ProxyPool) {
+		res := <-ch
 		if res.err != nil {
+			cancel()
+			wg.Wait()
+
 			err := fmt.Errorf("error creating the proxy service %q: %w", res.service.Name, res.err)
 			s.BuildLogger.Errorln(err)
 
@@ -3616,6 +3622,11 @@ func (s *executor) makePodProxyServices(
 		}
 
 		proxyServices = append(proxyServices, *res.service)
+	}
+
+	wg.Wait()
+	if s.Build != nil && s.Build.Session != nil {
+		s.Build.Session.SetProxyPool(s)
 	}
 
 	return proxyServices, nil
@@ -3649,14 +3660,14 @@ func (s *executor) createKubernetesService(
 ) {
 	defer wg.Done()
 
-	var err error
-	service, err = retry.WithValueFn(s, func() (*api.Service, error) {
+	createdService, err := retry.NewValue(s.NewRetry().WithContext(ctx), func() (*api.Service, error) {
 		return s.requestServiceCreation(ctx, service, s.pod.Namespace)
 	}).Run()
 
 	if err == nil {
 		// Updating the internal service name reference and activating the proxy
-		proxySettings.ServiceName = service.Name
+		proxySettings.ServiceName = createdService.Name
+		service = createdService
 	}
 
 	ch <- serviceCreateResponse{service: service, err: err}

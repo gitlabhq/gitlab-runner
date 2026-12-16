@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	osexec "os/exec"
@@ -64,6 +65,7 @@ import (
 	service_helpers "gitlab.com/gitlab-org/gitlab-runner/helpers/service"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/test"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/trace"
+	"gitlab.com/gitlab-org/gitlab-runner/session"
 	"gitlab.com/gitlab-org/gitlab-runner/session/proxy"
 	"gitlab.com/gitlab-org/gitlab-runner/shells"
 )
@@ -12612,4 +12614,205 @@ func TestStageCancellationScriptKillsStageChildren(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMakePodProxyServicesCancelsSiblingsAndAvoidsGoroutineLeak(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		version, _ := testVersionAndCodec()
+
+		var (
+			mu             sync.Mutex
+			siblingStarted int
+			siblingStopped int
+		)
+		allSiblingsStarted := make(chan struct{})
+		failOne := make(chan struct{})
+
+		ex := newExecutor()
+		ex.configurationOverwrites = &overwrites{namespace: "default"}
+		ex.pod = &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}}
+		ex.Build = &common.Build{
+			Runner: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{},
+				},
+			},
+		}
+		ex.ProxyPool = proxy.Pool{
+			"svc-fail": ex.newProxy("svc-fail", []proxy.Port{{Number: 80, Protocol: "http"}}),
+			"svc-a":    ex.newProxy("svc-a", []proxy.Port{{Number: 81, Protocol: "http"}}),
+			"svc-b":    ex.newProxy("svc-b", []proxy.Port{{Number: 82, Protocol: "http"}}),
+		}
+
+		ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			var svc api.Service
+			if err := json.Unmarshal(body, &svc); err != nil {
+				return nil, err
+			}
+
+			if strings.Contains(svc.Name, "svc-fail") {
+				<-failOne
+				return nil, errors.New("boom")
+			}
+
+			mu.Lock()
+			siblingStarted++
+			if siblingStarted == 2 {
+				close(allSiblingsStarted)
+			}
+			mu.Unlock()
+
+			<-req.Context().Done()
+
+			mu.Lock()
+			siblingStopped++
+			mu.Unlock()
+
+			return nil, req.Context().Err()
+		}))
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := ex.makePodProxyServices(t.Context(), nil)
+			done <- err
+		}()
+
+		<-allSiblingsStarted
+		close(failOne)
+
+		err := <-done
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "error creating the proxy service")
+
+		mu.Lock()
+		assert.Equal(t, 2, siblingStopped, "expected sibling service creation goroutines to be canceled")
+		mu.Unlock()
+	})
+}
+
+func TestMakePodProxyServicesStopsSiblingRetryBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		version, _ := testVersionAndCodec()
+		failOne := make(chan struct{})
+
+		ex := newExecutor()
+		ex.configurationOverwrites = &overwrites{namespace: "default"}
+		ex.pod = &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}}
+		ex.Build = &common.Build{
+			Runner: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{},
+				},
+			},
+		}
+		ex.ProxyPool = proxy.Pool{
+			"svc-fail": ex.newProxy("svc-fail", []proxy.Port{{Number: 80, Protocol: "http"}}),
+			"svc-a":    ex.newProxy("svc-a", []proxy.Port{{Number: 81, Protocol: "http"}}),
+		}
+		ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			var svc api.Service
+			if err := json.Unmarshal(body, &svc); err != nil {
+				return nil, err
+			}
+			if strings.Contains(svc.Name, "svc-fail") {
+				<-failOne
+				return nil, errors.New("boom")
+			}
+			// retryable, so the sibling goes into retry backoff
+			return nil, errors.New("connection refused")
+		}))
+
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() {
+			_, err := ex.makePodProxyServices(t.Context(), nil)
+			done <- err
+		}()
+
+		synctest.Wait() // sibling is now sleeping in backoff
+		close(failOne)
+
+		require.Error(t, <-done)
+		assert.Zero(t, time.Since(start), "sibling should stop its retry backoff when the context is canceled")
+	})
+}
+
+func TestMakePodProxyServicesUpdatesSessionProxyPool(t *testing.T) {
+	version, codec := testVersionAndCodec()
+	objectInfo := metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}
+
+	sess, err := session.NewSession(nil)
+	require.NoError(t, err)
+	sess.Token = "validToken"
+
+	ex := newExecutor()
+	ex.AbstractExecutor.Context = t.Context()
+	ex.configurationOverwrites = &overwrites{namespace: objectInfo.Namespace}
+	ex.pod = &api.Pod{ObjectMeta: objectInfo}
+	ex.Build = &common.Build{
+		Runner: &common.RunnerConfig{
+			RunnerSettings: common.RunnerSettings{
+				Kubernetes: &common.KubernetesConfig{},
+			},
+		},
+		Session: sess,
+	}
+	ex.ProxyPool = proxy.NewPool()
+
+	// Simulates common/build.go calling SetProxyPool before pod & proxy services exist.
+	sess.SetProxyPool(ex)
+
+	ex.ProxyPool["web"] = ex.newProxy("web", []proxy.Port{{Number: 80, Protocol: "http"}})
+
+	var createdServiceName string
+	ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost && req.URL.Path == "/api/"+version+"/namespaces/default/services" {
+			body, errRT := io.ReadAll(req.Body)
+			if errRT != nil {
+				return nil, errRT
+			}
+			var svc api.Service
+			if errRT := json.Unmarshal(body, &svc); errRT != nil {
+				return nil, errRT
+			}
+			createdServiceName = svc.Name
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewBuffer(body)),
+				Header:     http.Header{common.ContentType: []string{"application/json"}},
+			}
+			return resp, nil
+		}
+		if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/services/http:"+createdServiceName+":80/proxy") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewBufferString("proxied-ok")),
+			}, nil
+		}
+		return mockPodRunningStatus(req, version, codec, objectInfo, api.PodRunning, true)
+	}))
+
+	services, err := ex.makePodProxyServices(t.Context(), nil)
+	require.NoError(t, err)
+	require.Len(t, services, 1)
+
+	req := httptest.NewRequest(http.MethodGet, sess.Endpoint+"/proxy/web/80/index.html", nil)
+	req.Header.Set("Authorization", "validToken")
+	w := httptest.NewRecorder()
+	sess.Handler().ServeHTTP(w, req)
+
+	resp := w.Result()
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "proxied-ok", string(body))
 }
