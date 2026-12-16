@@ -925,11 +925,21 @@ The following annotations are added by default on the Pod running the jobs:
 | `job.runner.gitlab.com/ref`           | The branch or tag name for which the project is built. |
 | `job.runner.gitlab.com/name`          | The name of the job. |
 | `job.runner.gitlab.com/timeout`       | The job execution timeout in the time duration format. For example, `2h3m0.5s`. |
+| `job.runner.gitlab.com/retry-count`   | The number of times the job has been retried in the pipeline, automatically or by a user. `0` for a first run. |
+| `job.runner.gitlab.com/retry-max`     | The value of [`retry:max`](https://docs.gitlab.com/ci/yaml/#retrymax) for the job. `0` if the job has no automatic retries. |
+| `job.runner.gitlab.com/retry-when`    | The failure reasons of [`retry:when`](https://docs.gitlab.com/ci/yaml/#retrywhen), separated by commas. `always` matches every failure reason. Applies only when `retry-max` is greater than `0`. |
+| `job.runner.gitlab.com/retry-exit-codes` | The exit codes of [`retry:exit_codes`](https://docs.gitlab.com/ci/yaml/#retryexit_codes), separated by commas. Empty if the job has none. |
+| `job.runner.gitlab.com/interruptible` | `true` if the job is [`interruptible`](https://docs.gitlab.com/ci/yaml/#interruptible), otherwise `false`. |
+| `job.runner.gitlab.com/allow-failure` | `true` if the job is [allowed to fail](https://docs.gitlab.com/ci/yaml/#allow_failure), including manual jobs by default. `false` for jobs with `allow_failure:exit_codes`. |
 | `project.runner.gitlab.com/id`        | The project ID of the job. |
 | `project.runner.gitlab.com/full-path` | The full path of the project, including its namespace. For example, `gitlab-org/gitlab-runner`. |
 
+The `retry-*`, `interruptible`, and `allow-failure` annotations are set only when the GitLab instance sends the
+matching `retry`, `interruptible`, or `allow_failure` value with the job.
+
 To overwrite default annotations, use the `pod_annotations` in the GitLab Runner configuration.
 You can also overwrite annotations for each CI/CD job in the [`.gitlab-ci.yml` file](#overwrite-pod-annotations).
+The `retry-*`, `interruptible`, and `allow-failure` annotations cannot be overwritten when the GitLab instance sends their values.
 
 ### Pod lifecycle
 

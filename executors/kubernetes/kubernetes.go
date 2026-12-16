@@ -2868,6 +2868,31 @@ func (s *executor) buildPodAnnotations() map[string]string {
 	for key, val := range s.configurationOverwrites.podAnnotations {
 		annotations[key] = s.Build.Variables.ExpandValue(val)
 	}
+	maps.Copy(annotations, optionalJobAnnotations(s.Build.JobInfo))
+
+	return annotations
+}
+
+func optionalJobAnnotations(info spec.JobInfo) map[string]string {
+	annotations := map[string]string{}
+	if info.Interruptible != nil {
+		annotations["job."+runnerLabelNamespace+"/interruptible"] = strconv.FormatBool(*info.Interruptible)
+	}
+	if info.AllowFailure != nil {
+		annotations["job."+runnerLabelNamespace+"/allow-failure"] = strconv.FormatBool(*info.AllowFailure)
+	}
+	if info.Retry == nil {
+		return annotations
+	}
+
+	exitCodes := make([]string, len(info.Retry.ExitCodes))
+	for i, code := range info.Retry.ExitCodes {
+		exitCodes[i] = strconv.FormatInt(code, 10)
+	}
+	annotations["job."+runnerLabelNamespace+"/retry-count"] = strconv.FormatInt(info.Retry.Count, 10)
+	annotations["job."+runnerLabelNamespace+"/retry-max"] = strconv.FormatInt(info.Retry.Max, 10)
+	annotations["job."+runnerLabelNamespace+"/retry-when"] = strings.Join(info.Retry.When, ",")
+	annotations["job."+runnerLabelNamespace+"/retry-exit-codes"] = strings.Join(exitCodes, ",")
 
 	return annotations
 }

@@ -6880,7 +6880,7 @@ func TestBuild_LogFields(t *testing.T) {
 				"job":     int64(42),
 				"job_url": "https://gitlab.example.com/group/project/-/jobs/42",
 			},
-			absentFields: []string{"ref_protected", "gitlab_scoped_user_id"},
+			absentFields: []string{"ref_protected", "gitlab_scoped_user_id", "job_retry_count"},
 		},
 		"no repo url": {
 			prepare: func(b *Build) {
@@ -6895,10 +6895,12 @@ func TestBuild_LogFields(t *testing.T) {
 			prepare: func(b *Build) {
 				b.GitInfo.Protected = &protected
 				b.JobInfo.ScopedUserID = &scopedUserID
+				b.JobInfo.Retry = &spec.JobRetry{Count: 1}
 			},
 			expectedFields: map[string]any{
 				"ref_protected":         true,
 				"gitlab_scoped_user_id": int64(7),
+				"job_retry_count":       int64(1),
 			},
 		},
 	}

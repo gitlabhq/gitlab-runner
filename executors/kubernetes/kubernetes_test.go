@@ -5450,6 +5450,69 @@ func TestSetupBuildPod(t *testing.T) {
 				}, pod.ObjectMeta.Annotations)
 			},
 		},
+		"retry pod annotations": {
+			PrepareFn: func(t *testing.T, _ setupBuildPodTestDef, e *executor) {
+				e.Build.JobInfo.Retry = &spec.JobRetry{
+					Count:     1,
+					Max:       2,
+					When:      []string{"runner_system_failure", "script_failure"},
+					ExitCodes: []int64{1, 137},
+				}
+				e.Build.JobInfo.Interruptible = new(true)
+				e.Build.JobInfo.AllowFailure = new(false)
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				expected := map[string]string{
+					"job.runner.gitlab.com/retry-count":      "1",
+					"job.runner.gitlab.com/retry-max":        "2",
+					"job.runner.gitlab.com/retry-when":       "runner_system_failure,script_failure",
+					"job.runner.gitlab.com/retry-exit-codes": "1,137",
+					"job.runner.gitlab.com/interruptible":    "true",
+					"job.runner.gitlab.com/allow-failure":    "false",
+				}
+				for key, value := range expected {
+					assert.Equal(t, value, pod.ObjectMeta.Annotations[key], key)
+				}
+			},
+		},
+		"retry pod annotations for a job without retries": {
+			PrepareFn: func(t *testing.T, _ setupBuildPodTestDef, e *executor) {
+				e.Build.JobInfo.Retry = &spec.JobRetry{When: []string{"always"}}
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.Equal(t, "0", pod.ObjectMeta.Annotations["job.runner.gitlab.com/retry-count"])
+				assert.Equal(t, "0", pod.ObjectMeta.Annotations["job.runner.gitlab.com/retry-max"])
+				assert.Equal(t, "always", pod.ObjectMeta.Annotations["job.runner.gitlab.com/retry-when"])
+				assert.Equal(t, "", pod.ObjectMeta.Annotations["job.runner.gitlab.com/retry-exit-codes"])
+			},
+		},
+		"retry pod annotations cannot be overwritten": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						PodAnnotations: map[string]string{
+							"job.runner.gitlab.com/retry-max":     "0",
+							"job.runner.gitlab.com/interruptible": "true",
+						},
+						PodAnnotationsOverwriteAllowed: ".*",
+					},
+				},
+			},
+			Variables: []spec.Variable{
+				{Key: "KUBERNETES_POD_ANNOTATIONS_1", Value: "job.runner.gitlab.com/retry-count=0"},
+				{Key: "KUBERNETES_POD_ANNOTATIONS_2", Value: "job.runner.gitlab.com/retry-exit-codes=137"},
+			},
+			PrepareFn: func(t *testing.T, _ setupBuildPodTestDef, e *executor) {
+				e.Build.JobInfo.Retry = &spec.JobRetry{Count: 3, Max: 2, When: []string{"always"}}
+				e.Build.JobInfo.Interruptible = new(false)
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.Equal(t, "3", pod.ObjectMeta.Annotations["job.runner.gitlab.com/retry-count"])
+				assert.Equal(t, "2", pod.ObjectMeta.Annotations["job.runner.gitlab.com/retry-max"])
+				assert.Equal(t, "", pod.ObjectMeta.Annotations["job.runner.gitlab.com/retry-exit-codes"])
+				assert.Equal(t, "false", pod.ObjectMeta.Annotations["job.runner.gitlab.com/interruptible"])
+			},
+		},
 		"overwrite default pod annotations": {
 			RunnerConfig: common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{

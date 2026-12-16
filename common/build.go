@@ -377,6 +377,10 @@ func (b *Build) LogFields() logrus.Fields {
 		fields["gitlab_scoped_user_id"] = *b.JobInfo.ScopedUserID
 	}
 
+	if b.JobInfo.Retry != nil {
+		fields["job_retry_count"] = b.JobInfo.Retry.Count
+	}
+
 	if b.GitInfo.Protected != nil {
 		fields["ref_protected"] = *b.GitInfo.Protected
 	}
