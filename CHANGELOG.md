@@ -1,3 +1,10 @@
+## v19.5.6 (2026-12-16)
+
+### Maintenance
+
+- Remove the Kubernetes deploy trigger from Runner pipelines [!8192](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8192)
+- Install upstream git-lfs in the Ubuntu runner and helper images [!8163](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8163)
+
 ## v19.5.5 (2026-12-02)
 
 ### Security fixes
