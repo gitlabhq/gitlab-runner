@@ -103,6 +103,13 @@ Do not treat pre-existing infrastructure-dependent failures as blockers.
   type prefix such as `fix:`. Use the same rule for the MR title, which becomes the
   `CHANGELOG.md` entry. The entry's section comes from the MR's labels. Put
   `Closes <issue URL>` in the commit body, not the subject.
+- Write the MR title for someone reading `CHANGELOG.md`. For a change users notice,
+  say what changes for them, not how the code changes (for example, "Fix a case
+  where masked variables appear unmasked in job logs", not "Use a KMP failure
+  table in the masker"). For an internal change, such as tests, CI, or tooling,
+  name what changed precisely, including the test, job, or tool, so the entry can
+  be searched (for example, "Re-enable `TestKubernetesBuildPodResources`"). Don't
+  invent an effect on users.
 - In commit messages, reference issues and merge requests by full URL (for example,
   `https://gitlab.com/gitlab-org/gitlab-runner/-/issues/123`), never `#123`,
   `!123`, or `group/project#123`. Danger fails the merge request on short references.
