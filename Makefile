@@ -141,6 +141,14 @@ lint:
 	@$(MAKE) check_test_directives >/dev/stderr
 	@$(GOLANGLINT) run $(OUT_FORMAT) $(LINT_FLAGS) ./...
 
+# lint only checks the files that build for the host OS, so *_windows.go
+# files need a run of their own.
+.PHONY: lint-windows
+lint-windows: OUT_FORMAT ?= --output.text.path=stdout --output.text.colors=true
+lint-windows: LINT_FLAGS ?=
+lint-windows:
+	@GOOS=windows $(GOLANGLINT) run $(OUT_FORMAT) $(LINT_FLAGS) ./...
+
 .PHONY: check_deadcode
 check_deadcode:
 	@scripts/check-deadcode check

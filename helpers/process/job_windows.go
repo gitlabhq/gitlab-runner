@@ -69,7 +69,11 @@ func (c *osCmd) closeJobObject() {
 		return
 	}
 	c.once.Do(func() {
-		windows.CloseHandle(c.jobObject)
+		// A failure here means the handle was already closed or never valid,
+		// so report it rather than let it pass silently.
+		if err := windows.CloseHandle(c.jobObject); err != nil {
+			c.options.Logger.Warn("closing job object:", err)
+		}
 	})
 }
 
@@ -118,7 +122,7 @@ func AssignPidToJobObject(pid int, jobObject windows.Handle) error {
 	if err != nil {
 		return fmt.Errorf("failed to retrieve handle for process: %w", err)
 	}
-	defer windows.CloseHandle(procHandle)
+	defer func() { _ = windows.CloseHandle(procHandle) }()
 
 	return AssignProcessToJobObject(procHandle, jobObject)
 }

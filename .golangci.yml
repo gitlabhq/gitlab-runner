@@ -137,6 +137,11 @@ linters:
         path: .*_test.go
         text: typeUnparen
       - linters:
+          - misspell
+        path: _test.go
+        # Windows paths such as `c:\destination` and `c:\\other` read as `\d` + `estination` and `\o` + `ther`.
+        text: "`(estination|ther)` is a misspelling"
+      - linters:
           - unused
         path: executors/docker/docker_command_test.go # Ignore until https://gitlab.com/gitlab-org/gitlab-runner/-/issues/25385 is solved
     paths:
