@@ -903,7 +903,7 @@ The following settings define the Docker container parameters. These settings ar
 | `cpus`                             | `"2"`                                            | Number of CPUs (available in Docker 1.13 or later). A string. |
 | `devices`                          | `["/dev/net/tun"]`                               | Share additional host devices with the container. |
 | `device_cgroup_rules`              |                                                  | Custom device `cgroup` rules (available in Docker 1.28 or later). |
-| `disable_cache`                    |                                                  | The Docker executor has two levels of caching: a global one (like any other executor) and a local cache based on Docker volumes. This configuration flag acts only on the local one which disables the use of automatically created (not mapped to a host directory) cache volumes. In other words, it only prevents creating a container that holds temporary files of builds, it does not disable the cache if the runner is configured in [distributed cache mode](autoscale.md#distributed-runners-caching). |
+| `disable_cache`                    |                                                  | The Docker executor has two levels of caching: a global one (like any other executor) and a local cache based on Docker volumes. This configuration flag acts only on the local one which disables the use of automatically created (not mapped to a host directory) cache volumes. In other words, it only prevents creating a container that holds temporary files of builds, it does not disable the cache if the runner is configured in [distributed cache mode](speed_up_job_execution.md#use-a-distributed-cache). |
 | `disable_entrypoint_overwrite`     |                                                  | Disable the image entrypoint overwriting. |
 | `dns`                              | `["8.8.8.8"]`                                    | A list of DNS servers for the container to use. Must be valid IP addresses. Invalid values fail the job during the prepare stage. Validation [introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/6947) in GitLab 19.2.|
 | `dns_search`                       |                                                  | A list of DNS search domains. |
@@ -1897,8 +1897,8 @@ The following parameters define configuration for the [custom executor](../execu
 
 ## The `[runners.cache]` section
 
-The following parameters define the distributed cache feature. View details
-in the [runner autoscale documentation](autoscale.md#distributed-runners-caching).
+The following parameters define the distributed cache feature. For more information,
+see [use a distributed cache](speed_up_job_execution.md#use-a-distributed-cache).
 
 | Parameter                | Type    | Description |
 |--------------------------|---------|-------------|
@@ -2224,8 +2224,10 @@ machine. Similarly, with the Kubernetes executor, the build pod can also
 run on a different node than the runner manager. This behavior makes it possible
 to grant bucket-level access only to the runner manager.
 
-If `RoleARN` is specified, the credentials are resolved within the
-execution context of the helper image. For more information, see
+If `RoleARN` is specified, the runner manager still resolves the default credential chain.
+It uses those credentials to assume the role, and passes only the temporary role credentials,
+limited to the cache object, to the job. The job environment does not need its own AWS identity
+for the cache. For more information, see
 [RoleARN](#enable-multipart-transfers-with-rolearn).
 
 When you use Helm charts to install GitLab Runner, and `rbac.create` is set to `true`

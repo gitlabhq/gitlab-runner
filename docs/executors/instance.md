@@ -640,6 +640,15 @@ To reclaim their capacity, delete the instances.
 For the same feature on other executors, see the [Docker Autoscaler executor](docker_autoscaler.md#suspend-and-resume-job-environments)
 and the [Kubernetes executor](kubernetes/_index.md#suspend-and-resume-job-environments).
 
+## Use a distributed cache
+
+When an instance is removed, the local cache on it is removed with it. To keep the cache for jobs
+that run on other instances, [use a distributed cache](../configuration/speed_up_job_execution.md#use-a-distributed-cache).
+
+The instances upload and download the cache with the GitLab Runner binary in the VM image, not the
+runner manager. For more information, see
+[how the distributed cache works with autoscaling](../configuration/speed_up_job_execution.md#how-the-distributed-cache-works-with-autoscaling).
+
 ## Slot-based cgroup support
 
 The Instance executor supports slot-based cgroups for improved resource isolation between concurrent jobs. When enabled, the `GITLAB_RUNNER_SLOT_CGROUP` environment variable is automatically provided to jobs, allowing you to run processes under slot-specific cgroups.

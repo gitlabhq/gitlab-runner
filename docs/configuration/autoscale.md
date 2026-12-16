@@ -455,52 +455,8 @@ in [GitLab Runner - Advanced Configuration - The `[runners.machine]` section](ad
 
 ## Distributed runners caching
 
-> [!note]
-> Read how to [use a distributed cache](speed_up_job_execution.md#use-a-distributed-cache).
-
-To speed up your jobs, GitLab Runner provides a [cache mechanism](https://docs.gitlab.com/ci/yaml/#cache)
-where selected directories and/or files are saved and shared between subsequent
-jobs.
-
-This mechanism works fine when jobs are run on the same host. However, when you start
-using the GitLab Runner autoscale feature, most of your jobs run on a
-new (or almost new) host. This new host executes each job in a new Docker
-container. In that case, you can't take advantage of the cache
-feature.
-
-To overcome this issue, together with the autoscale feature, the distributed
-runners cache feature was introduced.
-
-This feature uses configured object storage server to share the cache between used Docker hosts.
-GitLab Runner queries the server and downloads the archive to restore the cache,
-or uploads it to archive the cache.
-
-To enable distributed caching, you have to define it in `config.toml` using the
-[`[runners.cache]` directive](advanced-configuration.md#the-runnerscache-section):
-
-```toml
-[[runners]]
-  limit = 10
-  executor = "docker+machine"
-  [runners.cache]
-    Type = "s3"
-    Path = "path/to/prefix"
-    Shared = false
-    [runners.cache.s3]
-      ServerAddress = "s3.example.com"
-      AccessKey = "access-key"
-      SecretKey = "secret-key"
-      BucketName = "runner"
-      Insecure = false
-```
-
-In the example above, the S3 URLs follow the structure
-`http(s)://<ServerAddress>/<BucketName>/<Path>/runner/<runner-id>/project/<id>/<cache-key>`.
-
-To share the cache between two or more runners, set the `Shared` flag to true.
-This flag removes the runner token from the URL (`runner/<runner-id>`) and
-all configured runners share the same cache. You can also
-set `Path` to separate caches between runners when cache sharing is enabled.
+Autoscaled jobs often run on new hosts, where the local cache from earlier jobs is not available.
+To share the cache between hosts, [use a distributed cache](speed_up_job_execution.md#use-a-distributed-cache).
 
 ## Distributed container registry mirroring
 
