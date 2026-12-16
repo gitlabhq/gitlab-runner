@@ -255,3 +255,38 @@ func TestReferenceBiggerOffsetThanWritten(t *testing.T) {
 		assert.Less(t, eerr.N, 0)
 	}
 }
+
+func TestTraceFinishRace(t *testing.T) {
+	for range 20 {
+		buffer, err := New()
+		require.NoError(t, err)
+
+		// End with an incomplete 3-byte UTF-8 sequence so Finish() flushes
+		// U+FFFD through the transform writer into limitWriter/checksum/bufw.
+		_, err = buffer.Write([]byte("hello \xe2\x82"))
+		require.NoError(t, err)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			buffer.Finish()
+		})
+		wg.Go(func() {
+			<-start
+			for range 100 {
+				_ = buffer.Checksum()
+				_ = buffer.Size()
+			}
+		})
+
+		close(start)
+		wg.Wait()
+
+		content, err := buffer.Bytes(0, 1000)
+		require.NoError(t, err)
+		assert.Equal(t, "hello \ufffd\ufffd", string(content))
+
+		buffer.Close()
+	}
+}

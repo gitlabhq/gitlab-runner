@@ -129,8 +129,8 @@ func (b *Buffer) Write(p []byte) (int, error) {
 }
 
 func (b *Buffer) Finish() {
-	b.lock.RLock()
-	defer b.lock.RUnlock()
+	b.lock.Lock()
+	defer b.lock.Unlock()
 
 	if b.w != nil {
 		_ = b.w.Close()
