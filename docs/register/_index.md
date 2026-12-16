@@ -184,7 +184,7 @@ gitlab-runner register \
 {{< tab title="FreeBSD" >}}
 
 ```shell
-sudo -u gitlab-runner -H /usr/local/bin/gitlab-runner register
+sudo -u gitlab-runner -H /usr/local/bin/gitlab-runner register \
   --non-interactive \
   --url "https://gitlab.com/" \
   --token "$RUNNER_TOKEN" \
@@ -380,7 +380,7 @@ gitlab-runner register \
 {{< tab title="FreeBSD" >}}
 
 ```shell
-sudo -u gitlab-runner -H /usr/local/bin/gitlab-runner register
+sudo -u gitlab-runner -H /usr/local/bin/gitlab-runner register \
   --non-interactive \
   --url "https://gitlab.com/" \
   --registration-token "$PROJECT_REGISTRATION_TOKEN" \
@@ -488,22 +488,23 @@ To register a runner:
 1. Add the path to the file. You can use either:
    - The [non-interactive mode](../commands/_index.md#non-interactive-registration) in the command line:
 
+     Use `--registration-token` instead of `--token` only with a deprecated runner registration token.
+
      ```shell
-     $ sudo gitlab-runner register \
-         --template-config /tmp/test-config.template.toml \
-         --non-interactive \
-         --url "https://gitlab.com" \
-         --token <TOKEN> \ "# --registration-token if using the deprecated runner registration token"
-         --name test-runner \
-         --executor kubernetes
-         --host = "http://localhost:9876/"
+     sudo gitlab-runner register \
+       --template-config /tmp/test-config.template.toml \
+       --non-interactive \
+       --url "https://gitlab.com" \
+       --token "<TOKEN>" \
+       --name test-runner \
+       --executor kubernetes \
+       --kubernetes-host "http://localhost:9876/"
      ```
 
-   - The environment variable in the `.gitlab.yaml` file:
+   - The `TEMPLATE_CONFIG_FILE` environment variable:
 
-     ```yaml
-     variables:
-       TEMPLATE_CONFIG_FILE = <file_path>
+     ```shell
+     export TEMPLATE_CONFIG_FILE=/tmp/test-config.template.toml
      ```
 
      If you update the environment variable, you do not need to
@@ -625,7 +626,7 @@ with a confined Docker executor.
    {{< tab title="FreeBSD" >}}
 
    ```shell
-   sudo -u gitlab-runner -H /usr/local/bin/gitlab-runner register
+   sudo -u gitlab-runner -H /usr/local/bin/gitlab-runner register \
      --non-interactive \
      --url "https://gitlab.com" \
      --token "$RUNNER_AUTHENTICATION_TOKEN" \

@@ -61,8 +61,8 @@ flowchart LR
     OS2 -->|macOS| M2[Docker]
     OS2 -->|Windows| W2[Docker]
 
-    OS3 -->|Linux| L3[Bash<br/>Zsh]
-    OS3 -->|macOS| M3[Bash<br/>Zsh]
+    OS3 -->|Linux| L3[Bash]
+    OS3 -->|macOS| M3[Bash]
     OS3 -->|Windows| W3[PowerShell 5.1<br/>PowerShell 7.x]
     OS3 -->|Remote| R3[SSH<br/>#40;maintenance mode#41;]
 
