@@ -223,7 +223,7 @@ Here's some more information to further explore the cache mechanism:
 
 - [Reference for `runners.cache`](../advanced-configuration.md#the-runnerscache-section)
 - [Reference for `runners.cache.s3`](../advanced-configuration.md#the-runnerscaches3-section)
-- [Deploying and using a cache server for GitLab Runner](../autoscale.md#distributed-runners-caching)
+- [Deploying and using a cache server for GitLab Runner](../speed_up_job_execution.md#use-a-distributed-cache)
 - [How cache works](https://docs.gitlab.com/ci/yaml/#cache)
 
 ### The `runners.machine` section

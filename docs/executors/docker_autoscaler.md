@@ -421,6 +421,13 @@ The runner does not remove them after the TTL.
 For the same feature on other executors, see the [instance executor](instance.md#suspend-and-resume-job-environments)
 and the [Kubernetes executor](kubernetes/_index.md#suspend-and-resume-job-environments).
 
+## Use a distributed cache
+
+When an instance is removed, the local cache in its Docker volumes is removed with it. To keep the
+cache for jobs that run on other instances, [use a distributed cache](../configuration/speed_up_job_execution.md#use-a-distributed-cache).
+For more information, see
+[how the distributed cache works with autoscaling](../configuration/speed_up_job_execution.md#how-the-distributed-cache-works-with-autoscaling).
+
 ## Persistent storage for each slot
 
 {{< history >}}

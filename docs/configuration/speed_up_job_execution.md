@@ -94,8 +94,8 @@ using a distributed [cache](https://docs.gitlab.com/ci/yaml/#cache).
 To specify a distributed cache, you set up the cache server and then
 [configure runner to use that cache server](advanced-configuration.md#the-runnerscache-section).
 
-If you are using autoscaling, learn more about the distributed runners
-[cache feature](autoscale.md#distributed-runners-caching).
+If you use autoscaling, see
+[how the distributed cache works with autoscaling](#how-the-distributed-cache-works-with-autoscaling).
 
 The following cache servers are supported:
 
@@ -158,7 +158,7 @@ Instead of using AWS S3, you can create your own cache storage.
    Access and Secret Keys when configuring your runner.
 
 You can now
-[configure `config.toml`](autoscale.md#distributed-runners-caching)
+[configure `config.toml`](#configure-the-distributed-cache-in-configtoml)
 to use the new cache server. In the `[runners.cache.s3]` section, set `Insecure = true`,
 because this server uses HTTP without TLS.
 
@@ -175,6 +175,78 @@ To use Azure Blob storage as a distributed cache,
 [edit runner's `config.toml` file](advanced-configuration.md#the-runnerscacheazure-section) to point
 to the Azure location and provide credentials for connecting.
 Make sure the runner has a network path to the Azure endpoint.
+
+### Configure the distributed cache in `config.toml`
+
+To enable the distributed cache, define it in the
+[`[runners.cache]`](advanced-configuration.md#the-runnerscache-section) section of `config.toml`:
+
+```toml
+[[runners]]
+  [runners.cache]
+    Type = "s3"
+    Path = "path/to/prefix"
+    Shared = false
+    [runners.cache.s3]
+      ServerAddress = "s3.example.com"
+      AccessKey = "access-key"
+      SecretKey = "secret-key"
+      BucketName = "runner"
+      Insecure = false
+```
+
+In this example, the runner stores cache objects in the bucket under
+`<Path>/runner/<short_token>/project/<project_id>/<cache_key>`. `<short_token>` is a shortened
+form of the runner authentication token. When `FF_HASH_CACHE_KEYS` is enabled, the path
+[includes a shard prefix](advanced-configuration.md#distributed-cache-object-path-with-ff_hash_cache_keys).
+
+### Share the cache between runners
+
+Jobs for the same project and cache key share a cache object when they run with the same runner
+authentication token and the same bucket and `Path`. This includes jobs on every instance of an
+autoscaling runner, and jobs on any runner manager that uses the same token and cache configuration.
+You do not need `Shared = true` for these jobs to share the cache.
+
+To share the cache between runners with different authentication tokens, set `Shared = true`.
+This setting removes `runner/<short_token>` from the path, so all runners that use the same bucket
+and `Path` share the cache. To keep the caches of different groups of runners separate, use a
+different `Path` for each group.
+
+### How the distributed cache works with autoscaling
+
+Autoscaling executors, such as Docker Autoscaler, the instance executor, and Docker Machine, often
+run jobs on new instances. Without a distributed cache, the cache is stored on the instance, in
+Docker volumes or in the cache directory. The cache is lost when the instance is removed.
+
+The runner manager does not upload or download the cache. The cache moves as follows:
+
+1. Before the job restores or archives the cache, the runner manager uses its storage credentials
+   to give the job access to its cache object.
+1. At the start of the job, GitLab Runner on the instance downloads the cache directly from
+   object storage. For Docker executors, this runs in the helper container.
+1. At the end of the job, GitLab Runner on the instance uploads the cache directly to object storage.
+
+The runner manager gives the job access to the cache object in one of these ways:
+
+| Cache type | Access passed to the job |
+|------------|--------------------------|
+| S3 without `RoleARN` or `UploadRoleARN`, Google Cloud Storage | Pre-signed URLs, signed with the runner manager's credentials. |
+| S3 with `RoleARN` | Temporary credentials for the role, limited to the cache object, for uploads and downloads. |
+| S3 with only the deprecated `UploadRoleARN` | Temporary credentials for uploads. Downloads use pre-signed URLs. |
+| Azure Blob storage | A shared access signature token for the cache object. |
+
+The `RoleARN` and `UploadRoleARN` rows apply to the default S3 v2 adapter. If you set
+`FF_USE_LEGACY_S3_CACHE_ADAPTER=true`, the runner ignores both settings and passes pre-signed URLs.
+
+Keep the following in mind:
+
+- The instances need network access to the object storage endpoint.
+- The instances do not need storage credentials or a cloud identity for the cache. Configure the
+  credentials on the runner manager only, for example, with an AWS instance profile and
+  `AuthenticationType = "iam"`.
+- Pre-signed URLs and shared access signature tokens expire after the job timeout.
+- For the instance executor, the VM image must include the
+  [GitLab Runner binary](../executors/instance.md#prepare-the-environment-for-autoscaling).
 
 ### Speed up cache and artifact transfers
 
