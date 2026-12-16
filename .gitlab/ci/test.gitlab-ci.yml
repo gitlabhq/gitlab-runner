@@ -19,6 +19,7 @@ gitlab-advanced-sast:
 .linux test:
   extends:
     - .go-cache
+    - .shallow clone
   stage: test
   artifacts:
     paths:
@@ -252,6 +253,7 @@ fuzz variable mask:
   extends:
     - .fuzz_base
     - .no_dependencies
+    - .shallow clone
     - .rules:merge_request_pipelines:no_docs
     - .kubernetes runner
   image: golang:$GO_VERSION
@@ -269,6 +271,7 @@ fuzz variable mask:
 .windows test:
   extends:
     - .rules:merge_request_pipelines:no_docs
+    - .shallow clone
     - .go-cache-windows
   stage: test
   parallel: 6
@@ -524,5 +527,6 @@ logging-field-validator:
     - .no_dependencies
     - .rules:merge_request_pipelines:no_docs
     - .go-cache
+    - .shallow clone
   script:
     - make validate-log-fields

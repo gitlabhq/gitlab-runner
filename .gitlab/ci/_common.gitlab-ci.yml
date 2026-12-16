@@ -83,6 +83,15 @@ default:
   tags:
     - !reference [.instance-default-docker]
 
+# Jobs that publish nothing do not need full history. Merge request pipelines already
+# clone shallow; this makes these jobs clone shallow on branch and tag pipelines too.
+# Do not use it on jobs that build, package or release: on the default branch the
+# published version needs the commit count, which a shallow clone cannot give.
+.shallow clone:
+  variables:
+    GIT_DEPTH: "20"
+    ALLOW_SHALLOW_VERSION: "true"
+
 .go-cache:
   variables:
     GODEBUG: gocachetest=1

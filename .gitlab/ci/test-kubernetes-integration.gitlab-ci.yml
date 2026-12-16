@@ -19,6 +19,7 @@
 .integration kubernetes tests:
   extends:
     - .integration kubernetes
+    - .shallow clone
   services:
     # Serves the fixture repositories (see base-images, dockerfiles/tests) so
     # the build pods clone locally instead of from gitlab.com. Those pods run
