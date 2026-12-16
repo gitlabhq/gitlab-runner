@@ -198,6 +198,13 @@
 - Fix docs links [!8073](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8073)
 - Go: Update gitlab.com/gitlab-org/fleeting/fleeting digest to cf3e52f [!8031](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8031)
 
+## v19.6.3 (2026-12-16)
+
+### Maintenance
+
+- Install upstream git-lfs in the Ubuntu runner and helper images [!8162](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8162)
+- Remove the Kubernetes deploy trigger from Runner pipelines [!8191](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8191)
+
 ## v19.6.2 (2026-12-02)
 
 ### Security fixes
