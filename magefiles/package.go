@@ -177,7 +177,7 @@ func (p Package) {{ .Name }}() error {
 // Deps makes sure the packages needed to build rpm and deb packages are available on the system
 func (p Package) Deps() error {
 	if err := sh.Run("fpm", "--help"); err != nil {
-		return sh.RunV("gem", "install", "rake", "fpm:1.15.1", "--no-document")
+		return sh.RunV("gem", "install", "rake", "fpm:1.17.0", "--no-document")
 	}
 
 	return nil
