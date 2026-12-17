@@ -326,7 +326,7 @@ Most container filesystems on an OpenShift cluster are read-only, except:
 
 ### Overriding the `HOME` environment variable
 
-If creating a custom build image or [overriding environment variables](#configure-a-proxy-environment), ensure that the `HOME` environment variables is not set to `/` which would be read-only.
+If creating a custom build image or [overriding environment variables](#configure-a-proxy-environment), ensure that the `HOME` environment variable is not set to `/` which would be read-only.
 Especially if your jobs would need to write files to the home directory.
 You could create a directory under `/home` for example `/home/ci` and set `ENV HOME=/home/ci` in your `Dockerfile`.
 
@@ -336,8 +336,8 @@ These guidelines are also documented in the [Red Hat Container Platform document
 
 ### Overriding `locked` variable
 
-When you register a runner token, if you set the `locked` variable to `true`, the error
-`Runner configuration other than name, description, and exector is reserved and cannot be specified`
+When you register with a runner authentication token and do not set `locked` to `true`, the error
+`Runner configuration other than name and executor configuration is reserved`
 appears.
 
 ```yaml
