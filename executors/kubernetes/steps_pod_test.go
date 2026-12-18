@@ -3,6 +3,7 @@
 package kubernetes
 
 import (
+	"bytes"
 	"runtime"
 	"strings"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/kubernetes/internal/pull"
 	"gitlab.com/gitlab-org/gitlab-runner/executors/kubernetes/internal/watchers"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/helperimage"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/session/proxy"
 	"gitlab.com/gitlab-org/step-runner/schema/v1"
@@ -809,4 +811,93 @@ func indexOfMount(mounts []api.VolumeMount, name string) int {
 
 func containsMount(mounts []api.VolumeMount, name string) bool {
 	return indexOfMount(mounts, name) >= 0
+}
+
+func TestStepsPreparePodConfig_WindowsSecurityContextAndPodOS(t *testing.T) {
+	ex := newStepsTestExecutor(t)
+	ex.helperImageInfo.OSType = helperimage.OSTypeWindows
+
+	var logBuf bytes.Buffer
+	ex.AbstractExecutor.BuildLogger = buildlogger.New(
+		&common.Trace{Writer: &logBuf},
+		logrus.WithFields(logrus.Fields{}),
+		buildlogger.Options{},
+	)
+
+	ex.Config.Kubernetes.Privileged = new(true)
+	ex.Config.Kubernetes.CapAdd = []string{"NET_ADMIN"}
+	ex.Config.Kubernetes.PodSecurityContext = common.KubernetesPodSecurityContext{
+		FSGroup:      new(int64(1000)),
+		RunAsNonRoot: new(true),
+	}
+
+	pod, err := ex.stepsPreparePodConfig(podConfigPrepareOpts{})
+	require.NoError(t, err)
+
+	require.NotNil(t, pod.Spec.OS)
+	assert.Equal(t, api.Windows, pod.Spec.OS.Name)
+
+	require.NotNil(t, pod.Spec.SecurityContext)
+	assert.Nil(t, pod.Spec.SecurityContext.FSGroup)
+	require.NotNil(t, pod.Spec.SecurityContext.RunAsNonRoot)
+	assert.True(t, *pod.Spec.SecurityContext.RunAsNonRoot)
+
+	require.NotEmpty(t, pod.Spec.Containers)
+	sc := pod.Spec.Containers[0].SecurityContext
+	require.NotNil(t, sc)
+	assert.Nil(t, sc.Privileged)
+	assert.Nil(t, sc.Capabilities)
+
+	logs := logBuf.String()
+	assert.Contains(t, logs, "Ignoring Linux-only container security context settings for Windows job: capabilities, privileged")
+	assert.Contains(t, logs, "Ignoring Linux-only pod security context settings for Windows job: fs_group")
+}
+
+func TestBuildStepsBootstrapInitContainer_WindowsStripsLinuxSecurityContext(t *testing.T) {
+	ex := newStepsTestExecutor(t)
+	ex.helperImageInfo.OSType = helperimage.OSTypeWindows
+	ex.Config.Kubernetes.Privileged = new(false)
+	ex.Config.Kubernetes.InitPermissionsContainerSecurityContext = common.KubernetesContainerSecurityContext{
+		RunAsUser:    new(int64(1000)),
+		RunAsNonRoot: new(true),
+	}
+
+	var logBuf bytes.Buffer
+	ex.AbstractExecutor.BuildLogger = buildlogger.New(
+		&common.Trace{Writer: &logBuf},
+		logrus.WithFields(logrus.Fields{}),
+		buildlogger.Options{},
+	)
+
+	c, err := ex.buildStepsBootstrapInitContainer()
+	require.NoError(t, err)
+
+	require.NotNil(t, c.SecurityContext)
+	assert.Nil(t, c.SecurityContext.Privileged)
+	assert.Nil(t, c.SecurityContext.RunAsUser)
+	require.NotNil(t, c.SecurityContext.RunAsNonRoot)
+	assert.True(t, *c.SecurityContext.RunAsNonRoot)
+
+	logs := logBuf.String()
+	assert.Contains(t, logs, "Ignoring Linux-only container security context settings for Windows job: run_as_user")
+	assert.NotContains(t, logs, "privileged")
+}
+
+func TestIsHostUserEnabled_WindowsJob_ReturnsNil(t *testing.T) {
+	ex := newStepsTestExecutor(t)
+	ex.helperImageInfo.OSType = helperimage.OSTypeWindows
+	ex.Config.Kubernetes.BuildContainerSecurityContext = common.KubernetesContainerSecurityContext{
+		ProcMount: api.ProcMountType("unmasked"),
+	}
+	ex.configurationOverwrites = &overwrites{hostUsers: new(true)}
+
+	var logBuf bytes.Buffer
+	ex.AbstractExecutor.BuildLogger = buildlogger.New(
+		&common.Trace{Writer: &logBuf},
+		logrus.WithFields(logrus.Fields{}),
+		buildlogger.Options{},
+	)
+
+	assert.Nil(t, ex.isHostUserEnabled())
+	assert.Contains(t, logBuf.String(), "Ignoring host_users setting for Windows job")
 }

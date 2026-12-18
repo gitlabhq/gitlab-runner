@@ -4202,6 +4202,42 @@ func TestPrepare_HelperImageFlavorWarning(t *testing.T) {
 	}
 }
 
+func TestPrepare_WindowsSuspendCompatibility(t *testing.T) {
+	cfg := &common.RunnerConfig{
+		RunnerSettings: common.RunnerSettings{
+			Kubernetes: &common.KubernetesConfig{
+				Host: "test-server",
+				NodeSelector: map[string]string{
+					api.LabelArchStable:           "amd64",
+					api.LabelOSStable:             "windows",
+					nodeSelectorWindowsBuildLabel: "10.0.17763",
+				},
+			},
+		},
+	}
+	build := &common.Build{
+		Job:    spec.Job{Image: spec.Image{Name: "test-image"}},
+		Runner: cfg,
+	}
+
+	e := newExecutor()
+	e.Build = build
+	markSuspendableFFOn(e)
+
+	var logs bytes.Buffer
+	err := e.Prepare(common.ExecutorPrepareOptions{
+		Config:      cfg,
+		Build:       build,
+		Context:     t.Context(),
+		BuildLogger: buildlogger.New(&common.Trace{Writer: &logs}, logrus.WithFields(logrus.Fields{}), buildlogger.Options{}),
+	})
+
+	var buildErr *common.BuildError
+	require.ErrorAs(t, err, &buildErr)
+	assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+	assert.Contains(t, err.Error(), "suspend/resume is not supported on Windows jobs")
+}
+
 func TestSetupDefaultExecutorOptions(t *testing.T) {
 	tests := map[string]func(*testing.T, *executor){
 		"windows": func(t *testing.T, e *executor) {
@@ -6935,6 +6971,94 @@ func TestSetupBuildPod(t *testing.T) {
 			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
 				require.NotEmpty(t, pod.Spec.Containers)
 				require.Nil(t, pod.Spec.Containers[0].SecurityContext.Capabilities)
+			},
+		},
+		"windows mode strips linux-only container and pod securityContext fields": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Namespace:                "default",
+						Privileged:               new(false),
+						AllowPrivilegeEscalation: new(false),
+						CapAdd:                   []string{"NET_ADMIN"},
+						CapDrop:                  []string{"ALL"},
+						BuildContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							Privileged:             new(false),
+							RunAsUser:              new(int64(1000)),
+							RunAsGroup:             new(int64(1000)),
+							RunAsNonRoot:           new(true),
+							ReadOnlyRootFilesystem: new(true),
+							SELinuxType:            "spc_t",
+							SeccompProfile:         &common.KubernetesSeccompProfile{Type: "RuntimeDefault"},
+						},
+						HelperContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							Privileged:               new(false),
+							AllowPrivilegeEscalation: new(false),
+						},
+						InitPermissionsContainerSecurityContext: common.KubernetesContainerSecurityContext{
+							Privileged:               new(false),
+							AllowPrivilegeEscalation: new(false),
+							RunAsUser:                new(int64(1000)),
+							RunAsNonRoot:             new(true),
+						},
+						PodSecurityContext: common.KubernetesPodSecurityContext{
+							FSGroup:      new(int64(1000)),
+							RunAsUser:    new(int64(1000)),
+							RunAsNonRoot: new(true),
+						},
+					},
+				},
+			},
+			PrepareFn: func(t *testing.T, test setupBuildPodTestDef, e *executor) {
+				e.helperImageInfo.OSType = helperimage.OSTypeWindows
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.OS)
+				assert.Equal(t, api.Windows, pod.Spec.OS.Name)
+
+				require.Len(t, pod.Spec.Containers, 2)
+				for _, c := range append(pod.Spec.Containers, pod.Spec.InitContainers...) {
+					require.NotNil(t, c.SecurityContext)
+					assert.Nil(t, c.SecurityContext.Capabilities)
+					assert.Nil(t, c.SecurityContext.Privileged)
+					assert.Nil(t, c.SecurityContext.AllowPrivilegeEscalation)
+					assert.Nil(t, c.SecurityContext.SELinuxOptions)
+					assert.Nil(t, c.SecurityContext.RunAsUser)
+					assert.Nil(t, c.SecurityContext.RunAsGroup)
+					assert.Nil(t, c.SecurityContext.ReadOnlyRootFilesystem)
+					assert.Nil(t, c.SecurityContext.ProcMount)
+					assert.Nil(t, c.SecurityContext.SeccompProfile)
+					assert.Nil(t, c.SecurityContext.AppArmorProfile)
+				}
+				require.NotNil(t, pod.Spec.Containers[0].SecurityContext.RunAsNonRoot)
+				assert.True(t, *pod.Spec.Containers[0].SecurityContext.RunAsNonRoot)
+
+				require.NotNil(t, pod.Spec.SecurityContext)
+				assert.Nil(t, pod.Spec.SecurityContext.FSGroup)
+				assert.Nil(t, pod.Spec.SecurityContext.RunAsUser)
+				assert.Nil(t, pod.Spec.SecurityContext.RunAsGroup)
+				require.NotNil(t, pod.Spec.SecurityContext.RunAsNonRoot)
+				assert.True(t, *pod.Spec.SecurityContext.RunAsNonRoot)
+			},
+		},
+		"windows mode returns nil pod securityContext when only linux-only fields are configured": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Namespace: "default",
+						PodSecurityContext: common.KubernetesPodSecurityContext{
+							FSGroup: new(int64(1000)),
+						},
+					},
+				},
+			},
+			PrepareFn: func(t *testing.T, test setupBuildPodTestDef, e *executor) {
+				e.helperImageInfo.OSType = helperimage.OSTypeWindows
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				require.NotNil(t, pod.Spec.OS)
+				assert.Equal(t, api.Windows, pod.Spec.OS.Name)
+				assert.Nil(t, pod.Spec.SecurityContext)
 			},
 		},
 		"supports adding ownerReferences to a created service": {

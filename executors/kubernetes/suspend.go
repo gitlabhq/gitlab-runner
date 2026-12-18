@@ -61,6 +61,13 @@ func (s *executor) overlayConfigMapName() string {
 // isHostUserEnabled returns false to isolate the linux user namespace of the pod from that of the host.
 // Read more https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/
 func (s *executor) isHostUserEnabled() *bool {
+	if s.isWindowsJob() {
+		if s.configurationOverwrites != nil && s.configurationOverwrites.hostUsers != nil {
+			s.BuildLogger.Warningln("Ignoring host_users setting for Windows job: hostUsers cannot be set on Windows pods")
+		}
+		return nil
+	}
+
 	f := false
 	if s.configurationOverwrites.hostUsers != nil && !*s.configurationOverwrites.hostUsers {
 		return &f
@@ -109,6 +116,16 @@ func injectSuspendCap(c *api.Container) {
 func (s *executor) guardSuspendCompatibility() error {
 	if !s.usesSuspendResume() {
 		return nil
+	}
+
+	if s.isWindowsJob() {
+		return &common.BuildError{
+			Inner: errors.New(
+				"suspend/resume is not supported on Windows jobs: the suspend overlay " +
+					"entrypoint and permissions init container require Linux-only capabilities " +
+					"(SYS_ADMIN) and user IDs (RunAsUser=0) that Kubernetes rejects on Windows pods"),
+			FailureReason: common.ConfigurationError,
+		}
 	}
 
 	if err := s.guardSweepVisibility(); err != nil {
