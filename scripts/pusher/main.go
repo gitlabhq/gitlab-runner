@@ -217,7 +217,16 @@ func (c *RuntimeConfig) refForComponent(name string) (name.Reference, error) {
 // Push a component image to the specified repo with configured tags. Additionally capture the
 // digest ref of the pushed image in an ArchiveDescriptor, and pass it via the image channel to
 // the caller, so that reference can be used when later building the index.
-func (c *RuntimeConfig) pushImage(ctx context.Context, componentName string, imageCh chan ComponentRef) error {
+//
+// Any returned error is prefixed with the component name, so the failing component can be
+// identified when many components are pushed in parallel. The error is wrapped with %w.
+func (c *RuntimeConfig) pushImage(ctx context.Context, componentName string, imageCh chan ComponentRef) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("component %s: %w", componentName, err)
+		}
+	}()
+
 	tags := c.imageTags[componentName]
 	if len(tags) == 0 {
 		return fmt.Errorf("refusing to push with no tags")
