@@ -95,7 +95,7 @@ func (s *Store) List() ([]string, error) {
 			return results, fmt.Errorf("decoding msg: %w", err)
 		}
 
-		if len(line) < s.c.NonceSize() {
+		if len(msg) < s.c.NonceSize() {
 			return results, fmt.Errorf("encrypted message length too small")
 		}
 
