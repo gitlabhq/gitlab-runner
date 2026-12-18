@@ -1444,6 +1444,26 @@ check_interval = 30
       run_as_group = 1000
 ```
 
+### Security context settings for Windows jobs
+
+Windows pods don't support Linux-only security context settings. For Windows jobs, the runner:
+
+- Ignores these settings and logs a warning in the job log:
+  - In `pod_security_context`: `fs_group`, `run_as_user`, `run_as_group`,
+    `supplemental_groups`, `selinux_type`, `seccomp_profile`, and `app_armor_profile`.
+  - In container security contexts: `capabilities`, `privileged`, `allow_privilege_escalation`,
+    `run_as_user`, `run_as_group`, `selinux_type`, `read_only_root_filesystem`, `proc_mount`,
+    `seccomp_profile`, and `app_armor_profile`.
+  - In `[runners.kubernetes]`: `privileged`, `allow_privilege_escalation`, `cap_add`, and `cap_drop`.
+- Ignores `host_users` and the `KUBERNETES_HOST_USERS` variable, and doesn't set `hostUsers`.
+- Sets `spec.os.name` to `windows` in the pod specification.
+
+`run_as_non_root` still applies.
+
+Because `spec.os.name` is `windows`, Kubernetes rejects the pod if something else adds a
+Linux-only field. For example, a `pod_spec` patch with `FF_USE_ADVANCED_POD_SPEC_CONFIGURATION`,
+or a mutating admission webhook that adds `seccompProfile` or `runAsUser` to every pod.
+
 ### Set seccomp and AppArmor profiles
 
 You can configure [seccomp](https://kubernetes.io/docs/tutorials/security/seccomp/) and
@@ -1629,6 +1649,7 @@ Administrators can control container security and allow jobs to specify users fo
 > [!note]
 > Setting `runAsUser`, `runAsGroup` or `image:user` in job definition for Windows is not supported.
 > Setting [runAsUserName](https://kubernetes.io/docs/tasks/configure-pod-container/configure-runasusername/) through [FF_USE_ADVANCED_POD_SPEC_CONFIGURATION](#overwrite-generated-pod-specifications) is recommended instead.
+> For more information, see [security context settings for Windows jobs](#security-context-settings-for-windows-jobs).
 
 #### Configuration precedence
 
@@ -2101,6 +2122,8 @@ The runner always sets `hostUsers` to `false`, regardless of the `host_users` se
 
 If you set `host_users = true` or a job sets `KUBERNETES_HOST_USERS` to `true` in these cases,
 the runner logs a warning in the job log and uses `false`.
+For Windows jobs, the runner ignores `host_users` and `KUBERNETES_HOST_USERS` and doesn't set
+`hostUsers`, because Kubernetes doesn't allow `hostUsers` on Windows pods.
 
 With user namespaces, you can use the default paths for the build directory (`builds_dir`),
 build logs (`logs_base_dir`), and build scripts (`scripts_base_dir`).
@@ -2174,6 +2197,7 @@ so running processes stop when the job suspends.
 Prerequisites:
 
 - The `[[runners]]` entry has `id` set. `gitlab-runner register` sets `id` automatically.
+- The job runs on a Linux node. Suspend and resume is not supported for Windows jobs.
 - The runner service account has the permissions marked `FF_SUSPENDABLE_ENVIRONMENTS=true` in
   [configure runner API permissions](#configure-runner-api-permissions).
 - The build container runs as root, and `cap_drop` does not drop `SYS_ADMIN` or `ALL`.

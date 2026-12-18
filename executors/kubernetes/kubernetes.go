@@ -594,10 +594,6 @@ func (s *executor) prepareConnections(options common.ExecutorPrepareOptions) err
 }
 
 func (s *executor) prepareInfrastructure(ctx context.Context) error {
-	if err := s.guardSuspendCompatibility(); err != nil {
-		return err
-	}
-
 	var err error
 	s.helperImageInfo, err = s.prepareHelperImage()
 	if err != nil {
@@ -612,6 +608,10 @@ func (s *executor) prepareInfrastructure(ctx context.Context) error {
 
 	// setup default executor options based on OS type
 	s.setupDefaultExecutorOptions(s.helperImageInfo.OSType)
+
+	if err := s.guardSuspendCompatibility(); err != nil {
+		return err
+	}
 
 	s.featureChecker = &kubeClientFeatureChecker{s.kubeClient}
 
@@ -1509,9 +1509,8 @@ func (s *executor) buildPermissionsInitContainer(os string) (api.Container, erro
 	}
 
 	volumeMounts := s.getVolumeMounts()
-	securityContext := s.Config.Kubernetes.GetContainerSecurityContext(
+	securityContext := s.getContainerSecurityContext(
 		s.Config.Kubernetes.InitPermissionsContainerSecurityContext,
-		s.defaultCapDrop()...,
 	)
 
 	// Under suspendable environments, the builds dir is a PVC subPath that kubelet
@@ -3006,7 +3005,8 @@ func (s *executor) preparePodConfig(opts podConfigPrepareOpts) (api.Pod, error) 
 			TerminationGracePeriodSeconds: s.Config.Kubernetes.PodTerminationGracePeriodSeconds,
 			ActiveDeadlineSeconds:         s.getPodActiveDeadlineSeconds(),
 			ImagePullSecrets:              opts.imagePullSecrets,
-			SecurityContext:               s.Config.Kubernetes.GetPodSecurityContext(),
+			OS:                            s.getPodOS(),
+			SecurityContext:               s.getPodSecurityContext(),
 			HostAliases:                   opts.hostAliases,
 			Affinity:                      s.Config.Kubernetes.GetAffinity(),
 			DNSPolicy:                     s.getDNSPolicy(),
@@ -3283,14 +3283,150 @@ func (s *executor) getContainerUIDGID(jobUser, containerName string, containerSe
 	return uid, gid
 }
 
+func (s *executor) getPodOS() *api.PodOS {
+	if s.isWindowsJob() {
+		return &api.PodOS{Name: api.Windows}
+	}
+
+	return nil
+}
+
+// getContainerSecurityContext builds a container SecurityContext and strips
+// Linux-only fields when running a Windows job so admission webhooks such as
+// GKE's windows.common-webhooks.networking.gke.io do not reject the pod.
+// See upstream Kubernetes Windows Pod/Container SecurityContext validation:
+// https://github.com/kubernetes/kubernetes/blob/master/pkg/apis/core/validation/validation.go
+func (s *executor) getContainerSecurityContext(containerSecurityContext common.KubernetesContainerSecurityContext) *api.SecurityContext {
+	sc := s.Config.Kubernetes.GetContainerSecurityContext(
+		containerSecurityContext,
+		s.defaultCapDrop()...,
+	)
+
+	if s.isWindowsJob() {
+		if stripped := strippedContainerSecurityContextFields(sc); len(stripped) > 0 {
+			s.BuildLogger.Warningln(fmt.Sprintf(
+				"Ignoring Linux-only container security context settings for Windows job: %s",
+				strings.Join(stripped, ", "),
+			))
+		}
+
+		sc.Capabilities = nil
+		sc.Privileged = nil
+		sc.AllowPrivilegeEscalation = nil
+		sc.SELinuxOptions = nil
+		sc.RunAsUser = nil
+		sc.RunAsGroup = nil
+		sc.ReadOnlyRootFilesystem = nil
+		sc.ProcMount = nil
+		sc.SeccompProfile = nil
+		sc.AppArmorProfile = nil
+	}
+
+	return sc
+}
+
+// getPodSecurityContext builds a PodSecurityContext and strips Linux-only
+// fields when running a Windows job, returning nil if no Windows-compatible
+// fields remain.
+// See upstream Kubernetes Windows PodSecurityContext validation:
+// https://github.com/kubernetes/kubernetes/blob/master/pkg/apis/core/validation/validation.go
+func (s *executor) getPodSecurityContext() *api.PodSecurityContext {
+	sc := s.Config.Kubernetes.GetPodSecurityContext()
+	if sc == nil || !s.isWindowsJob() {
+		return sc
+	}
+
+	if stripped := strippedPodSecurityContextFields(sc); len(stripped) > 0 {
+		s.BuildLogger.Warningln(fmt.Sprintf(
+			"Ignoring Linux-only pod security context settings for Windows job: %s",
+			strings.Join(stripped, ", "),
+		))
+	}
+
+	sc.FSGroup = nil
+	sc.RunAsGroup = nil
+	sc.RunAsUser = nil
+	sc.SupplementalGroups = nil
+	sc.SELinuxOptions = nil
+	sc.SeccompProfile = nil
+	sc.AppArmorProfile = nil
+
+	if sc.RunAsNonRoot == nil {
+		return nil
+	}
+
+	return sc
+}
+
+func strippedContainerSecurityContextFields(sc *api.SecurityContext) []string {
+	var stripped []string
+	if sc.Capabilities != nil && (len(sc.Capabilities.Add) > 0 || len(sc.Capabilities.Drop) > 0) {
+		stripped = append(stripped, "capabilities")
+	}
+	if sc.Privileged != nil && *sc.Privileged {
+		stripped = append(stripped, "privileged")
+	}
+	if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
+		stripped = append(stripped, "allow_privilege_escalation")
+	}
+	if sc.SELinuxOptions != nil {
+		stripped = append(stripped, "selinux_type")
+	}
+	if sc.RunAsUser != nil {
+		stripped = append(stripped, "run_as_user")
+	}
+	if sc.RunAsGroup != nil {
+		stripped = append(stripped, "run_as_group")
+	}
+	if sc.ReadOnlyRootFilesystem != nil && *sc.ReadOnlyRootFilesystem {
+		stripped = append(stripped, "read_only_root_filesystem")
+	}
+	if sc.ProcMount != nil {
+		stripped = append(stripped, "proc_mount")
+	}
+	if sc.SeccompProfile != nil {
+		stripped = append(stripped, "seccomp_profile")
+	}
+	if sc.AppArmorProfile != nil {
+		stripped = append(stripped, "app_armor_profile")
+	}
+	return stripped
+}
+
+func strippedPodSecurityContextFields(sc *api.PodSecurityContext) []string {
+	var stripped []string
+	if sc.FSGroup != nil {
+		stripped = append(stripped, "fs_group")
+	}
+	if sc.RunAsGroup != nil {
+		stripped = append(stripped, "run_as_group")
+	}
+	if sc.RunAsUser != nil {
+		stripped = append(stripped, "run_as_user")
+	}
+	if len(sc.SupplementalGroups) > 0 {
+		stripped = append(stripped, "supplemental_groups")
+	}
+	if sc.SELinuxOptions != nil {
+		stripped = append(stripped, "selinux_type")
+	}
+	if sc.SeccompProfile != nil {
+		stripped = append(stripped, "seccomp_profile")
+	}
+	if sc.AppArmorProfile != nil {
+		stripped = append(stripped, "app_armor_profile")
+	}
+	return stripped
+}
+
 // getSecurityContextWithUIDGID returns a container security context, where the runAsUser & runAsGroup are set to user provided ones if
 //   - the user provided UID/GID is in the allowed list of IDs configured by the admin
 //   - the admin hasn't set specific a UID/GID via either the pod security context or the container security context
 func (s *executor) getSecurityContextWithUIDGID(jobUser, containerName string, containerSecurityContext common.KubernetesContainerSecurityContext) *api.SecurityContext {
-	context := s.Config.Kubernetes.GetContainerSecurityContext(
-		containerSecurityContext,
-		s.defaultCapDrop()...,
-	)
+	context := s.getContainerSecurityContext(containerSecurityContext)
+	if s.isWindowsJob() {
+		return context
+	}
 
 	uid, gid := s.getContainerUIDGID(jobUser, containerName, containerSecurityContext)
 

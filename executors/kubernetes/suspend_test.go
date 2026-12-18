@@ -20,6 +20,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/executors"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/helperimage"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 )
 
@@ -763,6 +764,45 @@ func TestIsHostUserEnabled_SuspendableJob_ReturnsFalse(t *testing.T) {
 func TestIsHostUserEnabled_NonSuspendableJob_ReturnsNil(t *testing.T) {
 	e := newTestExecutorWithKubeClient(t, &common.KubernetesConfig{})
 	assert.Nil(t, e.isHostUserEnabled())
+}
+
+func TestGuardSuspendCompatibility_Windows(t *testing.T) {
+	tests := []struct {
+		name            string
+		suspendable     bool
+		wantErrContains string
+	}{
+		{
+			name:            "suspendable Windows job returns ConfigurationError",
+			suspendable:     true,
+			wantErrContains: "suspend/resume is not supported on Windows jobs",
+		},
+		{
+			name:        "non-suspendable Windows job is a no-op",
+			suspendable: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newTestExecutorWithKubeClient(t, &common.KubernetesConfig{})
+			e.helperImageInfo = helperimage.Info{OSType: helperimage.OSTypeWindows}
+			if tt.suspendable {
+				markSuspendableFFOn(e)
+			}
+
+			err := e.guardSuspendCompatibility()
+
+			if tt.wantErrContains != "" {
+				var buildErr *common.BuildError
+				require.ErrorAs(t, err, &buildErr)
+				assert.Equal(t, common.ConfigurationError, buildErr.FailureReason)
+				assert.Contains(t, err.Error(), tt.wantErrContains)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestGuardSuspendCompatibility_UseConcrete(t *testing.T) {

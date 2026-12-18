@@ -139,9 +139,8 @@ func (s *executor) buildStepsBootstrapInitContainer() (api.Container, error) {
 		},
 		VolumeMounts: s.stepsVolumeMounts(),
 		Resources:    s.initContainerResources(),
-		SecurityContext: s.Config.Kubernetes.GetContainerSecurityContext(
+		SecurityContext: s.getContainerSecurityContext(
 			s.Config.Kubernetes.InitPermissionsContainerSecurityContext,
-			s.defaultCapDrop()...,
 		),
 		TerminationMessagePolicy: api.TerminationMessageFallbackToLogsOnError,
 	}, nil
@@ -272,7 +271,8 @@ func (s *executor) stepsPreparePodConfig(opts podConfigPrepareOpts) (api.Pod, er
 			TerminationGracePeriodSeconds: s.Config.Kubernetes.PodTerminationGracePeriodSeconds,
 			ActiveDeadlineSeconds:         s.getPodActiveDeadlineSeconds(),
 			ImagePullSecrets:              opts.imagePullSecrets,
-			SecurityContext:               s.Config.Kubernetes.GetPodSecurityContext(),
+			OS:                            s.getPodOS(),
+			SecurityContext:               s.getPodSecurityContext(),
 			HostAliases:                   opts.hostAliases,
 			Affinity:                      s.Config.Kubernetes.GetAffinity(),
 			DNSPolicy:                     s.getDNSPolicy(),
