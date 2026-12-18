@@ -105,8 +105,6 @@ The following autoscaling options are supported for public cloud compute instanc
 - Google Compute Engine
 - Microsoft Azure Virtual Machines
 
-These cloud instances are supported by the GitLab Runner Docker Machine autoscaler as well.
-
 ## Supported platforms
 
 | Executor                   | Linux                                | macOS                                | Windows                              |
