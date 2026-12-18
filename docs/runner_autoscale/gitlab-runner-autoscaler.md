@@ -29,7 +29,7 @@ Instance group autoscaling in GitLab Runner works as follows:
 
 ## Configure the runner manager
 
-You must [configure the runner manager](_index.md#configure-the-runner-manager) to use the GitLab Runner instance group autoscaler.
+To use the GitLab Runner instance group autoscaler, configure the runner manager:
 
 1. Create an instance to host the runner manager. This **must not** be a spot instance (AWS), or spot virtual machine (GCP or Azure).
 1. [Install GitLab Runner](../install/linux-repository.md) on the instance.
@@ -96,6 +96,63 @@ aws_secret_access_key=__REDACTED__
 ```
 
 The credentials file is optional.
+
+## Prerequisites and common pitfalls
+
+Check these requirements before you set up the Docker Autoscaler or instance executor.
+
+### Runner manager
+
+- Do not host the runner manager on a spot instance or spot virtual machine.
+- [Install the fleeting plugin](../fleet_scaling/fleeting.md#install-a-fleeting-plugin) for your
+  cloud provider on the runner manager.
+- Give the runner manager the cloud permissions listed in the
+  [plugin documentation](https://gitlab.com/gitlab-org/fleeting/plugins). For AWS, see
+  [configure an AWS Auto Scaling group](../executors/docker_autoscaler.md#configure-an-aws-auto-scaling-group).
+- Make sure the runner manager can connect to the instances over SSH or WinRM. If the runner manager
+  is outside the instance network, you might need to set `use_external_addr` in
+  [`[runners.autoscaler.connector_config]`](../configuration/advanced-configuration.md#the-runnersautoscalerconnector_config-section).
+- If you run the runner manager in a container, see
+  [run the runner manager in a container](#run-the-runner-manager-in-a-container).
+
+### Autoscaling group
+
+- Use a dedicated autoscaling group for each `[[runners]]` entry and each runner manager. For details,
+  see the [Docker Autoscaler](../executors/docker_autoscaler.md#dedicated-autoscaling-groups-for-each-runner-configuration)
+  and [instance](../executors/instance.md#dedicated-autoscaling-groups-for-each-runner-configuration) executors.
+- Let the runner control the size of the group. For AWS, set the desired and minimum capacity to `0`,
+  remove scaling policies, turn on scale-in protection, and suspend the `AZRebalance` process. For details,
+  see the [Docker Autoscaler](../executors/docker_autoscaler.md#configure-an-aws-auto-scaling-group)
+  and [instance](../executors/instance.md#configure-an-aws-auto-scaling-group) executors.
+
+### Instance image
+
+- For the Docker Autoscaler executor, install Docker Engine, and make sure the user that the runner
+  manager uses to connect can access the Docker socket. For example, add the user to the `docker` group.
+- For the instance executor, install Git and the GitLab Runner binary. For details, see
+  [prepare the environment for autoscaling](../executors/instance.md#prepare-the-environment-for-autoscaling).
+- Do not register the instances as runners in GitLab.
+
+### Network access from the instances
+
+Jobs run on the instances, so the instances need network access to:
+
+- Your GitLab instance, to clone repositories and upload job artifacts.
+- The container registries that your jobs pull images from, for the Docker Autoscaler executor.
+- Your object storage, if you use a distributed cache. For details, see
+  [how the distributed cache works with autoscaling](../configuration/speed_up_job_execution.md#how-the-distributed-cache-works-with-autoscaling).
+
+### Capacity settings
+
+- `concurrent`, `limit`, `capacity_per_instance`, and `max_instances` together limit the number of
+  jobs that run. If you set `max_instances`, a runner can run up to `max_instances` times
+  `capacity_per_instance` jobs. Set `concurrent` and, if you use it, `limit` to at least that number,
+  or some instance capacity goes unused. `concurrent` applies to all `[[runners]]` entries in the
+  `config.toml` file, so it must cover all of them.
+  For details, see [concurrency and limit](../fleet_scaling/_index.md#concurrency-and-limit).
+- [Preemptive mode](../configuration/advanced-configuration.md#preemptive-mode) is turned on by default when `idle_count` is greater than `0`.
+- Autoscaling removes instances that are no longer needed, and removes their local cache with them.
+  To keep the cache, [use a distributed cache](../configuration/speed_up_job_execution.md#use-a-distributed-cache).
 
 ## Supported public cloud instances
 
