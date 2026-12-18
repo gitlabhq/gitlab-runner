@@ -5,9 +5,9 @@ description: |
 extends: existence
 message: "Use standard single quotes or double quotes only. Do not use left or right quotes."
 vocab: false
-level: warning
+level: error
 ignorecase: true
-link: https://docs.gitlab.com/development/documentation/styleguide/#punctuation
+link: https://docs.gitlab.com/development/documentation/styleguide/text_and_formatting/#punctuation
 scope: raw
 raw:
   - '[‘’“”]'

@@ -26,10 +26,10 @@ The end-of-publishing dates for the base distributions will not necessarily alig
 | Alpine                         | 3.14                   | 2023-05-01      | 2023-05-22      |
 | Alpine                         | 3.15                   | 2023-11-01      | 2024-01-18      |
 | Alpine                         | 3.16                   | 2024-05-23      | 2024-06-22      |
-| Alpine                         | 3.17                   | 2024‑11‑22      | 2024-12-22      |
-| Alpine                         | 3.18                   | 2025‑05‑09      | 2025-05-22      |
-| Alpine                         | 3.19                   | 2025‑11‑01      | 2025-11-22      |
-| Alpine                         | 3.21                   | 2026‑11‑01      | 2026-11-22      |
+| Alpine                         | 3.17                   | 2024-11-22      | 2024-12-22      |
+| Alpine                         | 3.18                   | 2025-05-09      | 2025-05-22      |
+| Alpine                         | 3.19                   | 2025-11-01      | 2025-11-22      |
+| Alpine                         | 3.21                   | 2026-11-01      | 2026-11-22      |
 | Alpine                         | latest                 |                 |                 |
 | Red Hat Universal Base Image 9 | 9.5                    | 2025-04-31      | 2025-05-22      |
 
