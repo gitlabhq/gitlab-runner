@@ -1,8 +1,8 @@
-If you experience a problem with CI/CD on GitLab.com, please raise an issue in https://gitlab.com/gitlab-com/support-forum/issues
+If you experience a problem with CI/CD on GitLab.com, check the Community Forum first, as it may already have been reported there: https://forum.gitlab.com/
 
 Before raising an issue here, please read through our guide to help determine the best place to post:
 
-* https://about.gitlab.com/getting-help/
+* https://about.gitlab.com/get-help/
 
 Select the "Bug" or "Feature Proposal" template from the "Description" selector and provide as much information as possible.
 
