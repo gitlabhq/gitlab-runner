@@ -444,7 +444,7 @@ func (mr *RunCommand) reloadConfig() error {
 	mr.reloadUsageLogger()
 
 	config := mr.configfile.Config()
-	mr.healthHelper.healthy = nil
+	mr.healthHelper.reset()
 	mr.log().Println("Configuration loaded")
 
 	// Warn about legacy /ci URL suffix in runner configurations, and about
