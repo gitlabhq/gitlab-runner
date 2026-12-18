@@ -45,6 +45,25 @@ Use the `gpus` or `service_gpus` configuration option in the [`runners.docker` s
     service_gpus = "all"
 ```
 
+## Docker Autoscaler executor
+
+The Docker Autoscaler executor wraps the Docker executor. Use the same
+`gpus` and `service_gpus` configuration options in the `runners.docker` section.
+
+To use GPUs with the Docker Autoscaler executor:
+
+- Use an instance type with GPUs in your autoscaling group.
+- Include the NVIDIA Driver and the NVIDIA Container Toolkit in the instance image.
+
+## Instance executor
+
+Jobs run directly on the instance, so no runner configuration is needed.
+
+To use GPUs with the instance executor:
+
+- Use an instance type with GPUs in your autoscaling group.
+- Include the NVIDIA Driver in the instance image.
+
 ## Docker Machine executor
 
 See the [documentation for the GitLab fork of Docker Machine](../executors/docker_machine.md#using-gpus-on-google-compute-engine).
