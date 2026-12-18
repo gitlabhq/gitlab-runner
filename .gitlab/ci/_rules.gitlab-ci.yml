@@ -366,16 +366,14 @@
     - <<: *if-merge-request-pipeline
       when: manual
 
-##############
-# Tags rules #
-##############
+##################
+# Workflow rules #
+##################
 
-.rules:kubernetes:tag:if-not-canonical:
+.rules:workflow:
   rules:
     - <<: *if-not-canonical-namespace
       variables:
-        # !reference doesn't work in variables
-        KUBERNETES_RUNNER_TAG: gitlab-org
         # forks share one Go cache across branches instead of pulling a main cache that nothing fills
         GO_CACHE_POLICY: pull-push
     - <<: *if-default-branch

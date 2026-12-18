@@ -22,7 +22,7 @@ include:
       - if: $CI_PROJECT_PATH
   - local: /.gitlab/ci/_common.gitlab-ci.yml
   - local: /.gitlab/ci/_rules.gitlab-ci.yml
-  - local: /.gitlab/ci/_kubernetes.gitlab-ci.yml
+  - local: /.gitlab/ci/_instance.gitlab-ci.yml
   - local: /.gitlab/ci/build.gitlab-ci.yml
   - local: /.gitlab/ci/qa.gitlab-ci.yml
   - local: /.gitlab/ci/test.gitlab-ci.yml

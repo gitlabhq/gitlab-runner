@@ -1,7 +1,7 @@
 .hosted-runners-bridge:
   stage: postrelease
   extends:
-    - .kubernetes runner
+    - .instance runner
   variables:
     GITLAB_TOKEN: $HOSTED_RUNNERS_BRIDGE_TOKEN
   script:
@@ -54,7 +54,7 @@ hosted runners bridge stable:
 notify hosted runners bridge failure:
   stage: postrelease
   extends:
-    - .kubernetes runner
+    - .instance runner
     - .no_cache_and_dependencies
   image: alpine:latest
   allow_failure: true

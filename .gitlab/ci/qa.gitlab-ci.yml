@@ -2,7 +2,7 @@ check version definition:
   stage: qa
   extends:
     - .rules:merge_request_pipelines
-    - .kubernetes runner
+    - .instance runner
   needs: []
   script:
     - grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' VERSION
@@ -12,7 +12,7 @@ check modules:
   extends:
     - .rules:merge_request_pipelines:no_docs
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   needs:
     - "prepare done"
   script:
@@ -23,8 +23,9 @@ check generated files:
   extends:
     - .rules:merge_request_pipelines:no_docs
     - .no_cache_and_dependencies
-    - .kubernetes runner
-    - .check generated files kubernetes limits
+    - .instance runner
+  tags:
+    - !reference [.instance-medium]
   needs:
     - "prepare done"
   script:
@@ -35,7 +36,7 @@ check magefiles:
   extends:
     - .rules:merge_request_pipelines:no_docs
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   needs:
     - "prepare done"
   script:
@@ -46,7 +47,7 @@ check test directives:
   extends:
     - .rules:merge_request_pipelines:no_docs
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   needs:
     - "prepare done"
   script:
@@ -106,7 +107,7 @@ shell:lint:
   extends:
     - .rules:merge_request_pipelines
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   image: $RUNNER_LINTERS_IMAGE
   needs: []
   script:
@@ -117,7 +118,7 @@ notify job failure script test:
   extends:
     - .rules:merge_request_pipelines
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   image: alpine:latest
   needs: []
   before_script:
@@ -130,7 +131,7 @@ dockerfile:lint:
   extends:
     - .rules:merge_request_pipelines:dockerfile
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   image: $RUNNER_LINTERS_IMAGE
   needs: []
   script:
@@ -139,7 +140,7 @@ dockerfile:lint:
 build script tests:
   extends:
     - .rules:merge_request_pipelines:no_docs
-    - .kubernetes runner
+    - .instance runner
   stage: qa
   needs:
     - "prepare done"
@@ -154,7 +155,7 @@ docs:lint markdown:
   extends:
     - .rules:merge_request_pipelines:docs
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   needs: []
   script:
     # Makefiles in this project expect Go to be available
@@ -203,7 +204,7 @@ docs:check feature flags:
   extends:
     - .rules:merge_request_pipelines
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   needs: []
   script:
     - cp docs/configuration/feature-flags.md docs/configuration/feature-flags.md.orig
@@ -221,7 +222,7 @@ check Go version consistency:
   extends:
     - .rules:merge_request_pipelines:go-version-consistency
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   needs: []
   stage: qa
   script:
@@ -231,7 +232,7 @@ docs:check Kubernetes API docs:
   extends:
     - .rules:merge_request_pipelines:docs
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   needs: []
   stage: qa
   script:
@@ -268,7 +269,7 @@ docs:check Hugo build:
   extends:
     - .rules:merge_request_pipelines:docs-all
     - .no_cache_and_dependencies
-    - .kubernetes runner
+    - .instance runner
   needs: []
   stage: qa
   variables:
@@ -322,7 +323,7 @@ yaml:lint:
   needs: []
   extends:
     - .rules:merge_request_pipelines
-    - .kubernetes runner
+    - .instance runner
   script:
     - npm install -g prettier
     - echo "Checking YAML formatting in .gitlab/ci/ directory..."

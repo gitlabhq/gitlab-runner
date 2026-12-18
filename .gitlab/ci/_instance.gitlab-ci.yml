@@ -1,0 +1,5 @@
+.instance runner:
+  interruptible: true
+  timeout: 30m
+  tags:
+    - !reference [.instance-default]
