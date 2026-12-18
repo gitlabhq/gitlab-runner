@@ -94,7 +94,7 @@ never use `if-not-present` as the pull policy value, but use:
 - `always` - If you want to give users the possibility to download any image
   from any registry.
 
-The `if-not-present` pull policy should be used **only** for specific runners
+The `if-not-present` pull policy should be used only for specific runners
 used by trusted builds and users.
 
 Read the [pull policies documentation](../executors/docker.md#configure-how-runners-pull-images)

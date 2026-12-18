@@ -31,7 +31,7 @@ Instance group autoscaling in GitLab Runner works as follows:
 
 To use the GitLab Runner instance group autoscaler, configure the runner manager:
 
-1. Create an instance to host the runner manager. This **must not** be a spot instance (AWS), or spot virtual machine (GCP or Azure).
+1. Create an instance to host the runner manager. This must not be a spot instance (AWS), or spot virtual machine (GCP or Azure).
 1. [Install GitLab Runner](../install/linux-repository.md) on the instance.
 1. Add the cloud provider credentials to the runner manager host machine.
 

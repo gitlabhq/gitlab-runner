@@ -311,7 +311,7 @@ Notes:
 - If you specify `amazonec2-private-address-only=true` as one of the machine
   options, your EC2 instance won't get assigned a public IP. This is ok if your
   VPC is configured correctly with an Internet Gateway (IGW) and routing is fine,
-  but it’s something to consider if you've got a more complex configuration. Read
+  but it's something to consider if you've got a more complex configuration. Read
   more in [Docker docs about VPC connectivity](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/aws.md#vpc-connectivity).
 
 [Other options](../advanced-configuration.md#the-runnersmachine-section)
@@ -381,7 +381,7 @@ As [described by](https://aws.amazon.com/ec2/spot/) Amazon:
 Amazon EC2 Spot instances allow you to bid on spare Amazon EC2 computing capacity.
 Since Spot instances are often available at a discount compared to On-Demand
 pricing, you can significantly reduce the cost of running your applications,
-grow your application’s compute capacity and throughput for the same budget,
+grow your application's compute capacity and throughput for the same budget,
 and enable new types of cloud computing applications.
 
 In addition to the [`runners.machine`](#the-runnersmachine-section) options

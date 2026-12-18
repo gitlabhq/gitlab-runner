@@ -1205,7 +1205,7 @@ Parallels executorとVirtualBox executorの両方で、`base_name`で指定さ�
 | パラメータ                         | 説明 |
 |-----------------------------------|-------------|
 | `enabled`                         | ステートストレージを有効にするかどうか。デフォルトは`false`です。 |
-| `dir`                             | ステートストアディレクトリ。このディレクトリの中に、各Runner設定エントリに対応するサブディレクトリがあります。デフォルトは、Gitlab Runner設定ファイルディレクトリ内の`.taskscaler`です。 |
+| `dir`                             | ステートストアディレクトリ。このディレクトリの中に、各Runner設定エントリに対応するサブディレクトリがあります。デフォルトは、GitLab Runner設定ファイルディレクトリ内の`.taskscaler`です。 |
 | `keep_instance_with_acquisitions` | アクティブなジョブがあるインスタンスを削除するかどうか。デフォルトは`false`です。 |
 
 ## `[[runners.autoscaler.policy]]`セクション {#the-runnersautoscalerpolicy-sections}

@@ -4,10 +4,12 @@ description: |
   Avoid bold for simple emphasis.
 extends: existence
 message: "Avoid bold for simple emphasis."
-link: https://docs.gitlab.com/development/documentation/styleguide/#bold
+link: https://docs.gitlab.com/development/documentation/styleguide/text_and_formatting/#bold
 vocab: false
 level: error
 nonword: true
 scope: raw
 tokens:
-  - '\*\*(not|does not|after|before|both|have not yet)\*\*'
+  - '\*\*(after|before|both|any|always|never|with|without|only)\*\*'
+  - '\*\*(must|recommended|cannot|could|not)\*\*'
+  - '\*\*(must|do|will|should|does) not\*\*'

@@ -94,7 +94,7 @@ in [GitLab Runner - Advanced Configuration - The `[runners.cache]` section](adva
 ### Additional configuration information
 
 There is also a special mode, when you set `IdleCount = 0`. In this mode,
-machines are **always** created **on-demand** before each job (if there is no
+machines are always created on-demand before each job (if there is no
 available machine in idle state). After the job is finished, the autoscaling
 algorithm works
 [the same as it is described below](#autoscaling-algorithm-and-parameters).
