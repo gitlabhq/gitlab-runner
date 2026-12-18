@@ -158,8 +158,8 @@ func (p *PodWatcher) resourceHandler() cache.ResourceEventHandler {
 			return pod.GetName() == p.currentPodName()
 		},
 		Handler: cache.ResourceEventHandlerFuncs{
-			// In FilterFunc we already checked, that the obj is indeed a non-nil pod, thus we don't have to check in the
-			// handlers anymore and only have to do the type assertion.
+			// In FilterFunc we already checked, that the obj is indeed a non-nil pod (tombstones are unwrapped by asPod), thus
+			// we don't have to check in the handlers anymore and only have to do the type assertion.
 			AddFunc: func(obj any) {
 				p.onPodChange(asPod(obj))
 			},
@@ -192,7 +192,12 @@ func (NoopPodWatcher) Errors() <-chan error { return make(chan error) }
 func (NoopPodWatcher) UpdatePodName(string) {}
 
 // asPod is a convenience helper to type-assert an untyped object to a pod.
+// It also unwraps cache.DeletedFinalStateUnknown tombstones, which client-go delivers when a delete is only observed
+// on a relist, ie. when the pod was deleted while the watch was down.
 func asPod(obj any) *v1.Pod {
+	if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = t.Obj
+	}
 	pod, _ := obj.(*v1.Pod)
 	return pod
 }
