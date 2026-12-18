@@ -69,6 +69,18 @@ func (mr *healthHelper) getHealth(runner *common.RunnerConfig) *healthData {
 	return health
 }
 
+// reset clears all recorded runner health, for example when the configuration
+// is reloaded and the set of runners may have changed. It takes healthyLock
+// because getHealth initializes and writes the map while holding the same
+// lock; clearing the map without it races with a concurrent health check and
+// can panic with "assignment to entry in nil map".
+func (mr *healthHelper) reset() {
+	mr.healthyLock.Lock()
+	defer mr.healthyLock.Unlock()
+
+	mr.healthy = nil
+}
+
 func (mr *healthHelper) isHealthy(runner *common.RunnerConfig) bool {
 	mr.healthyLock.Lock()
 	defer mr.healthyLock.Unlock()

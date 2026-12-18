@@ -3,6 +3,7 @@
 package commands
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -107,4 +108,50 @@ func TestHealthHelper_ZeroIntervalNeverDisables(t *testing.T) {
 		assert.True(t, h.isHealthy(runner))
 	}
 	assert.Equal(t, float64(1), testutil.ToFloat64(h.runnerHealthy(runner)))
+}
+
+// TestHealthHelper_ResetConcurrently reproduces
+// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40763: resetting the
+// health map while health checks run concurrently used to panic with
+// "assignment to entry in nil map", because reloadConfig cleared the map
+// without holding healthyLock. Run with -race: the reset must not race with
+// isHealthy or markHealth, and no call may panic.
+func TestHealthHelper_ResetConcurrently(t *testing.T) {
+	interval := 2 * time.Minute
+	runner := &common.RunnerConfig{
+		RunnerCredentials: common.RunnerCredentials{
+			URL:   "https://gitlab.example.com/",
+			Token: "token",
+		},
+	}
+	runner.UnhealthyRequestsLimit = 2
+	runner.UnhealthyInterval = &interval
+
+	h := newHealthHelper()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return now }
+
+	h.markHealth(runner, false)
+	h.markHealth(runner, false)
+	assert.False(t, h.isHealthy(runner), "disabled after reaching the limit")
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 500 {
+				h.isHealthy(runner)
+				h.markHealth(runner, false)
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 500 {
+			h.reset()
+		}
+	})
+	wg.Wait()
+
+	// A final reset clears the recorded failures, so the runner is healthy again.
+	h.reset()
+	assert.True(t, h.isHealthy(runner))
 }
