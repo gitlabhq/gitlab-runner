@@ -106,10 +106,16 @@ func (c *ArtifactsDownloaderCommand) Execute(cliContext *cli.Context) {
 		logrus.Fatalln("Incomplete arguments")
 	}
 
+	if err := c.downloadAndExtract(wd); err != nil {
+		logrus.Fatalln(err)
+	}
+}
+
+func (c *ArtifactsDownloaderCommand) downloadAndExtract(wd string) error {
 	// Create temporary file
 	file, err := os.CreateTemp(c.StagingDir, "artifacts")
 	if err != nil {
-		logrus.Fatalln(err)
+		return err
 	}
 	_ = file.Close()
 	defer func() { _ = os.Remove(file.Name()) }()
@@ -119,25 +125,25 @@ func (c *ArtifactsDownloaderCommand) Execute(cliContext *cli.Context) {
 		return c.download(file.Name(), retry)
 	})
 	if err != nil {
-		logrus.Fatalln(err)
+		return err
 	}
 
-	f, size, format, err := openArchive(file.Name())
+	return extractArchive(file.Name(), wd)
+}
+
+func extractArchive(filename, wd string) error {
+	f, size, format, err := openArchive(filename)
 	if err != nil {
-		logrus.Fatalln(err)
+		return err
 	}
 	defer f.Close()
 
 	extractor, err := archive.NewExtractor(format, f, size, wd)
 	if err != nil {
-		logrus.Fatalln(err)
+		return err
 	}
 
-	// Extract artifacts file
-	err = extractor.Extract(context.Background())
-	if err != nil {
-		logrus.Fatalln(err)
-	}
+	return extractor.Extract(context.Background())
 }
 
 var (
