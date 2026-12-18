@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,11 +16,13 @@ import (
 	mock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	kubeerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
@@ -340,6 +343,103 @@ func TestPodWatcherWrongObject(t *testing.T) {
 				handler.OnAdd(test.object, false)
 			})
 		})
+	}
+}
+
+func TestPodWatcherDeletedFinalStateUnknown(t *testing.T) {
+	tests := map[string]struct {
+		obj                  any
+		expectedErrMsg       string
+		expectUnsupportedLog bool
+	}{
+		"current pod": {
+			obj:            defaultPod(),
+			expectedErrMsg: `pod "some-namespace/some-pod" is deleted`,
+		},
+		"other pod": {
+			obj: withName(defaultPod(), "some-other-pod"),
+		},
+		"nil object": {
+			expectUnsupportedLog: true,
+		},
+		"non-pod object": {
+			obj:                  map[string]any{"blupp": "blapp"},
+			expectUnsupportedLog: true,
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			fakeLogger := newMockLogger(t)
+			podWatcher := &PodWatcher{
+				logger: fakeLogger,
+				errors: make(chan error, 10),
+			}
+			podWatcher.UpdatePodName(defaultName)
+
+			tombstone := cache.DeletedFinalStateUnknown{
+				Key: defaultNamespace + "/" + defaultName,
+				Obj: test.obj,
+			}
+
+			if test.expectUnsupportedLog {
+				fakeLogger.On("Debugln", "update for unsupported object observed", tombstone).Once()
+			}
+
+			assert.NotPanics(t, func() {
+				podWatcher.resourceHandler().OnDelete(tombstone)
+			})
+
+			select {
+			case err := <-podWatcher.errors:
+				require.NotEmpty(t, test.expectedErrMsg, "unexpected error: %v", err)
+				assert.ErrorContains(t, err, test.expectedErrMsg)
+			default:
+				assert.Empty(t, test.expectedErrMsg, "expected an error")
+			}
+		})
+	}
+}
+
+// TestPodWatcherReportsDeleteSeenOnRelist deletes the pod while the informer's watch is down. client-go then reports
+// the deletion on relist as a cache.DeletedFinalStateUnknown tombstone, which must still lead to a "deleted" error.
+func TestPodWatcherReportsDeleteSeenOnRelist(t *testing.T) {
+	client := fake.NewClientset(defaultPod())
+
+	var watchCalls atomic.Int32
+	firstWatch := watch.NewFake()
+	client.PrependWatchReactor("pods", func(ktesting.Action) (bool, watch.Interface, error) {
+		switch watchCalls.Add(1) {
+		case 1:
+			return true, firstWatch, nil
+		case 2:
+			// The API server compacted the resource version while the watch was down.
+			return true, nil, kubeerrors.NewResourceExpired("too old resource version")
+		default:
+			return true, watch.NewFake(), nil
+		}
+	})
+
+	logger := newMockLogger(t)
+	logger.On("Debugln", mock.Anything).Maybe()
+	logger.On("Debugln", mock.Anything, mock.Anything).Maybe()
+
+	pw := NewPodWatcher(t.Context(), logger, client, defaultNamespace, defaultLabels, 5*time.Second)
+	pw.UpdatePodName(defaultName)
+	require.NoError(t, pw.Start())
+	defer pw.Stop()
+
+	// Delete the pod without a watch event (the watch is down), then drop the watch.
+	gvr := v1.SchemeGroupVersion.WithResource("pods")
+	require.NoError(t, client.Tracker().Delete(gvr, defaultNamespace, defaultName))
+	firstWatch.Stop()
+
+	// Real time: the reflector backs off after a very short watch before it relists.
+	select {
+	case err := <-pw.Errors():
+		require.ErrorContains(t, err, "is deleted")
+	case <-time.After(10 * time.Second):
+		t.Fatalf("pod delete seen on relist was not reported, watch calls: %d", watchCalls.Load())
 	}
 }
 
