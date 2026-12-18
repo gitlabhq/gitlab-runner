@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -202,6 +204,64 @@ func TestArtifactsDownloaderDirectDownloadFlag(t *testing.T) {
 
 			require.NoError(t, app.Run(append([]string{"helper"}, tc.args...)))
 			assert.Equal(t, tc.expected, cmd.DirectDownload)
+		})
+	}
+}
+
+func TestArtifactsDownloaderCleansUpTempFileOnFailure(t *testing.T) {
+	if os.Getenv("GITLAB_RUNNER_ARTIFACTS_DOWNLOADER_SUBPROCESS") == "1" {
+		stagingDir := os.Getenv("GITLAB_RUNNER_TEST_STAGING_DIR")
+		mode := os.Getenv("GITLAB_RUNNER_TEST_MODE")
+
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch mode {
+			case "download_error":
+				w.WriteHeader(http.StatusNotFound)
+			case "extract_error":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("not-a-valid-archive"))
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer s.Close()
+
+		app := cli.NewApp()
+		app.Commands = []cli.Command{NewArtifactsDownloaderCommand()}
+		_ = app.Run([]string{
+			"gitlab-runner-helper",
+			"artifacts-downloader",
+			"--url", s.URL,
+			"--token", "test-token",
+			"--id", "12345",
+			"--archiver-staging-dir", stagingDir,
+		})
+		return
+	}
+
+	tests := []string{"download_error", "extract_error"}
+	for _, mode := range tests {
+		t.Run(mode, func(t *testing.T) {
+			stagingDir := t.TempDir()
+			workDir := t.TempDir()
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestArtifactsDownloaderCleansUpTempFileOnFailure$")
+			cmd.Dir = workDir
+			cmd.Env = append(
+				os.Environ(),
+				"GITLAB_RUNNER_ARTIFACTS_DOWNLOADER_SUBPROCESS=1",
+				"GITLAB_RUNNER_TEST_STAGING_DIR="+stagingDir,
+				"GITLAB_RUNNER_TEST_MODE="+mode,
+			)
+
+			output, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr, "expected non-zero exit code, output: %s", string(output))
+			assert.Equal(t, 1, exitErr.ExitCode(), "output: %s", string(output))
+
+			entries, err := os.ReadDir(stagingDir)
+			require.NoError(t, err)
+			assert.Empty(t, entries, "expected staging directory to be empty after failed %s", mode)
 		})
 	}
 }
