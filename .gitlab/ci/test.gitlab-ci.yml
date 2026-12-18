@@ -33,8 +33,9 @@ unit test:
   extends:
     - .linux test
     - .rules:merge_request_pipelines:no_docs:unit_test
-    - .kubernetes runner
-    - .unit tests kubernetes limits
+    - .instance runner
+  tags:
+    - !reference [.instance-medium]
   timeout: 60m
   needs:
     - "prepare done"
@@ -255,7 +256,7 @@ fuzz variable mask:
     - .no_dependencies
     - .shallow clone
     - .rules:merge_request_pipelines:no_docs
-    - .kubernetes runner
+    - .instance runner
   image: golang:$GO_VERSION
   stage: test
   variables:

@@ -92,7 +92,7 @@ package test variables:
   extends:
     - .trigger-downstream-pipeline-ref
     - .rules:release:bleeding-edge
-    - .kubernetes runner
+    - .instance runner
   needs:
     - "unstable pulp"
   image: alpine:latest
@@ -162,7 +162,7 @@ stable gitlab release:
   stage: postrelease
   extends:
     - .rules:release:stable-or-rc
-    - .kubernetes runner
+    - .instance runner
   dependencies: []
   image: python:3.15-alpine
   variables:
@@ -199,7 +199,7 @@ stable gitlab release:
 notify pulp failure:
   stage: postrelease
   extends:
-    - .kubernetes runner
+    - .instance runner
     - .no_cache_and_dependencies
   image: alpine:latest
   interruptible: false

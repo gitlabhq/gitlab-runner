@@ -32,18 +32,12 @@ variables:
   ZSTD_VERSION: "1.5.7"
   ZSTD_WINDOWS_URL: https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-v${ZSTD_VERSION}-win64.zip
   ZSTD_WINDOWS_CHECKSUM: "acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9"
-  # This is the runner tag that will be used for Kubernetes jobs. The "kubernetes_runner" tags picks uses the general runner kubernetes
-  # runner. There are two deployments for the kubernetes runners - blue and green. Use either "kubernetes_runner_blue" or
-  # "kubernetes_runner_green" if a specific one is desired. Usually one of the two colors will be paused in the CI/CD UI
-  # and the general "kubernetes_runner" tag will pickup whichever isn't.
-  # To not run tests inside kubernetes change the tag with gitlab-org.
-  KUBERNETES_RUNNER_TAG: kubernetes_runner
-  # The integration tag cannot be changed as easily as it uses the cluster to run the integration tests as pods.
-  # If required the jobs can be skipped
+  # The Kubernetes integration tests run their jobs as pods in a real cluster, so this tag
+  # cannot point at an instance runner. Skip those jobs if the cluster is unavailable.
   KUBERNETES_RUNNER_INTEGRATION_TAG: kubernetes_integration
 
 workflow:
-  rules: !reference [".rules:kubernetes:tag:if-not-canonical", rules]
+  rules: !reference [".rules:workflow", rules]
 
 default:
   image: $CI_IMAGE
