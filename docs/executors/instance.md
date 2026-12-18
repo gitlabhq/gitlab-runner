@@ -29,6 +29,9 @@ Nesting is only supported on Apple Silicon instances.
 
 ## Prepare the environment for autoscaling
 
+Before you start, review the
+[prerequisites and common pitfalls](../runner_autoscale/gitlab-runner-autoscaler.md#prerequisites-and-common-pitfalls).
+
 To prepare the environment for autoscaling:
 
 1. [Install a fleeting plugin](../fleet_scaling/fleeting.md#install-a-fleeting-plugin) for your target platform

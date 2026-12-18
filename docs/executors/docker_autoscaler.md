@@ -14,7 +14,8 @@ title: Docker Autoscaler executor
 {{< /history >}}
 
 Before you use the Docker Autoscaler executor, see the [feedback issue](https://gitlab.com/gitlab-org/gitlab/-/issues/408131) about
-GitLab Runner autoscaling for a list of known issues.
+GitLab Runner autoscaling for a list of known issues. Also review the
+[prerequisites and common pitfalls](../runner_autoscale/gitlab-runner-autoscaler.md#prerequisites-and-common-pitfalls).
 
 The Docker Autoscaler executor is an autoscale-enabled Docker executor that creates instances on demand to
 accommodate the jobs that the runner manager processes. It wraps the [Docker executor](docker.md) so that all
