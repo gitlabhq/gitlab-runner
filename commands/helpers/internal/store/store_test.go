@@ -65,3 +65,25 @@ func TestOpen(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestListShortDecodedMessage(t *testing.T) {
+	dir := t.TempDir()
+
+	db, err := Open(dir)
+	require.NoError(t, err)
+	db.Close()
+
+	f, err := os.OpenFile(filepath.Join(dir, "masking.db"), os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	// 24 base64 chars + '\n' has len(line) == 25 >= 24, but decodes to only 18 bytes (< NonceSize 24).
+	_, err = f.WriteString("AAAAAAAAAAAAAAAAAAAAAAAA\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	db, err = Open(dir)
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.List()
+	require.ErrorContains(t, err, "encrypted message length too small")
+}
