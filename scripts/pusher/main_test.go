@@ -1,12 +1,68 @@
 package main
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
+
+func TestPushImageErrorsIncludeComponent(t *testing.T) {
+	const component = "alpine-latest-x86_64"
+
+	tests := []struct {
+		name         string
+		imageTags    map[string][]string
+		wantContains []string
+		wantIs       error
+	}{
+		{
+			name:         "missing archive",
+			imageTags:    map[string][]string{component: {"tag"}},
+			wantContains: []string{"component " + component, "extracting oci-layout tar"},
+			wantIs:       os.ErrNotExist,
+		},
+		{
+			name:         "empty tags",
+			imageTags:    map[string][]string{component: {}},
+			wantContains: []string{"component " + component, "refusing to push with no tags"},
+		},
+		{
+			name:         "missing tags",
+			imageTags:    map[string][]string{},
+			wantContains: []string{"component " + component, "refusing to push with no tags"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &RuntimeConfig{
+				imageTags: tt.imageTags,
+				manifest:  Manifest{Dir: t.TempDir()},
+				repo:      "example.com/repo",
+				authOpt:   remote.WithAuthFromKeychain(authn.DefaultKeychain),
+			}
+
+			err := c.pushImage(t.Context(), component, make(chan ComponentRef, 1))
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			for _, want := range tt.wantContains {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("error %q does not wrap %v", err, tt.wantIs)
+			}
+		})
+	}
+}
 
 func TestCleanTagFragments(t *testing.T) {
 	tests := []struct {
