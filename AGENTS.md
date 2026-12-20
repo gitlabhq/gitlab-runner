@@ -113,6 +113,8 @@ Do not treat pre-existing infrastructure-dependent failures as blockers.
 - In commit messages, reference issues and merge requests by full URL (for example,
   `https://gitlab.com/gitlab-org/gitlab-runner/-/issues/123`), never `#123`,
   `!123`, or `group/project#123`. Danger fails the merge request on short references.
+- Wrap commit body lines at 72 characters. Danger warns on longer lines, and
+  fixing them later needs a force-push.
 - MR description must explain root cause and the fix, not just what changed
 
 ## Merge request conventions
