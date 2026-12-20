@@ -5,6 +5,10 @@ setup_script:
   # GOMODCACHE must be project-relative so the cache archiver can reach it.
   - export GOMODCACHE="${CI_PROJECT_DIR}/.cache/gomod"
 
+  # Sessions check out MR source branches without an upstream, so a plain
+  # `git push` fails with "no upstream branch".
+  - git config --global push.autoSetupRemote true
+
   # Remove image's pre-installed node to avoid version conflicts.
   - rm -rf /root/.nvm/versions/node/ || true
 
