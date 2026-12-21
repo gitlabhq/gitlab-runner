@@ -10,4 +10,4 @@ Parallels executorは、[Parallels Desktop](https://www.parallels.com/)仮想化
 Parallels executorは、VirtualBox executorと同様に動作します。仮想マシンを作成および管理し、GitLab CI/CDジョブを実行します。各ジョブはクリーンなVM環境で実行され、ビルド間の分離を実現します。設定情報については、[VirtualBox executor](virtualbox.md)を参照してください。
 
 > [!note]
-> Parallels executorsはローカルキャッシュをサポートしていません。[分散キャッシュ](../configuration/speed_up_job_execution.md)はサポートされています。
+> Parallels executorはローカルキャッシュをサポートしていません。[分散キャッシュ](../configuration/speed_up_job_execution.md)はサポートされています。
