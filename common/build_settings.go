@@ -58,12 +58,13 @@ type BuildSettings struct {
 	GitLFSSkipSmudge        bool
 	GitSubmoduleForceHTTPS  bool
 
-	GetSourcesAttempts         int
-	ArtifactDownloadAttempts   int
-	ArtifactDirectDownload     bool
-	RestoreCacheAttempts       int
-	ExecutorJobSectionAttempts int
-	SecretsRetrievalAttempts   int
+	GetSourcesAttempts           int
+	ArtifactDownloadAttempts     int
+	ArtifactDirectDownload       bool
+	RestoreCacheAttempts         int
+	ExecutorJobSectionAttempts   int
+	SecretsRetrievalAttempts     int
+	WindowsNetworkAttachAttempts int
 
 	AfterScriptIgnoreErrors bool
 
@@ -151,6 +152,7 @@ func (b *Build) validateAttemptSettings() []error {
 	clamp(&b.buildSettings.ArtifactDownloadAttempts, "ARTIFACT_DOWNLOAD_ATTEMPTS")
 	clamp(&b.buildSettings.RestoreCacheAttempts, "RESTORE_CACHE_ATTEMPTS")
 	clamp(&b.buildSettings.SecretsRetrievalAttempts, "SECRETS_RETRIEVAL_ATTEMPTS")
+	clamp(&b.buildSettings.WindowsNetworkAttachAttempts, "WINDOWS_NETWORK_ATTACH_ATTEMPTS")
 
 	return errs
 }
@@ -179,6 +181,7 @@ func validateVariables(variables spec.Variables, b *Build, defaultGitStategy Git
 		validate(variables, "RESTORE_CACHE_ATTEMPTS", &b.buildSettings.RestoreCacheAttempts, DefaultRestoreCacheAttempts),
 		validate(variables, "EXECUTOR_JOB_SECTION_ATTEMPTS", &b.buildSettings.ExecutorJobSectionAttempts, DefaultExecutorStageAttempts),
 		validate(variables, "SECRETS_RETRIEVAL_ATTEMPTS", &b.buildSettings.SecretsRetrievalAttempts, DefaultSecretsRetrievalAttempts),
+		validate(variables, "WINDOWS_NETWORK_ATTACH_ATTEMPTS", &b.buildSettings.WindowsNetworkAttachAttempts, DefaultWindowsNetworkAttachAttempts),
 
 		validate(variables, "AFTER_SCRIPT_IGNORE_ERRORS", &b.buildSettings.AfterScriptIgnoreErrors, DefaultAfterScriptIgnoreErrors),
 
