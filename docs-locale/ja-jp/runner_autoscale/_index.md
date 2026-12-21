@@ -65,7 +65,7 @@ Runnerマネージャーは、オートスケール用に複数のRunnerを作�
 
 たとえばGitLab.comでは、[Linux上のホストRunner](https://docs.gitlab.com/ci/runners/hosted_runners/linux/)に対して複数のRunnerマネージャーが設定されています。各Runnerマネージャーにはタグ`saas-linux-small-amd64`があります。
 
-組織のCI/CDワークロードの効率性とパフォーマンスのバランスを取るためにオートスケールパラメータを調整するときには、可観測性とRunnerフリートのメトリクスを使用します。
+組織のCI/CDワークロードの効率とパフォーマンスのバランスを取るためにオートスケールパラメータを調整するときには、可観測性とRunnerフリートのメトリクスを使用します。
 
 ## Runnerのオートスケールexecutorを設定する {#configure-runner-autoscaling-executors}
 

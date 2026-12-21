@@ -141,7 +141,7 @@ Red Hat OperatorHubで提供されているGitLab Runner Operatorのバージョ
 特定のバージョンをインストールするには、この`catalogsource.yaml`ファイルを作成し、`<VERSION>`をタグまたは特定のコミットに置き換えます:
 
 > [!note]
-> コミット固有のイメージを使用する場合、タグの形式は`v0.0.1-<COMMIT>`です。例: `registry.gitlab.com/gitlab-org/gl-openshift/gitlab-runner-operator/gitlab-runner-operator-catalog-source:v0.0.1-f5a798af`。
+> 特定のコミットに対応するイメージを使用する場合、タグ形式は`v0.0.1-<COMMIT>`です。例: `registry.gitlab.com/gitlab-org/gl-openshift/gitlab-runner-operator/gitlab-runner-operator-catalog-source:v0.0.1-f5a798af`。
 
 ```yaml
 apiVersion: operators.coreos.com/v1alpha1

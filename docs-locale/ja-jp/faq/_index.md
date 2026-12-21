@@ -363,7 +363,7 @@ Elasticsearchサービスコンテナの起動時に、次のようなエラー�
 
 - `max virtual memory areas vm.max_map_count [65530] is too low, increase to at least [262144]`
 
-Elasticsearchには、Elasticsearchが実行されるインスタンスで設定する必要がある`vm.max_map_count`要求事項があります。プラットフォームに応じてこの値を正しく設定する方法については、[Elasticsearchドキュメント](https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-docker-prod)を参照してください。
+Elasticsearchには、Elasticsearchが実行されるインスタンスで設定する必要がある`vm.max_map_count`要件があります。プラットフォームに応じてこの値を正しく設定する方法については、[Elasticsearchドキュメント](https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-docker-prod)を参照してください。
 
 ## エラー: `Preparing the "docker+machine" executor ERROR: Preparation failed: exit status 1` {#error-preparing-the-dockermachine-executor-error-preparation-failed-exit-status-1}
 

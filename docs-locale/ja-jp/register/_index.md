@@ -634,7 +634,7 @@ DockerコンテナによるRunner登録後
 - コンテナが設定ボリュームを使用してRunnerを読み込みます。
 
 > [!note]
-> `gitlab-runner restart`をDockerコンテナ内で実行すると、GitLab Runnerは既存のプロセスを再起動するのではなく、新しいプロセスを起動します。設定変更を適用するには、代わりにDockerコンテナを再起動してください。
+> `gitlab-runner restart`がDockerコンテナ内で実行される場合、GitLab Runnerは既存のプロセスを再起動せず、新しいプロセスを開始します。設定変更を適用するには、代わりにDockerコンテナを再起動してください。
 
 ## トラブルシューティング {#troubleshooting}
 
