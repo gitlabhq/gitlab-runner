@@ -1827,8 +1827,8 @@ func (b *Build) resolveSecrets(trace JobTrace) error {
 //   - secrets.ResolvingConfigurationError → ConfigurationError
 //   - secrets.ResolvingExternalDependencyError → RunnerExternalDependencyFailure
 //
-// Unclassified failures keep the previous classification and are reported
-// as RunnerSystemFailure.
+// Unclassified transport failures become RunnerExternalDependencyFailure.
+// Other unclassified failures remain RunnerSystemFailure.
 func wrapSecretResolvingError(err error) error {
 	var buildErr *BuildError
 	if errors.As(err, &buildErr) {
@@ -1843,6 +1843,13 @@ func wrapSecretResolvingError(err error) error {
 	var externalDependencyErr *secrets.ResolvingExternalDependencyError
 	if errors.As(err, &externalDependencyErr) {
 		return &BuildError{FailureReason: RunnerExternalDependencyFailure, Inner: err}
+	}
+
+	if isSecretTransportError(err) {
+		return &BuildError{
+			FailureReason: RunnerExternalDependencyFailure,
+			Inner:         err,
+		}
 	}
 
 	return &BuildError{FailureReason: RunnerSystemFailure, Inner: err}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -3382,6 +3384,134 @@ func TestWrapSecretResolvingError(t *testing.T) {
 		"unclassified error becomes RunnerSystemFailure build error": {
 			err:                   assert.AnError,
 			expectedFailureReason: RunnerSystemFailure,
+		},
+		"DNS failure becomes RunnerExternalDependencyFailure": {
+			err: fmt.Errorf("resolving secrets: %w", &net.DNSError{
+				Err:        "no such host",
+				Name:       "vault.example.invalid",
+				IsNotFound: true,
+			}),
+			expectedFailureReason: RunnerExternalDependencyFailure,
+		},
+		"connection refused becomes external dependency failure": {
+			err: fmt.Errorf("resolving secrets: %w", &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: syscall.ECONNREFUSED,
+			}),
+			expectedFailureReason: RunnerExternalDependencyFailure,
+		},
+		"connection reset becomes external dependency failure": {
+			err:                   fmt.Errorf("reading secret: %w", syscall.ECONNRESET),
+			expectedFailureReason: RunnerExternalDependencyFailure,
+		},
+		"socket timeout becomes external dependency failure": {
+			err:                   fmt.Errorf("dialing provider: %w", syscall.ETIMEDOUT),
+			expectedFailureReason: RunnerExternalDependencyFailure,
+		},
+		"runner file descriptor exhaustion remains a system failure": {
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: os.NewSyscallError("socket", syscall.EMFILE),
+			},
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"runner address exhaustion remains a system failure": {
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: os.NewSyscallError("connect", syscall.EADDRNOTAVAIL),
+			},
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"unreachable runner network remains a system failure": {
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: os.NewSyscallError("connect", syscall.ENETUNREACH),
+			},
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"configured proxy failure remains a system failure": {
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://vault.example.invalid",
+				Err: &net.OpError{
+					Op:  "proxyconnect",
+					Net: "tcp",
+					Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+				},
+			},
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"HTTP timeout becomes external dependency failure": {
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://vault.example.invalid",
+				Err: context.DeadlineExceeded,
+			},
+			expectedFailureReason: RunnerExternalDependencyFailure,
+		},
+		"cancellation keeps default classification": {
+			err:                   fmt.Errorf("resolving secrets: %w", context.Canceled),
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"bare deadline keeps default classification": {
+			err:                   context.DeadlineExceeded,
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"explicit configuration classification takes precedence": {
+			err: helpers_secrets.NewResolvingConfigurationError(&net.DNSError{
+				Err:        "no such host",
+				Name:       "vault.example.invalid",
+				IsNotFound: true,
+			}),
+			expectedFailureReason: ConfigurationError,
+		},
+		"broken DNS resolver remains a system failure": {
+			err: &net.DNSError{
+				Err:       "connection refused",
+				Name:      "vault.example.invalid",
+				Server:    "192.168.29.1:53",
+				UnwrapErr: syscall.ECONNREFUSED,
+			},
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"canceled DNS lookup keeps default classification": {
+			err: &net.DNSError{
+				Err:       "operation was canceled",
+				UnwrapErr: context.Canceled,
+			},
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"cancellation takes precedence over transport failure": {
+			err:                   errors.Join(context.Canceled, syscall.ECONNREFUSED),
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"canceled dial keeps default classification": {
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: context.Canceled,
+			},
+			expectedFailureReason: RunnerSystemFailure,
+		},
+		"I/O timeout becomes external dependency failure": {
+			err: &net.OpError{
+				Op:  "read",
+				Net: "tcp",
+				Err: os.ErrDeadlineExceeded,
+			},
+			expectedFailureReason: RunnerExternalDependencyFailure,
+		},
+		"HTTP transport timeout becomes external dependency failure": {
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://vault.example.invalid",
+				Err: os.ErrDeadlineExceeded,
+			},
+			expectedFailureReason: RunnerExternalDependencyFailure,
 		},
 	}
 
