@@ -3,9 +3,11 @@
 package networks
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -201,6 +203,141 @@ func TestCreateNetwork(t *testing.T) {
 			assert.Equal(t, testCase.expectedErr, err)
 		})
 	}
+}
+
+func TestCreateNetworkRetry(t *testing.T) {
+	errHNS := errors.New("hns: failed to create network")
+	createResult := mobyclient.NetworkCreateResult{ID: "test-network"}
+
+	type createCall struct {
+		result mobyclient.NetworkCreateResult
+		err    error
+	}
+
+	testCases := map[string]struct {
+		daemonOSType   string
+		attempts       string
+		calls          []createCall
+		cancelOnCall   int
+		expectedErr    error
+		expectedCreate int
+		expectInspect  bool
+	}{
+		"windows daemon retries then succeeds": {
+			daemonOSType:   osTypeWindows,
+			attempts:       "3",
+			calls:          []createCall{{err: errHNS}, {err: errHNS}, {result: createResult}},
+			expectedCreate: 3,
+			expectInspect:  true,
+		},
+		"windows daemon exhausts attempts": {
+			daemonOSType:   osTypeWindows,
+			attempts:       "3",
+			calls:          []createCall{{err: errHNS}, {err: errHNS}, {err: errHNS}},
+			expectedErr:    errHNS,
+			expectedCreate: 3,
+		},
+		"windows daemon without variable makes one attempt": {
+			daemonOSType:   osTypeWindows,
+			calls:          []createCall{{err: errHNS}},
+			expectedErr:    errHNS,
+			expectedCreate: 1,
+		},
+		"windows daemon succeeds on first attempt": {
+			daemonOSType:   osTypeWindows,
+			attempts:       "3",
+			calls:          []createCall{{result: createResult}},
+			expectedCreate: 1,
+			expectInspect:  true,
+		},
+		"linux daemon makes one attempt": {
+			daemonOSType:   "linux",
+			attempts:       "3",
+			calls:          []createCall{{err: errHNS}},
+			expectedErr:    errHNS,
+			expectedCreate: 1,
+		},
+		"unknown daemon OS makes one attempt": {
+			daemonOSType:   "",
+			attempts:       "3",
+			calls:          []createCall{{err: errHNS}},
+			expectedErr:    errHNS,
+			expectedCreate: 1,
+		},
+		"context cancelled during backoff": {
+			daemonOSType:   osTypeWindows,
+			attempts:       "3",
+			calls:          []createCall{{err: errHNS}},
+			cancelOnCall:   1,
+			expectedErr:    context.Canceled,
+			expectedCreate: 1,
+		},
+	}
+
+	for testName, testCase := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			m := newDefaultManager(t)
+			m.build.ID = 0
+			m.daemonOSType = testCase.daemonOSType
+			m.retryBackoff = 0
+			if testCase.cancelOnCall > 0 {
+				// A backoff that never elapses proves the wait honours ctx.
+				m.retryBackoff = time.Hour
+			}
+
+			m.build.Variables = append(m.build.Variables, spec.Variable{
+				Key:   featureflags.NetworkPerBuild,
+				Value: "true",
+			})
+			if testCase.attempts != "" {
+				m.build.Variables = append(m.build.Variables, spec.Variable{
+					Key:   "WINDOWS_NETWORK_ATTACH_ATTEMPTS",
+					Value: testCase.attempts,
+				})
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			mc := addClient(t, m)
+			for i, call := range testCase.calls {
+				expectation := mc.On(
+					"NetworkCreate",
+					mock.Anything,
+					mock.AnythingOfType("string"),
+					mock.AnythingOfType("client.NetworkCreateOptions"),
+				).Return(call.result, call.err)
+				if testCase.cancelOnCall == i+1 {
+					expectation.Run(func(mock.Arguments) { cancel() })
+				}
+				expectation.Once()
+			}
+			if testCase.expectInspect {
+				mc.On("NetworkInspect", mock.Anything, "test-network").
+					Return(network.Inspect{Network: network.Network{ID: "test-network"}}, nil).
+					Once()
+			}
+
+			networkMode, err := m.Create(ctx, "", false)
+
+			mc.AssertNumberOfCalls(t, "NetworkCreate", testCase.expectedCreate)
+			if testCase.expectedErr != nil {
+				assert.Equal(t, testCase.expectedErr, err)
+				assert.Empty(t, networkMode)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, container.NetworkMode("runner-test-toke-0-0-0"), networkMode)
+		})
+	}
+}
+
+func TestNewManagerWithDaemonOSType(t *testing.T) {
+	m := NewManager(newMockDebugLogger(t), nil, nil, nil, WithDaemonOSType(osTypeWindows))
+
+	assert.Equal(t, osTypeWindows, m.(*manager).daemonOSType)
+	assert.Equal(t, defaultRetryBackoff, m.(*manager).retryBackoff)
 }
 
 func TestCreateNetworkWithCustomMTU(t *testing.T) {

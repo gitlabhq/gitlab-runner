@@ -5,7 +5,13 @@ import (
 )
 
 var createNetworksManager = func(e *executor) (networks.Manager, error) {
-	networksManager := networks.NewManager(&e.BuildLogger, e.dockerConn, e.Build, e.labeler)
+	networksManager := networks.NewManager(
+		&e.BuildLogger,
+		e.dockerConn,
+		e.Build,
+		e.labeler,
+		networks.WithDaemonOSType(e.info.OSType),
+	)
 
 	return networksManager, nil
 }

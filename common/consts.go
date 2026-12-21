@@ -26,6 +26,7 @@ const DefaultArtifactDownloadAttempts = 1
 const DefaultRestoreCacheAttempts = 1
 const DefaultExecutorStageAttempts = 1
 const DefaultSecretsRetrievalAttempts = 1
+const DefaultWindowsNetworkAttachAttempts = 1
 const DefaultAfterScriptIgnoreErrors = true
 const KubernetesPollInterval = 3
 const KubernetesPollTimeout = 180
