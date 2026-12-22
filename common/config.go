@@ -2686,8 +2686,12 @@ func (c *RunnerCredentials) SameAs(other *RunnerCredentials) bool {
 	return c.URL == other.URL
 }
 
-func (c *RunnerConfig) String() string {
-	return fmt.Sprintf("%v url=%v token=%v executor=%v", c.Name, c.URL, c.Token, c.Executor)
+func (c RunnerConfig) String() string {
+	return fmt.Sprintf("%v url=%v token=%v executor=%v", c.Name, c.URL, helpers.ShortenToken(c.Token), c.Executor)
+}
+
+func (c RunnerConfig) GoString() string {
+	return c.String()
 }
 
 func validateJobRouterURL(raw string) error {
@@ -3177,7 +3181,7 @@ func (c *Config) RunnerByNameAndToken(name string, token string) (*RunnerConfig,
 		}
 	}
 
-	return nil, fmt.Errorf("could not find a runner with the Name '%s' and Token '%s'", name, token)
+	return nil, fmt.Errorf("could not find a runner with the Name '%s' and Token '%s'", name, helpers.ShortenToken(token))
 }
 
 func (c *Config) Validate() error {

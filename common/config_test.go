@@ -4206,6 +4206,46 @@ func TestRunnerByNameAndToken(t *testing.T) {
 	}
 }
 
+func TestRunnerConfig_String_DoesNotLeakToken(t *testing.T) {
+	const token = "glrt-ABCDEF1234567890-secret-part"
+	cfg := &RunnerConfig{Name: "my-runner"}
+	cfg.URL = "https://gitlab.com"
+	cfg.Token = token
+
+	assert.NotContains(t, cfg.String(), token)
+	assert.Contains(t, cfg.String(), "token="+helpers.ShortenToken(token))
+}
+
+func TestRunnerConfig_Formatting_DoesNotLeakToken(t *testing.T) {
+	const token = "glrt-ABCDEF1234567890-secret-part"
+	cfg := RunnerConfig{Name: "my-runner"}
+	cfg.URL = "https://gitlab.com"
+	cfg.Token = token
+
+	for _, verb := range []string{"%v", "%+v", "%s", "%#v"} {
+		for name, arg := range map[string]any{"value": cfg, "pointer": &cfg} {
+			t.Run(verb+" "+name, func(t *testing.T) {
+				out := fmt.Sprintf(verb, arg)
+				assert.NotContains(t, out, token)
+				assert.Contains(t, out, "token="+helpers.ShortenToken(token))
+			})
+		}
+	}
+}
+
+func TestRunnerByNameAndToken_ErrorDoesNotLeakToken(t *testing.T) {
+	const token = "glrt-ABCDEF1234567890-secret-part"
+	cfg := &RunnerConfig{Name: "my-runner"}
+	cfg.URL = "https://gitlab.com"
+	cfg.Token = token
+
+	_, err := (&Config{Runners: []*RunnerConfig{cfg}}).RunnerByNameAndToken("wrong-name", token)
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), token)
+	assert.Contains(t, err.Error(), "Token '"+helpers.ShortenToken(token)+"'")
+}
+
 func TestRunnerSettings_ComputeLabels(t *testing.T) {
 	tests := map[string]struct {
 		runnerWorkerLabels        Labels
