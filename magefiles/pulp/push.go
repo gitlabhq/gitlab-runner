@@ -120,7 +120,7 @@ var pulpRetryErrors = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)bad gateway|gateway time-?out|service unavailable|internal server error`),
 	// Pulp's own plain Django 500 page.
 	regexp.MustCompile(`<title>Server Error \(5\d\d\)</title>`),
-	regexp.MustCompile(`'Request failed with status code', 429`),
+	regexp.MustCompile(`'Request failed with status code', (408|429|50[0234])`),
 	// A Pulp task fails like this when the worker running it dies, for example when it runs out of memory.
 	regexp.MustCompile(`Worker has gone missing`),
 	// Connection-level failures between the pulp CLI and the API.
