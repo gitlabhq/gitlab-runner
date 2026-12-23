@@ -423,6 +423,26 @@ func TestRetryCommandRun(t *testing.T) {
 			expectedError:   false,
 			expectedAttempt: 2,
 		},
+		"pulp: retries when a task fails on another retryable storage status": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				if attempt == 1 {
+					return false, `..Error: Task /pulp/api/v3/tasks/01a28853-2362-710a-9d3c-4fa472b4f382/ failed: 'Timeout of 120.0s exceeded, last exception: ('Request failed with status code', 503, 'Expected one of', <HTTPStatus.OK: 200>)'`, fmt.Errorf("exit status 1")
+				}
+				return true, "", nil
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   false,
+			expectedAttempt: 2,
+		},
+		"pulp: does not retry a task that fails on a storage client error": {
+			execBehavior: func(attempt int) (bool, string, error) {
+				return false, `..Error: Task /pulp/api/v3/tasks/01a28853-2362-710a-9d3c-4fa472b4f382/ failed: ('Request failed with status code', 403, 'Expected one of', <HTTPStatus.OK: 200>)`, fmt.Errorf("exit status 1")
+			},
+			retryableErrs:   pulpRetryErrors,
+			expectedError:   true,
+			errorContains:   "status code', 403",
+			expectedAttempt: 1,
+		},
 		"pulp: does not retry a client error": {
 			execBehavior: func(attempt int) (bool, string, error) {
 				return false, `Error: {"non_field_errors":["Destination upload repository was not provided."]}`, fmt.Errorf("exit status 1")
