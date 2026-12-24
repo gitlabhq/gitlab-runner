@@ -55,7 +55,7 @@ func TestBashScript(t *testing.T) {
 			lines: []string{"echo hello"},
 			assert: func(t *testing.T, s string) {
 				assert.True(t, strings.HasPrefix(s, "#!"))
-				for _, want := range []string{"set -o errexit", "set +o noclobber", "trap 'exit 1' TERM", "eval", "exit 0"} {
+				for _, want := range []string{"set -o errexit", "set +o noclobber", "trap 'exit 1' TERM", "eval", "exit $?"} {
 					assert.Contains(t, s, want)
 				}
 			},
@@ -199,7 +199,7 @@ func TestBashScript(t *testing.T) {
 			lines: []string{"", "", ""},
 			assert: func(t *testing.T, s string) {
 				assert.Contains(t, s, "eval")
-				assert.Contains(t, s, "exit 0")
+				assert.Contains(t, s, "exit $?")
 				assert.NotContains(t, s, "$ \n")
 			},
 		},

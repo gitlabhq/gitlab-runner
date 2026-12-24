@@ -137,7 +137,9 @@ func (b *Builder) buildBashScript(lines []string) string {
 	} else {
 		buf.WriteString("(trap 'exit 1' TERM; eval " + shellEscape(body.String()) + ") < /dev/null\n")
 	}
-	buf.WriteString("exit 0\n")
+	// Bash before 4.0 does not apply errexit to a failed subshell, so exit with
+	// the status of the eval subshell.
+	buf.WriteString("exit $?\n")
 
 	return buf.String()
 }

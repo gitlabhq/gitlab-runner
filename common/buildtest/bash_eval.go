@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -141,4 +142,53 @@ func RunBuildWithScriptBodyLeakOnCancel(t *testing.T, config *common.RunnerConfi
 	require.ErrorAs(t, err, &buildErr, "cancelled build must return a BuildError")
 	assert.Equal(t, common.JobCanceled, buildErr.FailureReason, "build must have been cancelled (SIGTERM path exercised)")
 	assert.NotContains(t, buf.String(), canary, "cancellation must not dump the script body to the log")
+}
+
+// RunBuildWithFailingScriptExitCode verifies that a failing user script fails
+// the job with the script's own exit status under both eval forms.
+//
+// The generated bash script relies on `set -o errexit` to stop before its
+// final `exit` line when the eval fails. bash before 4.0 does not apply
+// errexit to a failed subshell `( ... )`, so with the trapped-subshell form
+// `(trap 'exit 1' TERM; eval '<body>') < /dev/null` the script falls through
+// to the final `exit` on those shells. That line must therefore exit with the
+// eval's status rather than an unconditional 0, or every failing job on such
+// an image is reported as successful.
+//
+// The behavior is bash-version-specific, so this only has teeth on an executor
+// pinned to a bash older than 4.0 — see the docker executor's bash:3.2 wiring.
+// On a newer bash it still asserts that the status is propagated unchanged.
+//
+// The behavior is bash-specific, so the check is skipped for non-bash shells.
+func RunBuildWithFailingScriptExitCode(t *testing.T, config *common.RunnerConfig, setup BuildSetupFn) {
+	if config.Shell != "" && config.Shell != "bash" {
+		t.Skipf("eval exit status propagation is bash-specific; skipping shell %q", config.Shell)
+	}
+
+	const wantExitCode = 7
+
+	WithEachFeatureFlag(t, func(t *testing.T, ffSetup BuildSetupFn) {
+		resp := getJobResponseWithCommands(t, common.GetRemoteSuccessfulBuild,
+			"echo before-failure",
+			"exit "+strconv.Itoa(wantExitCode),
+			"echo after-failure",
+		)
+
+		build := &common.Build{Job: resp, Runner: config}
+		// Only the user script stage matters; skip cloning so the test does not
+		// depend on git being present in the (deliberately minimal) job image.
+		build.Variables = append(build.Variables, spec.Variable{Key: "GIT_STRATEGY", Value: "none"})
+		if setup != nil {
+			setup(t, build)
+		}
+		ffSetup(t, build)
+
+		out, err := RunBuildReturningOutput(t, build)
+		assert.Contains(t, out, "before-failure", "script must run up to the failing command")
+		assert.NotContains(t, out, "after-failure", "script must stop at the failing command")
+
+		var buildErr *common.BuildError
+		require.ErrorAs(t, err, &buildErr, "failing script must fail the job")
+		assert.Equal(t, wantExitCode, buildErr.ExitCode, "job must fail with the script's exit status")
+	}, featureflags.UseLegacyBashEval)
 }
