@@ -12,3 +12,9 @@ packages:
       exclude-subpkg-regex:
         - executors/internal/autoscaler
       recursive: true
+  gitlab.com/gitlab-org/gitlab-runner/magefiles/build:
+    config:
+      all: false
+      include-interface-regex: ".*"
+      # The unused Component mock generates JSON expecters that fail go vet.
+      exclude-interface-regex: "^Component$"
