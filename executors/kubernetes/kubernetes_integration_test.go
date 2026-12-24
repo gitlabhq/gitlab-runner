@@ -4322,7 +4322,7 @@ func testEntrypointLoggingFailures(t *testing.T) {
 		const iterations = 8
 
 		build := getTestBuild(t, common.GetRemoteSuccessfulBuild)
-		build.Runner.Kubernetes.Image = "registry.gitlab.com/gitlab-org/gitlab-runner/alpine-entrypoint-pre-post-trap"
+		build.Runner.Kubernetes.Image = common.TestAlpineEntrypointPrePostTrapImage
 		build.Runner.Kubernetes.PollTimeout = pollTimeout
 		build.Runner.FeatureFlags = mapFromKeySlices(true, []string{
 			featureflags.KubernetesHonorEntrypoint,
@@ -4363,8 +4363,8 @@ func testEntrypointLoggingSuccesses(t *testing.T) {
 		shell string
 		image string
 	}{
-		"bash": {shell: shells.Bash, image: "registry.gitlab.com/gitlab-org/gitlab-runner/alpine-entrypoint-pre-post-trap"},
-		"pwsh": {shell: shells.SNPwsh, image: "registry.gitlab.com/gitlab-org/gitlab-runner/powershell-entrypoint-pre-post-trap"},
+		"bash": {shell: shells.Bash, image: common.TestAlpineEntrypointPrePostTrapImage},
+		"pwsh": {shell: shells.SNPwsh, image: common.TestPwshEntrypointPrePostTrapImage},
 	}
 	modes := map[string][]string{
 		"attach mode": { /* attach mode is the default, no additional FFs needed */ },

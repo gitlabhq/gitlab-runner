@@ -102,15 +102,40 @@ runner images:
 test images:
   extends:
     - .docker
-    - .rules:build:test:images:merge-requests
+    - .rules:build:test:images
   stage: build
+  resource_group: "$CI_COMMIT_REF_SLUG-test-images"
   needs:
     - "binaries"
   script:
+    - |
+      export TEST_IMAGE_TAG="pipeline-${CI_PIPELINE_ID}"
+      export TEST_IMAGE_PUBLISH_LATEST=false
+      if [ "$CI_PIPELINE_SOURCE" = "push" ] &&
+         [ "$CI_PROJECT_PATH" = "gitlab-org/gitlab-runner" ] &&
+         [ -n "$CI_COMMIT_BRANCH" ] &&
+         [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        # Check first-parent history so a later fixture change followed by a
+        # revert still supersedes this build and its bundled helper binary.
+        git fetch --no-tags origin "refs/heads/${CI_DEFAULT_BRANCH}"
+        newer_fixture_commit=$(git rev-list --first-parent --max-count=1 "$CI_COMMIT_SHA..FETCH_HEAD" -- tests/dockerfiles/)
+        if git merge-base --is-ancestor "$CI_COMMIT_SHA" FETCH_HEAD &&
+           [ -z "$newer_fixture_commit" ]; then
+          export TEST_IMAGE_PUBLISH_LATEST=true
+        else
+          echo "This commit is no longer the latest fixture revision on the default branch. Publishing only ${TEST_IMAGE_TAG}."
+        fi
+      fi
     - docker buildx create --name builder --use --driver docker-container default || true
     - echo "${CI_REGISTRY_PASSWORD}" | docker login --username "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
-    - cd tests/dockerfiles && docker buildx bake --progress plain tests-images --set *.output="type=registry,compression=zstd"
+    - (cd tests/dockerfiles && docker buildx bake --progress plain tests-images --set '*.output=type=registry,compression=zstd')
     - docker logout "${CI_REGISTRY}"
+    - |
+      printf 'RUNNER_TEST_FIXTURE_IMAGE_PREFIX=%s\nRUNNER_TEST_FIXTURE_IMAGE_TAG=%s\n' \
+        "$CI_REGISTRY_IMAGE" "$TEST_IMAGE_TAG" > test-images.env
+  artifacts:
+    reports:
+      dotenv: test-images.env
 
 binaries:
   image: "${RUNNER_IMAGES_REGISTRY}/ubi-go:${RUNNER_IMAGES_VERSION}"

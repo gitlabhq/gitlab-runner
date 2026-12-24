@@ -74,6 +74,9 @@ integration test:
   needs:
     - "prebuilt helper images"
     - "prepare done"
+    - job: "test images"
+      artifacts: true
+      optional: true
   script:
     - docker import out/helper-images/prebuilt-alpine-latest-x86_64.tar.xz registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-latest
     - go install gitlab.com/gitlab-org/fleeting/fleeting-plugin-static/cmd/fleeting-plugin-static@latest

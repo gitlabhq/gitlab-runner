@@ -12,6 +12,9 @@
       optional: true
     - job: "stable docker images"
       optional: true
+    - job: "test images"
+      artifacts: true
+      optional: true
   variables:
     KUBERNETES_SERVICE_ACCOUNT_OVERWRITE: "k8s-runner-integration-tests-runner-$CI_PIPELINE_ID"
   retry: !reference [.retry_flaky_integration, retry]

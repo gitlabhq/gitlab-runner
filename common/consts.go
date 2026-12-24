@@ -72,17 +72,33 @@ const (
 var PreparationRetryInterval = 3 * time.Second
 
 const (
-	TestAlpineImage                 = "alpine:3.14.2"
-	TestWindowsImage                = "mcr.microsoft.com/windows/servercore:%s"
-	TestPwshImage                   = "mcr.microsoft.com/powershell:7.1.1-alpine-3.12-20210125"
-	TestAlpineNoRootImage           = "registry.gitlab.com/gitlab-org/gitlab-runner/alpine-no-root:latest"
-	TestAlpineEntrypointImage       = "registry.gitlab.com/gitlab-org/gitlab-runner/alpine-entrypoint:latest"
-	TestAlpineEntrypointStderrImage = "registry.gitlab.com/gitlab-org/gitlab-runner/alpine-entrypoint-stderr:latest"
-	TestHelperEntrypointImage       = "registry.gitlab.com/gitlab-org/gitlab-runner/helper-entrypoint:latest"
-	TestAlpineIDOverflowImage       = "registry.gitlab.com/gitlab-org/gitlab-runner/alpine-id-overflow:latest"
-	TestDockerDindImage             = "docker:27-dind"
-	TestDockerGitImage              = "docker:25-git"
+	TestAlpineImage     = "alpine:3.14.2"
+	TestWindowsImage    = "mcr.microsoft.com/windows/servercore:%s"
+	TestPwshImage       = "mcr.microsoft.com/powershell:7.1.1-alpine-3.12-20210125"
+	TestDockerDindImage = "docker:27-dind"
+	TestDockerGitImage  = "docker:25-git"
 )
+
+var (
+	TestAlpineNoRootImage                = testFixtureImage("alpine-no-root")
+	TestAlpineEntrypointImage            = testFixtureImage("alpine-entrypoint")
+	TestAlpineEntrypointStderrImage      = testFixtureImage("alpine-entrypoint-stderr")
+	TestAlpineEntrypointPrePostTrapImage = testFixtureImage("alpine-entrypoint-pre-post-trap")
+	TestPwshEntrypointPrePostTrapImage   = testFixtureImage("powershell-entrypoint-pre-post-trap")
+	TestHelperEntrypointImage            = testFixtureImage("helper-entrypoint")
+	TestAlpineIDOverflowImage            = testFixtureImage("alpine-id-overflow")
+)
+
+// CI supplies both values when the pipeline has published its own fixture images.
+func testFixtureImage(name string) string {
+	prefix := os.Getenv("RUNNER_TEST_FIXTURE_IMAGE_PREFIX")
+	tag := os.Getenv("RUNNER_TEST_FIXTURE_IMAGE_TAG")
+	if prefix == "" || tag == "" {
+		prefix = "registry.gitlab.com/gitlab-org/gitlab-runner"
+		tag = "latest"
+	}
+	return prefix + "/" + name + ":" + tag
+}
 
 // The liveness test service builds in base-images (dockerfiles/tests) and
 // is tagged with that project's release version. CI passes the release it
