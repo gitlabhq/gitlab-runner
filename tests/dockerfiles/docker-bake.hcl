@@ -2,6 +2,14 @@ variable "CI_REGISTRY_IMAGE" {
   default = "local"
 }
 
+variable "TEST_IMAGE_TAG" {
+  default = "latest"
+}
+
+variable "TEST_IMAGE_PUBLISH_LATEST" {
+  default = false
+}
+
 target "tests-images" {
   name = image.name
   
@@ -22,5 +30,8 @@ target "tests-images" {
     binary_dir = "../../out/binaries/gitlab-runner-helper/"
   }
 
-  tags = ["${CI_REGISTRY_IMAGE}/${image.name}:latest"]
+  tags = concat(
+    ["${CI_REGISTRY_IMAGE}/${image.name}:${TEST_IMAGE_TAG}"],
+    TEST_IMAGE_PUBLISH_LATEST ? ["${CI_REGISTRY_IMAGE}/${image.name}:latest"] : [],
+  )
 }

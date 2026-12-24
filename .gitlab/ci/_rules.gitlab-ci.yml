@@ -349,11 +349,15 @@
     - <<: *if-runner-merge-request-pipeline
       changes: *code-backstage-patterns
 
-.rules:build:test:images:merge-requests:
+.rules:build:test:images:
   rules:
     - <<: *if-runner-merge-request-pipeline
-      changes:
-        - tests/dockerfiles/*
+      changes: &test-image-inputs
+        - tests/dockerfiles/**/*
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PROJECT_PATH == "gitlab-org/gitlab-runner"
+      changes: *test-image-inputs
+      variables:
+        GIT_DEPTH: "0"
 
 ##############
 # Docs rules #
