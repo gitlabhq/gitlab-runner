@@ -669,6 +669,18 @@ func TestDockerCommandNoScriptBodyLeakOnCancel(t *testing.T) {
 	buildtest.RunBuildWithScriptBodyLeakOnCancel(t, config, setupExecutor)
 }
 
+func TestDockerCommandFailingScriptExitCodeOnOldBash(t *testing.T) {
+	helpers.SkipIntegrationTests(t, "docker", "info")
+
+	// Pin a bash older than 4.0 so the test has teeth: there `set -o errexit`
+	// does not fire on a failed `( ... )` subshell, so a trailing `exit 0`
+	// after the trapped eval subshell turns a failing script into a passing
+	// job. With the fix the eval's status is propagated.
+	config := getRunnerConfigForOS(t)
+	config.Docker.Image = "bash:3.2"
+	buildtest.RunBuildWithFailingScriptExitCode(t, config, setupExecutor)
+}
+
 func TestBuildMasking(t *testing.T) {
 	helpers.SkipIntegrationTests(t, "docker", "info")
 
